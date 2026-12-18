@@ -87,6 +87,34 @@ final class CabToneTests: XCTestCase {
         }
     }
 
+    /// Two questions about the same slot with an edit between them: the first answer is older than the edit.
+    func testOnlyTheNewestAnswerIsTaken() async throws {
+        try await StoreRig.with { rig in
+            let store = rig.store, from = await rig.sent(); try await rig.until("the cab") { store.cab.loaded }
+            func asked() async -> Int { await rig.types(since: from).filter { $0 == 95 }.count }
+            await rig.pedal.setReplyDelay(250); store.refreshCab(); try await rig.until("the first question") { await asked() == 1 }
+            await rig.pedal.setReplyDelay(2); store.setCabLevel(-11, commit: true); try await rig.until("the edit") { !store.live.edits.waiting }
+            await rig.pedal.setReplyDelay(500); store.refreshCab(); try await rig.until("the second") { await asked() == 2 }
+            let end = Date() + 0.4; while Date() < end { XCTAssertEqual(store.cab.levelDb, -11, accuracy: 0.01); if store.cab.levelDb > -10.9 { break }; try await Task.sleep(for: .milliseconds(2)) }
+            try await Task.sleep(for: .milliseconds(200)); try await rig.settled(); XCTAssertEqual(store.cab.levelDb, -11, accuracy: 0.01)
+        }
+    }
+    func testACabValueThePedalDidNotTakeIsUnknown() async throws {
+        try await StoreRig.with { rig in
+            let store = rig.store; try await rig.until("the cab") { store.cab.loaded }; rig.gate.fail(94); store.setCabLevel(-11, commit: true)
+            try await rig.until("the failure") { !store.live.edits.failed.isEmpty }; XCTAssertFalse(store.cab.known.contains(.level)); XCTAssertTrue(store.cab.known.contains(.highPass))
+        }
+    }
+    /// The library has to be read first; by then another cab plays.
+    func testAMicChangeIsOnlyForTheCabItWasMadeFor() async throws {
+        try await StoreRig.with { rig in
+            let store = rig.store; try await rig.until("the cab") { store.cab.loaded }; let was = await rig.pedal.state.cabMic, slot = store.cab.slot
+            store.library = nil; store.cab.libraryIndex = nil; rig.gate.hold(76); let changing = Task { await store.changeCabMic(was == "Ribbon 160" ? "Dynamic 57" : "Ribbon 160", position: 4) }
+            try await rig.until("the library") { rig.gate.arrived(76) == 1 }; store.selectCab(slot: slot == 3 ? 4 : 3); rig.gate.open()
+            let done = await changing.value; XCTAssertFalse(done); try await rig.settled(); let now = await rig.pedal.state.cabMic; XCTAssertEqual(now, was); XCTAssertFalse(store.live.edits.open)
+        }
+    }
+
     // MARK: edits and saves
 
     /// Two refused calls in a row: the second says the same, not that the editor is busy.

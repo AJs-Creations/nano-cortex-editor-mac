@@ -183,7 +183,7 @@ public actor FakePedal: NanoTransport {
     /// `failEdits` makes the write of a live edit fail, as a link in trouble does. `stallCabReads`: the write of a cab read
     /// (95) doesn't come back until the hook is off again, and everything behind it waits.
     /// `dropFXReads` leaves parameter reads (137) unanswered, like a reply lost or late (the session's drain).
-    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, refuseSaves = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0; public init() {} }
+    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, refuseSaves = false, confirmsAnotherSave = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0; public init() {} }
     public private(set) var hooks = Hooks()
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
@@ -392,6 +392,7 @@ public actor FakePedal: NanoTransport {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }
             reply(body: StateEncoder.dump(state, withLists: f.int(3) == nil), type: 2)
+        case 3 where hooks.confirmsAnotherSave: reply(body: ProtoWriter().int(3, (f.int(3) ?? 0) + 1).int(4, 1).build(), type: 4)
         case 3 where hooks.refuseSaves: reply(body: ProtoWriter().int(3, f.int(3) ?? 0).build(), type: 4)
         case 3:   // save
             state.presetTempos[Int(f.int(3) ?? 0)] = state.tempo

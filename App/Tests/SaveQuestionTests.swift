@@ -118,6 +118,7 @@ final class SaveQuestionTests: XCTestCase {
             ("the gate amount", { await $0.turnOnPedal(.gateReduction, raw: 120) }, { $0.gateReduction == 12 }),
             ("an effect's value", { await $0.turnFXOnPedal(.pre1, index: 0, raw: 12) }, { ($0.blocks[.pre1]?.values[0] ?? 9) < 1 }),
             ("an effect's switch", { await $0.bypassOnPedal(.pre2, on: true) }, { $0.blocks[.pre2]?.on == true }),
+            ("the gate's switch", { p in await p.mutate { $0.gateOn.toggle() }; let on = await p.state.gateOn; await p.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, 9).int(4, on ? 0 : 1).build()) }, { $0.live.refreshPending }),
             ("the tempo", { await $0.tapTempoOnPedal(bpm: 77) }, { $0.presetTempo == 77 }),
         ]
         for (what, change, seen) in changes {
@@ -160,24 +161,15 @@ final class SaveQuestionTests: XCTestCase {
             }
         } }
     }
-    /// A preview started while the save was out has to stop first: an edit made during that stop is not in the save.
-    func testAnEditDuringTheLastStopKeepsThePreset() async throws {
-        for action in ["switch", "assign", "move"] {
+    /// The save is confirmed, and before the next step begins something is changed: that step doesn't happen.
+    func testAnEditBetweenTheSaveAndTheNextStepStopsIt() async throws {
+        for (step, edit) in [("switch", true), ("assign", true), ("switch", false), ("assign", false)] {
             try await StoreRig.with { rig in
-                let store = rig.store, was = store.presetIndex; let ir = await store.ensureLibrary()!.factoryIRs[0]; try await edited(rig)
-                rig.gate.hold(3); var moving: Task<Bool, Never>?
-                switch action {
-                case "switch": store.selectPreset(4); store.saveAndSwitch(4)
-                case "assign": store.requestAssignment(.iib, index: 12); store.resolveAssignment("save")
-                default: moving = Task { await store.movePreset(from: 20, to: 22) }; try await rig.until("the question") { store.reorder.prompt != nil }; store.reorder.resolve("save")
-                }
-                try await rig.until("the save") { rig.gate.arrived(3) == 1 }
-                rig.gate.hold(148); let playing = Task { await store.startIRPreview(IRRef(factory: true, index: ir.index, name: ir.name)) }
-                try await rig.until("the preview") { store.auditions.ir.busy }
-                store.setAmp(.bass, 12, commit: true); rig.gate.open(); _ = await playing.value; _ = await moving?.value
-                try await Task.sleep(for: .milliseconds(150)); try await rig.settled()
-                let now = await rig.pedal.state; XCTAssertEqual(now.amp[.bass], 12, action); XCTAssertEqual(store.presetIndex, was, action)
-                let sent = await rig.types(); XCTAssertFalse(sent.contains(action == "move" ? 143 : 29), action)
+                let store = rig.store, was = store.presetIndex; try await edited(rig); let saved = await store.save(); XCTAssertTrue(saved.ok)
+                if edit { store.setAmp(.bass, 12, commit: true) }
+                let done = step == "switch" ? await store.switchPreset(4, after: saved)?.value ?? false : await store.assignFootswitch(.iib, index: 12, after: saved)
+                XCTAssertEqual(done, !edit, step); try await rig.settled(); let sent = await rig.types(); XCTAssertEqual(sent.contains(29), !edit, step)
+                if edit { let now = await rig.pedal.state; XCTAssertEqual(now.amp[.bass], 12); XCTAssertEqual(store.presetIndex, was) }
             }
         }
     }
@@ -187,6 +179,22 @@ final class SaveQuestionTests: XCTestCase {
             let r = await rig.store.save(); XCTAssertFalse(r.ok); XCTAssertEqual(r.text, "The pedal refused the save."); XCTAssertTrue(rig.store.dirtyForPrompt)
             let why = await rig.store.saveAs(index: 30, name: "Refused one"); XCTAssertEqual(why, "The pedal refused the save."); XCTAssertNotEqual(rig.store.presetIndex, 30)
             await rig.pedal.setHooks(.init())
+        }
+    }
+    /// The pedal names another preset than the one asked for: not a confirmation.
+    func testAConfirmationOfAnotherPresetIsNone() async throws {
+        try await StoreRig.with { rig in
+            try await edited(rig); var h = FakePedal.Hooks(); h.confirmsAnotherSave = true; await rig.pedal.setHooks(h)
+            let r = await rig.store.save(); XCTAssertFalse(r.ok); XCTAssertTrue(r.text.contains("could not confirm"), r.text); await rig.pedal.setHooks(.init())
+        }
+    }
+    /// An answer that is older than an edit never shows its value, not even for a moment.
+    func testAnOlderAnswerNeverFlashesUp() async throws {
+        try await StoreRig.with { rig in
+            let store = rig.store, from = await rig.sent(); await rig.pedal.setReplyDelay(1200); store.requestState()
+            try await rig.until("the question") { await rig.types(since: from).contains(1) }; await rig.pedal.setReplyDelay(2); store.setAmp(.gain, 77, commit: true)
+            let end = Date() + 1.6; while Date() < end { XCTAssertEqual(store.amp[.gain], 77); if store.amp[.gain] != 77 { break }; try await Task.sleep(for: .milliseconds(2)) }
+            try await rig.settled()
         }
     }
     /// The save's answer doesn't take the mark off an edit that isn't in it, also when the pedal's own report is missing.
