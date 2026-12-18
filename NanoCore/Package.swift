@@ -7,9 +7,15 @@ import PackageDescription
 let package = Package(
     name: "NanoCore",
     platforms: [.macOS(.v14)],
-    products: [.library(name: "NanoCore", targets: ["NanoCore"])],
+    products: [
+        .library(name: "NanoCore", targets: ["NanoCore"]),
+        // The hardware test kit's logic (docs/PEDAL-TEST-KIT.md). Only the developer tool links it, never the app.
+        .library(name: "PedalTestKit", targets: ["PedalTestKit"]),
+    ],
     targets: [
         .target(name: "NanoCore"),
+        .target(name: "PedalTestKit", dependencies: ["NanoCore"]),
         .testTarget(name: "NanoCoreTests", dependencies: ["NanoCore"]),
+        .testTarget(name: "PedalTestKitTests", dependencies: ["PedalTestKit", "NanoCore"]),
     ]
 )

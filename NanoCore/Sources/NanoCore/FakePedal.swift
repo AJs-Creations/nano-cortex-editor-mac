@@ -24,6 +24,8 @@ public struct DemoState: Sendable {
     public var tunerOn = false
     public var libraryUser: [(name: String, hash: String)] = []
     public var firmware = "2.3.0"
+    /// State field 25, an id of the pedal itself; left out unless set.
+    public var deviceId: String?
     // Device page (PROTOCOL-NOTES §13): the values Anup's pedal reported at the start of the 2026-10-09 trace.
     public var deviceName = "Neural DSP Nano Cortex"
     public var serial = "NP00XXXXXX"
@@ -70,6 +72,17 @@ public struct DemoState: Sendable {
     public static let cloudIdSlot = 5
     public static let demoCloudId = "5D3E0C10-0D00-4A11-8C55-0000000000A5"
 
+    /// The same pedal on an empty preset, as a real one reports it: no capture, no cab, no effects, the gate off.
+    public func emptied() -> DemoState {
+        var s = self
+        s.amp = [.gain: 127, .level: 127, .bass: 127, .mid: 127, .treble: 127]; s.captureVolumeRaw = 127
+        s.captureSlot = 0; s.cabSlot = 0; s.cabLevelDb = 0; s.cabHighPassHz = 20; s.cabLowPassHz = 20000
+        s.gateOn = false; s.gateReduction = 0
+        s.fxModel = [.pre1: nil, .pre2: nil, .post1: nil, .post2: nil, .post3: nil]; s.fxOn = [:]; s.fxParams = [:]
+        s.tempo = Tempo.defaultBPM; s.dirty = false
+        return s
+    }
+
     public static func demo() -> DemoState {
         let presets = (1...64).map { i -> String in i <= 24 ? ["Princeton Clean", "JP2C Lead", "Jubilee Crunch", "5150 Rhythm", "VH4 Ambient Lead", "SVT Bass", "Tremolo Surf", "Funk Wah", "Fuzz Wall", "Octave Down Riff"][(i - 1) % 10] + (i > 10 ? " \((i - 1) / 10 + 1)" : "") : "" }
         let captures = ["Silver Jubilee Ch1", "5150 Lead", "JP2C Ch3", "Princeton 65", "VH4 Ch3", "SVT Classic", "Plexi 1959 Bright", "AC30 Top Boost", "Deluxe Reverb Vib", "Dumble ODS", "Recto Modern", "JCM800 2203", "Bassman 59", "Matchless DC30", "Friedman BE100", "Soldano SLO", "Orange OR50", "Two Rock Classic", "Bogner Ecstasy Blue", "Hiwatt DR103", "Trainwreck Express", "Fryette Deliverance", "EVH 5153 Red", "Darkglass B7K", "Tone King Imperial"]
@@ -97,6 +110,7 @@ public enum StateEncoder {
             for i in s.irNames { w = w.message(19, ProtoWriter().string(1, i).string(3, i + "/" + s.cabMic + "/\(s.cabPosition - 1)")) }
         }
         w = w.string(24, s.firmware)
+        if let id = s.deviceId { w = w.string(25, id) }
         w = w.bytes(31, Slot.allCases.map { s.fxOn[$0] == true ? 0 : 1 })
         let capName = s.previewCapture ?? (s.captureSlot > 0 ? s.captureNames[s.captureSlot - 1] : "")
         w = w.message(32, ProtoWriter().int(1, 1).string(2, capName).string(3, "demo-id"))
@@ -166,7 +180,37 @@ public actor FakePedal: NanoTransport {
 
     /// The sound as last saved: a preset change reloads it, so unsaved edits are dropped like on the real pedal.
     private var saved: DemoState
-    public init(state: DemoState = .demo()) { self.state = state; self.saved = state }
+    /// `remembersPresets`: every preset keeps its own sound and name, as on a real pedal: a save stores the sound into the
+    /// slot it names, a preset change loads that slot, a delete empties it. Off for the demo, where all presets share one
+    /// sound. The pedal test kit and its tests run on it.
+    public init(state: DemoState = .demo(), remembersPresets: Bool = false) {
+        guard remembersPresets else { self.state = state; self.saved = state; return }
+        let all = state.presetNames.enumerated().map { i, name in
+            var s = name.isEmpty ? state.emptied() : state
+            s.presetIndex = i
+            if !name.isEmpty { s.amp[.gain] = 60 + i; s.tempo = state.presetTempos[i] ?? Tempo.defaultBPM }
+            s.liveTempo = s.tempo
+            return s
+        }
+        stored = all; saved = all[state.presetIndex]; self.state = saved
+    }
+    /// One sound per preset with `remembersPresets`, else empty.
+    private var stored: [DemoState] = []
+    /// Everything stored per preset, as bytes (state dump, effect values, expression): equal before and after means no
+    /// preset changed.
+    public func storedPresets() -> [[UInt8]] {
+        stored.enumerated().map { i, sound in
+            var s = sound
+            s.presetIndex = i; s.dirty = false; s.footswitch = Footswitches(); s.tempoScreenOpen = false; s.auditioning = nil
+            let params = Slot.allCases.flatMap { slot in Self.params(s, slot).flatMap { LE.bytes($0.bitPattern) } }
+            return StateEncoder.dump(s, withLists: false) + params + (saved.expression[i] ?? ExpressionAssignments()).replyBody() + Array(state.presetNames[i].utf8)
+        }
+    }
+    /// The power goes off and on: unsaved edits are gone. Whether a mute survives it is not known, so the caller says.
+    public func powerCycle(mutesSurvive: Bool) {
+        restoreSavedSound(); state.tempo = saved.tempo; state.liveTempo = saved.tempo; state.dirty = false
+        if !mutesSurvive { state.muteInput = false; state.muteOutputs = false }
+    }
 
     public nonisolated func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }
     public func disconnect() { hub.finishAll() }
@@ -344,13 +388,17 @@ public actor FakePedal: NanoTransport {
         state.fxModel = saved.fxModel; state.fxOn = saved.fxOn; state.fxParams = saved.fxParams
         state.expression = saved.expression
     }
+    /// Replies not handed out yet. A real link that drops loses them; a test that reconnects waits for 0 instead.
+    public private(set) var repliesInFlight = 0
     private func flush() {
         let out = pending; pending = []
         guard !out.isEmpty else { return }
         let delay = replyDelayMs
+        repliesInFlight += 1
         Task { [hub] in
             try? await Task.sleep(for: .milliseconds(delay))
             for r in out { for chunk in Frame.chunks(body: r.body, type: r.type, pad: false) { hub.yield(chunk) } }
+            repliesInFlight -= 1
         }
     }
 
@@ -377,6 +425,18 @@ public actor FakePedal: NanoTransport {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }
             reply(body: StateEncoder.dump(state, withLists: f.int(3) == nil), type: 2)
+        case 3 where !stored.isEmpty:   // save into the slot it names; the current preset stays loaded
+            let i = Int(f.int(3) ?? 0), ok = stored.indices.contains(i)
+            if ok {
+                stored[i] = state; stored[i].dirty = false
+                state.presetNames[i] = f.string(5) ?? ""
+                state.presetTempos[i] = state.tempo
+                saved.expression[i] = state.expression[state.presetIndex]
+                state.expression[i] = state.expression[state.presetIndex]
+                if i == state.presetIndex { let e = saved.expression; saved = stored[i]; saved.expression = e }
+            }
+            reply(body: ProtoWriter().int(1, 6).int(3, UInt64(i)).int(4, ok ? 1 : 0).build(), type: 4)
+            dirty(false)
         case 3:   // save
             state.presetTempos[Int(f.int(3) ?? 0)] = state.tempo
             state.dirty = false; saved = state
@@ -426,6 +486,10 @@ public actor FakePedal: NanoTransport {
         case 50:  // delete preset → empty slot, notice 31, ack 51
             let i = Int(f.int(3) ?? 0)
             if i < state.presetNames.count { state.presetNames[i] = "" }
+            if stored.indices.contains(i) {
+                stored[i] = state.emptied(); state.presetTempos[i] = nil
+                state.expression[i] = nil; saved.expression[i] = nil
+            }
             reply(body: ProtoWriter().int(1, 1).build(), type: 31)
             reply(body: ProtoWriter().int(1, 6).int(3, UInt64(i)).int(4, 1).build(), type: 51)
         case 29 where f.int(4).map({ Int32(truncatingIfNeeded: $0) < 0 }) == true:   // footswitch assignment (field 4 = −1)
@@ -439,6 +503,7 @@ public actor FakePedal: NanoTransport {
             reply(body: ProtoWriter().int(1, 1).int(4, 1).build(), type: 30)
         case 29:  // preset change (the footswitch slots stay as they are)
             state.presetIndex = Int(f.int(4) ?? 0); state.dirty = false
+            if stored.indices.contains(state.presetIndex) { let e = saved.expression; saved = stored[state.presetIndex]; saved.expression = e }
             restoreSavedSound()
             state.tempo = state.presetTempos[state.presetIndex] ?? Tempo.defaultBPM; state.liveTempo = state.tempo
             reply(body: ProtoWriter().int(4, 1).build(), type: 30)

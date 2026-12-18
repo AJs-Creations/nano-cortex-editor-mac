@@ -420,6 +420,10 @@ tuner closes, but its audio path needs a fresh off → on to mute again (seen on
 the mute when the tuner opens and, when it closes with the input muted, wait for the tuner-off write, 200 ms, send off
 and, 100 ms after that write, on again, unless the mute was changed meanwhile.
 
+What Mute Outputs covers: the official manual (Monitoring Options, "Mute Guitar Output") says it mutes the analog audio
+from the signal chain to Outputs 1L/2R and that USB playback still passes. It doesn't name the headphone output, so treat
+that as not muted. Whether the mute survives a power cycle is not known; `docs/PEDAL-TEST-KIT.md` has tests for both.
+
 ### Capture details: 17 → 18
 
 ```
