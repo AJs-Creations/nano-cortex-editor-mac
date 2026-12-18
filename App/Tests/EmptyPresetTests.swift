@@ -1,0 +1,61 @@
+// Only a preset the pedal itself lists as empty is free, whatever its name (DECISIONS #58; NanoCore's PresetEntryTests has
+// the entries one by one).
+import XCTest
+import NanoCore
+
+@MainActor
+final class EmptyPresetTests: XCTestCase {
+    /// Presets 24–26 of the demo pedal are in use though nothing readable says so; 27 is the first empty one.
+    private func oddList(_ rig: StoreRig) async {
+        let demo: @Sendable (String) -> [UInt8] = { ProtoWriter().string(1, $0).message(4, ProtoWriter().string(1, "demo").string(2, "demo")).int(5, 0).string(7, "A capture").build() }
+        await rig.pedal.mutate { $0.presetEntries = [23: demo("Empty"), 24: [0x0A, 0x7F, 0x41], 25: demo(String(repeating: "x", count: 130))]; $0.presetNames[30] = "Anchor" }
+        let lists = try? await rig.store.session?.requestMetadata(); rig.store.metadata = lists
+    }
+    func testOnlyWhatThePedalListsAsEmptyIsOffered() async throws {
+        let rig = try await StoreRig(), s = rig.store; await oddList(rig)
+        XCTAssertEqual((22...30).map(s.presetName), [s.presetNames[22], "Empty", "Preset 25", "Preset 26", "Empty", "Empty", "Empty", "Empty", "Anchor"])
+        XCTAssertEqual((22...30).map(s.presetIsEmpty), [false, false, false, false, true, true, true, true, false])
+        XCTAssertEqual(s.saveAsDefault, 26)
+        guard case .success(let r) = await rig.call("list_presets"), let presets = r["presets"]?.arrayValue else { return XCTFail("no list") }
+        XCTAssertEqual(presets[23], ["number": 24, "name": "Empty", "empty": false]); XCTAssertEqual(presets[24], ["number": 25, "name": "Preset 25", "empty": false])
+        XCTAssertEqual(presets[26], ["number": 27, "name": nil, "empty": true]); XCTAssertEqual(presets[30], ["number": 31, "name": "Anchor", "empty": false])
+        // An assistant's save_as without a number goes to a free one as well.
+        let saving = Task { await rig.call("save_as", ["name": "From outside"]) }
+        try await rig.until("the sheet") { s.saveAsOpen }; XCTAssertEqual(s.saveAsTarget, 26)
+        s.saveAsOpen = false; s.resolveAgent(.saveAs, .cancelled); _ = await saving.value
+        await rig.close()
+    }
+    func testTheScanGoesThroughThemToo() async throws {
+        let rig = try await StoreRig(), s = rig.store; await oddList(rig); let from = await rig.pedal.writes.count
+        let done = await s.scanSlotUsage(); XCTAssertTrue(done)
+        let loaded = await rig.pedal.writes.dropFirst(from).filter { Frame.type(of: $0) == 29 }.compactMap { Frame.body(of: $0).flatMap { ProtoFields.parse($0).int(4) }.map { Int($0) } }
+        XCTAssertEqual(loaded.dropLast(), [Int](0...25) + [30]); await rig.close()
+    }
+    /// A preset that was saved or named is in use from then on; a deleted one is empty.
+    func testASaveOrANameTakesAPresetOutOfTheFreeOnes() async throws {
+        let rig = try await StoreRig(), s = rig.store; await rig.pedal.rememberPresets()
+        s.selectPreset(40); try await rig.until("preset 41") { s.presetIndex == 40 && !s.loads.loading }; XCTAssertTrue(s.presetIsEmpty(40))
+        let saved = await s.save(); XCTAssertTrue(saved); XCTAssertFalse(s.presetIsEmpty(40)); XCTAssertEqual(s.presetName(40), "Preset 41")
+        let why = await s.saveAs(index: 41, name: "Empty"); XCTAssertNil(why); try await rig.until("preset 42") { s.presetIndex == 41 && !s.loads.loading }
+        XCTAssertFalse(s.presetIsEmpty(41)); XCTAssertEqual(s.presetName(41), "Empty")
+        s.selectPreset(42); try await rig.until("preset 43") { s.presetIndex == 42 && !s.loads.loading }
+        let named = await s.rename("Named here"); XCTAssertNil(named); XCTAssertFalse(s.presetIsEmpty(42))
+        let here = s.metadata, there = try await s.session?.requestMetadata(); XCTAssertEqual(here, there, "as the pedal has it")
+        let deleted = await s.deletePreset(index: 41); XCTAssertNil(deleted); XCTAssertTrue(s.presetIsEmpty(41)); await rig.close()
+    }
+    /// No answer to a save: the preset may be in use now.
+    func testASaveWithoutAnAnswerMayHaveUsedIt() async throws {
+        let rig = try await StoreRig(), s = rig.store; s.selectPreset(40); try await rig.until("preset 41") { s.presetIndex == 40 && !s.loads.loading }
+        await rig.pedal.setReplyDelay(60_000); let saved = await s.save(); XCTAssertFalse(saved); XCTAssertFalse(s.presetIsEmpty(40))
+        let why = await s.saveAs(index: 41, name: "Maybe there"); XCTAssertNotNil(why); XCTAssertFalse(s.presetIsEmpty(41)); await rig.close()
+    }
+    /// An empty preset can load the names of an old capture and cab, bypassed: the editor shows them, and nothing as playing.
+    func testALoadedEmptyPresetShowsWhatThePedalReports() async throws {
+        let rig = try await StoreRig(), s = rig.store; await rig.pedal.rememberPresets(); await rig.pedal.letDeletesLeaveNames()
+        let load: (Int) async throws -> Void = { i in s.selectPreset(i); try await rig.until("preset \(i + 1)") { s.presetIndex == i && !s.loads.loading } }
+        try await load(5); let capture = s.captureName, cab = s.cab.name; XCTAssertFalse(capture.isEmpty); XCTAssertFalse(cab.isEmpty)
+        let why = await s.deletePreset(index: 5); XCTAssertNil(why); try await load(0); try await load(5)
+        XCTAssertTrue(s.presetIsEmpty(5)); XCTAssertEqual(s.captureName, capture); XCTAssertEqual(s.cab.name, cab)
+        XCTAssertFalse(s.captureOn); XCTAssertNil(s.captureSlot); XCTAssertFalse(s.cab.on); XCTAssertEqual(s.cab.slot, 0); await rig.close()
+    }
+}

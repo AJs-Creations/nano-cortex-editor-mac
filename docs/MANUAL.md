@@ -103,7 +103,7 @@ Settings → Device).
 
 <img src="images/sidebar.png" alt="The preset list with a filter field, the current preset highlighted, and the Footswitches strip with IA, IB, IIA and IIB below" width="249">
 
-The 64 presets with their numbers; empty slots read *Empty*. Type in **Filter presets** to narrow the list by name or
+The 64 presets with their numbers; the ones the pedal lists as empty read *Empty*. Type in **Filter presets** to narrow the list by name or
 number. Under the list, the **Footswitches** strip shows which preset each footswitch slot holds (see
 [Footswitches](#6-footswitches)).
 
@@ -160,7 +160,8 @@ switches to it. The preset you started from keeps what it had. Pick a slot (empt
 stored preset immediately; no Save needed.
 
 **Delete** (**Pedal → Delete Preset…** or the row's menu): the slot becomes empty. There is no undo; if you might want
-it back, use Save as… to copy it to a free slot first.
+it back, use Save as… to copy it to a free slot first. An empty preset may still show the names of the capture and cab it once
+had, switched off: that is what the pedal loads.
 
 **Discard** (header button or **Pedal → Discard Edits…**) throws your unsaved edits away and reloads the preset as it
 was last saved:

@@ -195,7 +195,20 @@ final class PedalStore {
     var cabSlotCount: Int { max(5, metadata?.irNames.count ?? 0) }
     /// Hardware-style label: banks 1–5 × A–E for the first 25, plain numbers beyond.
     static func slotLabel(_ slot: Int) -> String { slot <= 25 ? "\((slot - 1) / 5 + 1)\(["A", "B", "C", "D", "E"][(slot - 1) % 5])" : "\(slot)" }
-    func presetName(_ i: Int) -> String { i < presetNames.count && !presetNames[i].isEmpty ? presetNames[i] : "Empty" }
+    /// Free to save over, by the pedal's own list (`Metadata.emptyPresets`); never by the name.
+    func presetIsEmpty(_ i: Int) -> Bool { metadata?.emptyPresets.contains(i) == true }
+    /// Where Save as goes unless told otherwise: the first free preset, else the next one (the sheet then warns).
+    var saveAsDefault: Int {
+        let count = max(64, presetNames.count)
+        return (0..<count).first { $0 != presetIndex && presetIsEmpty($0) } ?? (presetIndex + 1) % count
+    }
+    /// For the screen. A preset in use whose name can't be read goes by its number.
+    func presetName(_ i: Int) -> String { presetIsEmpty(i) ? "Empty" : i < presetNames.count && !presetNames[i].isEmpty ? presetNames[i] : "Preset \(i + 1)" }
+    /// After a save or a rename: in use from now on.
+    func presetInUse(_ i: Int, name: String) {
+        guard let m = metadata, m.presetNames.indices.contains(i) else { return }
+        metadata?.presetNames[i] = name; metadata?.emptyPresets.remove(i)
+    }
 
     static let logFile: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appending(path: "Logs/Nano Cortex Editor/activity.log")
     /// Written for every user, Developer tools or not; rotates to `activity.1.log` past ~2 MB (DECISION #21).
@@ -573,11 +586,13 @@ final class PedalStore {
         guard let session, let st = state else { return false }
         await flushTempo()   // 2.3+: the pending tempo write and the screen's close go out before the save frame
         do {
-            let ok = try await session.save(index: st.presetIndex, name: presetName(st.presetIndex) == "Empty" ? "Preset \(st.presetIndex + 1)" : presetName(st.presetIndex))
+            let name = presetIsEmpty(st.presetIndex) ? "Preset \(st.presetIndex + 1)" : presetName(st.presetIndex)
+            let ok = try await session.save(index: st.presetIndex, name: name)
+            if ok { presetInUse(st.presetIndex, name: name) }
             append(ok ? "Saved preset \(st.presetIndex + 1)" : "Save refused by the pedal")
             if ok { dirty = false }
             return ok
-        } catch { append("Save failed: \(error)"); return false }
+        } catch { append("Save failed: \(error)"); metadata?.emptyPresets.remove(st.presetIndex); return false }   // it may be in use now
     }
     /// Writes the live state into another preset slot under `name`, then switches to it. The original keeps
     /// its saved state (the pedal drops the unsaved edits on the switch). Only ever from an explicit user action.
@@ -589,7 +604,7 @@ final class PedalStore {
         guard let session else { return "Not connected" }
         do {
             guard try await session.save(index: index, name: trimmed) else { return "The pedal refused to save." }
-            metadata?.presetNames[index] = trimmed
+            presetInUse(index, name: trimmed)
             append("Saved the live state as preset \(index + 1) \"\(trimmed)\"")
             toast("Saved as preset \(index + 1), \(trimmed).")
             dirty = false
@@ -604,7 +619,7 @@ final class PedalStore {
                 resolveAgent(.saveAs, .saved(index + 1, trimmed))
             }
             return nil
-        } catch { return "Save failed: \(error)" }
+        } catch { metadata?.emptyPresets.remove(index); return "Save failed: \(error)" }   // it may be in use now
     }
 
     /// Empties a preset slot on the pedal (type 50, PROTOCOL-NOTES §9). Confirmed by the user in a sheet first.
@@ -614,7 +629,7 @@ final class PedalStore {
         do {
             guard try await session.deletePreset(index: index) else { return "The pedal refused to delete preset \(index + 1)." }
             append("Deleted preset \(index + 1)")
-            if let m = try? await session.requestMetadata() { metadata = m } else { metadata?.presetNames[index] = "" }
+            if let m = try? await session.requestMetadata() { metadata = m } else { metadata?.presetNames[index] = ""; metadata?.emptyPresets.insert(index) }
             usage = nil
             if index == presetIndex { if let st = try? await session.requestState() { await applyState(st, presetLoad: true) } }
             toast("Preset \(index + 1) deleted.")
@@ -630,7 +645,7 @@ final class PedalStore {
         guard let session, let st = state else { return "Not connected" }
         do {
             guard try await session.rename(index: st.presetIndex, name: trimmed) else { return "The pedal refused the new name." }
-            metadata?.presetNames[st.presetIndex] = trimmed
+            presetInUse(st.presetIndex, name: trimmed)
             resolveAgent(.rename, .renamed(st.presetIndex + 1, trimmed))
             return nil
         } catch { return "Rename failed: \(error)" }
@@ -1091,7 +1106,7 @@ final class PedalStore {
         scanning = 0
         let load = loads.began(expecting: origin); defer { finishLoad(load) }
         var complete = true
-        for i in 0..<presetNames.count where !presetNames[i].isEmpty {
+        for i in 0..<presetNames.count where !presetIsEmpty(i) {
             do {
                 let s = try await session.selectPreset(index: i)
                 if let c = s.captureSlot { caps[c, default: []].append(i) } else if s.captureFromLibrary { caps[0, default: []].append(i) }   // 0 = straight from the library

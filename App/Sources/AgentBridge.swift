@@ -255,7 +255,7 @@ final class AgentBridge {
             // Without the list every preset would look empty.
             _ = await until(seconds: 5) { self.store.firstRead != .reading }
             if store.firstRead.number == nil, let why = store.presetListRefusal { throw MCPRefusal(why) }
-            return (MCPResults.listPresets(names: store.presetNames, current: store.state?.presetIndex, footswitch: store.footswitch), "listed the presets")
+            return (MCPResults.listPresets(names: store.presetNames, empty: store.metadata?.emptyPresets ?? [], current: store.state?.presetIndex, footswitch: store.footswitch), "listed the presets")
         case "list_library":
             let kind = a["kind"]?.stringValue ?? "capture"
             guard let lib = await store.ensureLibrary() else { throw MCPRefusal("The pedal did not send its library. Try again in a moment.") }
@@ -599,13 +599,12 @@ final class AgentBridge {
         if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let name = a["name"]?.stringValue ?? ""
         if let r = MCPRules.presetName(name) { throw r }
-        let count = max(64, store.presetNames.count)
         var target: Int
         if let n = a["number"]?.intValue {
             target = n - 1
             guard target != store.presetIndex else { throw MCPRefusal("Preset \(n) is the current preset; save_as writes to another one (use save to overwrite this one).") }
         } else {
-            target = (0..<count).first { $0 != store.presetIndex && store.presetName($0) == "Empty" } ?? (store.presetIndex + 1) % count
+            target = store.saveAsDefault
         }
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }

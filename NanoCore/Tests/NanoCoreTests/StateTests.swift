@@ -13,6 +13,8 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(m.presetNames[0], "Clean 1 Simple")
         XCTAssertEqual(m.presetNames[13], "Crunch 2 FX")
         XCTAssertEqual(m.presetNames[25], "", "empty slots come back nameless; the UI shows them as Empty")
+        XCTAssertEqual(m.emptyPresets, Set(m.presetNames.indices.filter { m.presetNames[$0].isEmpty }), "on a real pedal they are the ones with the empty entry")
+        XCTAssertTrue(m.emptyPresets.contains(25))
         XCTAssertEqual(m.captureNames[0], "CA John's Ch1 1")
         XCTAssertEqual(m.captureNames[11], "Brit 2555 Rhy 12")
         XCTAssertEqual(m.captureNames[24], "Anima Fuzz 8")

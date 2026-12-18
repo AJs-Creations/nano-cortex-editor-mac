@@ -76,7 +76,7 @@ extension PedalStore {
             await applyState(st, presetLoad: true)
             guard session === s else { return }
             firstReads += 1; firstRead = .done(firstReads)
-            append("Synced: \(meta.presetNames.filter { !$0.isEmpty }.count) presets, firmware \(st.firmware ?? "?"), preset \(st.presetIndex + 1)")
+            append("Synced: \(meta.presetNames.count - meta.emptyPresets.count) presets, firmware \(st.firmware ?? "?"), preset \(st.presetIndex + 1)")
             checkFirmware(st.firmware)
             metronome?.pedalTabChanged()   // a 2.3+ pedal adds the metronome window's Pedal tab
             await readMonitoring()   // the header's Mute needs the pedal's settings

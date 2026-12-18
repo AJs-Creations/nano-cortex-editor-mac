@@ -171,11 +171,19 @@ Implementation: `pro/transfer.js` (`NanoTransfer.uploadCapture`), the "Send to N
   any fraction, 0.1 = raw 25.5 for example, so that is not the official scale), 54 present = gate bypassed,
   56 f32 (120.0, likely tempo), 63 tuner muted.
 - **Preset records (field 18)**, always 64, the same form on 2.2.1 and 2.3.0 (read-only session with the test kit, 2026-12-18):
-  - Never saved to: exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text.
+  - Empty: exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text. It is the only
+    entry the editor counts as free (DECISIONS #58). It does not mean "never saved to", nor a blank sound: a preset that had been
+    saved to and deleted two months before has this very entry, and loads with the names of an old capture and an old cab in 32,
+    33 and 35, both bypassed (no 11, no 12).
   - Used: 1 name, 4 author, 5 capture slot from 0, 6 cab slot from 1 (both −1 = straight from the library), 7 capture name,
     8 its whole 64-character hash, 9 cab name, 10 `name/mic/position − 1`. Without a capture and a cab, 5–10 are left out.
   - 7 and 8 are as saved: a preset can name a capture that is no longer in that slot. 9 and 10 often differ from the cab that is in that slot
-    now, so they are probably as saved too. Which one plays after a slot was changed is open.
+    now, so they are as saved too.
+  - **Loading a preset can change its entry, without a save.** Seen once on 2.3.0: "Crunch A" was saved with cab slot 3 (6 = 3) and
+    `412 Example/Ribbon 121/2`; slot 3 has held the same cab with another microphone since. After one load its entry had 6 = −1, also
+    with another preset loaded, and its state said cab slot 6, so it plays the saved cab straight from the library. Nothing else in the
+    three lists changed. So whoever goes by the link (6, probably 5 as well) has to read the lists again after a load. The editor
+    shows only the names from this list and takes capture and cab from the state, which is always read after a load.
 - The capture hash in the state (32.3) is the whole hash, the same as in the preset list and the library.
 - With no capture and no cab, 32 and 33 are `{1: 0, 2: "", 3: ""}`; 34 is there all the same. 48–52 name an effect in every
   slot, also the ones that are off. 40 is the footswitch the preset was chosen with (4 = none, left out = IA).

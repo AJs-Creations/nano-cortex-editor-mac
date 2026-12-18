@@ -280,7 +280,7 @@ final class MCPResultsTests: XCTestCase {
         XCTAssertEqual(MCPResults.effect(slot: .pre2, block: FXSlotState(model: nil, on: true, unknownId: "7E"), preset: 0)["known"], false)
     }
     func testPresetsAndUsage() {
-        let r = MCPResults.listPresets(names: ["Clean", "", "Lead"], current: 2, footswitch: Footswitches(ia: 0, ib: 2, iia: 5, iib: 63))
+        let r = MCPResults.listPresets(names: ["Clean", "", "Lead"], empty: Set(3..<64).union([1]), current: 2, footswitch: Footswitches(ia: 0, ib: 2, iia: 5, iib: 63))
         XCTAssertEqual(r["current"], 3)
         XCTAssertEqual(r["presets"]!.arrayValue!.count, 64)
         XCTAssertEqual(r["presets"]![1], ["number": 2, "name": nil, "empty": true])

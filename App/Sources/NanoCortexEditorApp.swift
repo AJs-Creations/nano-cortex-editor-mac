@@ -120,7 +120,7 @@ struct NanoCortexEditorApp: App {
                 Button("Save As…") { store.openSaveAs() }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(store.presetListRefusal != nil)
                 Button("Previous preset") { store.stepPreset(-1) }.keyboardShortcut(.upArrow).disabled(!store.connected)
                 Button("Next preset") { store.stepPreset(+1) }.keyboardShortcut(.downArrow).disabled(!store.connected)
-                Button("Delete Preset…") { store.openDelete(store.presetIndex) }.disabled(store.presetListRefusal != nil || store.presetName(store.presetIndex) == "Empty")
+                Button("Delete Preset…") { store.openDelete(store.presetIndex) }.disabled(store.presetListRefusal != nil || store.presetIsEmpty(store.presetIndex))
                 Divider()
                 Button("Refresh from the pedal") { store.refresh() }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(!store.connected)
                 Button("Tuner") { store.tuner(on: !store.tunerOn) }.keyboardShortcut("t").disabled(!store.connected)
