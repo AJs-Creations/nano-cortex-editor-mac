@@ -57,7 +57,7 @@ public actor Session {
     // Typed-reply waiters
     /// Replies carry no number, but come in the order of the questions: one answers the oldest question that has gone out,
     /// never one still in the queue. `c` nil: a question of the session's own, its answer goes to the event stream.
-    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var sent = false; var at = 0 }
+    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var sent = false }
     private var waiters: [UInt32: [Waiter]] = [:]
     private var nextWaiterId: UInt64 = 0
     // FX parameter reads (137 → 138), one at a time: a reply doesn't say which slot it answers (`readFXParams`).
@@ -76,6 +76,11 @@ public actor Session {
     private var clock = 0, loadedAt = 0, switchedAt: [Slot: Int] = [:]
     /// The preset the last load named; a state of another one doesn't count either.
     private var loadedIndex: Int?
+    /// `clock` at each state question that went out and may still be answered, oldest first. Answers carry no number. Once
+    /// one is overdue (`stateOverdue`), an answer could be anybody's: no effect is read and no answer tells what is on,
+    /// until only one question is left for it, or the link is made again.
+    private var statesAsked: [Int] = []
+    private var stateOverdue = false
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
     public private(set) var footswitch: Footswitches?
 
@@ -124,7 +129,7 @@ public actor Session {
         queue.removeAll()
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
         waiters.removeAll()
-        resetFXReads(); fxOn = [:]; loadedIndex = nil
+        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateOverdue = false
         emit.yield(.disconnected)
     }
 
@@ -135,7 +140,11 @@ public actor Session {
         guard let (body, type) = reassembler.feed(packet) else { return }
         if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
         let asked = waiters[type]?.firstIndex(where: \.sent).map { takeWaiter(type, $0) }
-        if type == 2, let asked { heardEffects(StateDump.parse(body), askedAt: asked.at) }
+        if type == 2, !statesAsked.isEmpty {
+            let at = statesAsked.removeFirst()
+            if statesAsked.isEmpty { stateOverdue = false }
+            if !stateOverdue { heardEffects(StateDump.parse(body), askedAt: at) }
+        }
         if let c = asked?.c {
             c.resume(returning: body)
             if type == 2 || type == 77 || type == 145 { return }   // the requester applies these; events are for unsolicited traffic
@@ -208,7 +217,7 @@ public actor Session {
         return w
     }
     private func markSent(_ request: UInt64) {
-        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; waiters[type]![i].at = clock; return } }
+        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; return } }
     }
     /// An edit the editor did not hand over, because the preset it was made for is gone.
     public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
@@ -250,15 +259,19 @@ public actor Session {
             if Frame.type(of: job.bytes) == Self.fxRead, !mayReadEffect(job.bytes) { job.waiters.forEach { $0.resume(returning: false) }; continue }
             let effect = Self.effectSwitch(job.bytes)
             if let effect { switched(effect.slot, false) }   // on only once that write is through
+            let begun = clock
             noteLoad(job.bytes)
             if connected {
                 emit.yield(.log("TX " + job.label))
                 tap?(.tx, job.bytes, job.label)
                 if let r = job.request { markSent(r) }
+                let asksState = Frame.type(of: job.bytes) == 1
+                if asksState { statesAsked.append(clock) }
                 do { try await transport.write(job.bytes); ok = true }
-                catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
+                catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")); if asksState { stateOverdue = true } }
             }
-            if ok, let effect { switched(effect.slot, effect.on) }
+            // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
+            if let effect, !effect.on || (ok && switchedAt[effect.slot] == begun && loadedAt < begun) { switched(effect.slot, effect.on) }
             if !ok, Self.isEdit(job.bytes) { unsentEdits += 1 }
             job.waiters.forEach { $0.resume(returning: ok) }
         }
@@ -293,7 +306,9 @@ public actor Session {
     /// Fails one waiter only: a timer that fires after its request was answered must not touch later requests of the same type.
     private func fail(waiter id: UInt64, type: UInt32, with error: Error) {
         guard let i = waiters[type]?.firstIndex(where: { $0.id == id }) else { return }
-        takeWaiter(type, i).c?.resume(throwing: error)
+        let w = takeWaiter(type, i)
+        if type == 2, w.sent { stateOverdue = true }   // its answer may still come
+        w.c?.resume(throwing: error)
     }
 
     // MARK: FX parameter reads
@@ -356,8 +371,8 @@ public actor Session {
     /// The last look before a read goes out: the preset and the switch may have changed while it waited.
     private func mayReadEffect(_ bytes: [UInt8]) -> Bool {
         let n = Frame.body(of: bytes).flatMap { ProtoFields.parse($0).int(3) }
-        if let slot = Slot.allCases.first(where: { $0.modelSlot == n }), fxOn[slot] == true { return true }
-        emit.yield(.log("FX parameter refresh not sent: the effect is off, or its preset has not been read yet"))
+        if !stateOverdue, let slot = Slot.allCases.first(where: { $0.modelSlot == n }), fxOn[slot] == true { return true }
+        emit.yield(.log("FX parameter refresh not sent: " + (stateOverdue ? "an older state answer is still missing" : "the effect is off, or its preset has not been read yet")))
         fxPending = nil; fxTimer?.cancel(); fxTimer = nil
         nextFXRead()
         return false
