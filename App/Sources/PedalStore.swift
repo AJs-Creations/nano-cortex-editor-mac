@@ -221,7 +221,7 @@ final class PedalStore {
 
     /// `firmware`: what the demo pedal reports (dev remote `/demo?firmware=`); else `-demo.firmware 2.4.0` at launch.
     /// Both are launch arguments (argument domain); nothing is written to the defaults.
-    func connect(demo: Bool = false, firmware: String? = nil) async {
+    func connect(demo: Bool = false, firmware: String? = nil, demoReplyMs: UInt64? = nil) async {
         guard link == .off else { append("Connect ignored: already \(link)"); return }
         error = nil
         linkProblem = nil
@@ -248,7 +248,9 @@ final class PedalStore {
             // MIDI clock runs: the tempo is read-only).
             s.tempoGlobal = UserDefaults.standard.bool(forKey: "demo.tempoGlobal")
             s.externalMidiClock = UserDefaults.standard.bool(forKey: "demo.midiClock")
-            transport = FakePedal(state: s)
+            let pedal = FakePedal(state: s)
+            if let demoReplyMs { await pedal.setReplyDelay(demoReplyMs) }
+            transport = pedal
             link = .connected
             pedalName = "Demo pedal"
             await startSession()
@@ -291,7 +293,7 @@ final class PedalStore {
         await transport?.disconnect()
         session = nil; transport = nil
         link = .off
-        state = nil; metadata = nil; library = nil; dirty = false; loads.ended(); blocks = [:]; demo = false
+        state = nil; metadata = nil; library = nil; dirty = false; loads.reset(); blocks = [:]; demo = false
         resetLive()
         deviceInfo = nil; deviceSettings = nil; deviceError = nil; captureInfoAnchor = nil; captureInfo = nil
         tempoCommit?.cancel(); presetTempo = nil; tempoUncommitted = false
@@ -319,6 +321,7 @@ final class PedalStore {
     }
 
     private func sessionLost() async {
+        loads.began(expecting: nil)   // the pedal may come back on another preset: nothing on screen counts until it is read
         endAuditionsOnDisconnect()
         endAgentDialogs(.failed(AgentBridge.bundledContract?.errors.notConnected ?? "The pedal disconnected."), pedalGone: true)
         eventTask?.cancel()
@@ -330,6 +333,7 @@ final class PedalStore {
 
     private func startSession() async {
         guard let transport else { return }
+        let load = loads.began(expecting: nil)
         let s = Session(transport: transport, tap: recorder.tap)
         session = s
         resetTempoScreen()   // a new connection starts with the pedal's tempo screen closed
@@ -346,6 +350,7 @@ final class PedalStore {
         } catch {
             self.error = "Sync failed: \(error)"
             append("Sync failed: \(error)")
+            if state != nil { finishLoad(load) }   // a reconnect: the last link's values are still on screen
         }
     }
 
@@ -475,16 +480,27 @@ final class PedalStore {
         abandonTempo()   // pending tempo writes belong to the old preset
         return Task {
             guard await stopAnyAudition("the preset switch") else { return false }
-            loads.began(expecting: index); defer { loads.ended() }
+            let load = loads.began(expecting: index); defer { finishLoad(load) }
             do { let st = try await session.selectPreset(index: index); await applyState(st, presetLoad: true); return true }
-            catch { append("Preset change failed: \(error)"); requestState(); return false }
+            catch { append("Preset change failed: \(error)"); return false }
         }
     }
     /// A footswitch (or MIDI) loaded another preset: the session asks for its state. If that answer is lost, ask again.
     private func pedalChangedPreset(to index: Int) {
-        loads.began(expecting: index)
-        let scope = loads.scope
-        Task { try? await Task.sleep(for: .seconds(1)); if loads.loading, loads.scope == scope { await refreshState() } }
+        finishLoad(loads.began(expecting: index), after: 1)
+    }
+    /// A load that is over, or should be. When its state never came, the editor doesn't know which preset the pedal is
+    /// on: it asks again (five times at most), and until a read is in, edits and an assistant's calls wait (PresetLoads).
+    func finishLoad(_ load: Int, after seconds: Double = 0) {
+        Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            for _ in 0..<5 {
+                guard loads.ended(load), session != nil else { return }
+                await refreshState()
+                guard loads.loading else { return }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
     /// An assignment waiting on the "save changes?" prompt (the pedal drops unsaved edits on an assignment).
     struct PendingAssignment: Equatable { var slot: FootswitchSlot; var index: Int }
@@ -514,7 +530,7 @@ final class PedalStore {
         guard let session else { return false }
         guard await stopAnyAudition("the footswitch assignment") else { return false }
         abandonTempo()   // the pedal reloads the preset
-        loads.began(expecting: nil); defer { loads.ended() }
+        let load = loads.began(expecting: nil); defer { finishLoad(load) }
         do {
             let st = try await session.assignFootswitch(slot: slot, presetIndex: index)
             await applyState(st, presetLoad: true)
@@ -536,7 +552,7 @@ final class PedalStore {
         guard await stopAnyAudition("Discard") else { return false }
         abandonTempo()
         let index = presetIndex
-        loads.began(expecting: index); defer { loads.ended() }
+        let load = loads.began(expecting: index); defer { finishLoad(load) }
         do {
             let st = try await session.selectPreset(index: index)
             await applyState(st, presetLoad: true)
@@ -1060,7 +1076,7 @@ final class PedalStore {
         let origin = st.presetIndex
         var caps: [Int: [Int]] = [:], cabs: [Int: [Int]] = [:]
         scanning = 0
-        loads.began(expecting: origin); defer { loads.ended() }
+        let load = loads.began(expecting: origin); defer { finishLoad(load) }
         var complete = true
         for i in 0..<presetNames.count where !presetNames[i].isEmpty {
             do {

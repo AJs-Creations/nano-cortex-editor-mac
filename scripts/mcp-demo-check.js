@@ -145,6 +145,71 @@ const ui = () => remote('/ui');
   setTimeout(() => remote('/fakehooks?dropstate=0'), 600);
   let next = await call('get_current_preset');
   check('get_current_preset waits for a preset that is loading', next.ok && next.result.number === 5, next.result ? next.result.number : next);
+  // The demo pedal keeps one live sound through a footswitch change, so the amount is put back to G before each check:
+  // an edit that lands on the wrong preset shows as `other`.
+  const G = pre0.result.gate.reduction, other = G > 50 ? G - 33 : G + 33;
+  const arrive = async (n) => { for (let i = 0; i < 100; i++) { const p = await call('get_current_preset'); if (p.ok && p.result.number === n) return p; await sleep(50); } return { ok: false, error: 'preset ' + n + ' never came' }; };
+  const putBack = async () => { const p = await call('set_gate', { reduction: G }); await sleep(400); if (!p.ok) check('the gate is put back between the checks', false, p); };
+  const change = (n) => remote('/audition?pedalpreset=' + (n - 1));
+  // A knob used before the new state is in starts from the old preset's amount: nothing is sent.
+  await remote('/fakehooks?dropstate=1');
+  await change(8);
+  await remote('/live?drag=gate&wait=0&v=' + other);
+  await remote('/live?drag=gate&release=1&wait=0&v=' + other);
+  await remote('/fakehooks?dropstate=0');
+  next = await arrive(8);
+  check('a gate knob turned while a preset loads changes nothing on it', next.ok && next.result.gate.reduction === G && !next.result.unsaved, next.result ? next.result.gate : next);
+  // An edit made while B loads waits and lands on B.
+  await remote('/fakehooks?dropstate=1');
+  await change(5);
+  setTimeout(() => remote('/fakehooks?dropstate=0'), 600);
+  next = await call('set_gate', { reduction: other });
+  let there = await arrive(5);
+  check('an edit waits for a preset that is loading, and lands on it', next.ok && there.ok && there.result.gate.reduction === other, { next, gate: there.result && there.result.gate });
+  // The pedal goes on to C while it waits: not on C.
+  await putBack();
+  await remote('/fakehooks?dropstate=1');
+  await change(6);
+  let pending = call('set_gate', { reduction: other });
+  await sleep(300);
+  await change(7);
+  await remote('/fakehooks?dropstate=0');
+  next = await pending; there = await arrive(7);
+  check('an edit made while B loads never lands on C', !next.ok && next.error === errors.busy && there.ok && there.result.gate.reduction === G, { next, gate: there.result && there.result.gate });
+  // apply_tone: the preset changes while its writes wait, and while the state is read back (the gate already sent then).
+  await putBack();
+  await remote('/fakehooks?delay=300');
+  pending = call('apply_tone', { amp: { gain: 4, bass: 4, mid: 4 }, gate: { reduction: other } });
+  await sleep(400);
+  await change(5);
+  next = await pending;
+  await remote('/fakehooks?delay=0');
+  there = await arrive(5);
+  check('apply_tone: no success when a preset change dropped its writes, none on the new preset', !next.ok && next.error === errors.busy && there.ok && there.result.gate.reduction === G, { next, gate: there.result && there.result.gate });
+  await putBack();
+  await remote('/fakehooks?reply=500');   // the writes are out after 0.3 s, the read goes at 0.55 and is answered at 1.05
+  pending = call('apply_tone', { gate: { reduction: other } });
+  await sleep(300);
+  await change(6);                        // reported at 0.8
+  next = await pending;
+  await remote('/fakehooks?reply=5');
+  await arrive(6);
+  check('apply_tone: no success when the preset changes during the read-back', !next.ok && next.error === errors.busy, next);
+  // The first read after connecting.
+  await remote('/disconnect');
+  pending = remote('/demo?reply=700');
+  for (let i = 0; i < 100 && (await remote('/state')).link !== 'connected'; i++) await sleep(20);
+  next = await call('get_current_preset');
+  check('get_current_preset waits for the first read after connecting', next.ok && next.result.number === pre0.result.number, next);
+  await pending;
+  await remote('/disconnect');
+  pending = remote('/demo?reply=700');
+  for (let i = 0; i < 100 && (await remote('/state')).link !== 'connected'; i++) await sleep(20);
+  next = await call('set_gate', { reduction: G });
+  check('an edit waits for the first read after connecting', next.ok, next);
+  await pending;
+  await remote('/fakehooks?reply=5');
+  await call('discard_edits');
   await remote('/fakehooks?dropstate=1');
   await remote('/audition?pedalpreset=' + (pre0.result.number - 1));
   next = await call('get_current_preset');

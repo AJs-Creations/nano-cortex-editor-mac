@@ -93,7 +93,7 @@ final class DevRemote {
             if let m = store.metadata { out["presets"] = m.presetNames; out["captures"] = m.captureNames; out["irs"] = m.irNames }
             return json(out)
         case "/connect": await store.connect(); return json(["link": "\(store.link)"])
-        case "/demo": await store.connect(demo: true, firmware: q("firmware")); return json(["link": "\(store.link)", "firmware": store.state?.firmware ?? "", "firmwareNotice": store.firmwareNotice ?? ""])
+        case "/demo": await store.connect(demo: true, firmware: q("firmware"), demoReplyMs: q("reply").flatMap(UInt64.init)); return json(["link": "\(store.link)", "firmware": store.state?.firmware ?? "", "firmwareNotice": store.firmwareNotice ?? ""])
         case "/fxunknown":   // demo: the pedal reports model id `id` (hex varint bytes, e.g. 7E) in `slot`, as a newer firmware could
             guard let slot = Slot(rawValue: q("slot") ?? ""), let hex = q("id"), hex.count % 2 == 0, !hex.isEmpty,
                   let pedal = store.demoPedal else { return json(["ok": false, "error": "demo only; slot=pre1..post3&id=7E"]) }

@@ -104,6 +104,8 @@ final class PresetChangeQueueTests: XCTestCase {
         XCTAssertFalse(sent.contains(31), "neither the effect nor the gate switch")
         XCTAssertEqual(sent.filter { $0 == 26 }.count, 1, "only the one already on its way")
         XCTAssertTrue(sent.contains(30), "the change is acknowledged")
+        let unsent = await session.unsentEdits
+        XCTAssertEqual(unsent, 3, "and counted, so apply_tone doesn't report success")
         // Once the new preset has been read, edits go out again.
         _ = try await session.requestState()
         await session.setGateReduction(percent: 30)

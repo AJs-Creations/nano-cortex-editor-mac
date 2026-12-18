@@ -96,19 +96,39 @@ struct GestureHolds: Equatable {
 /// is shown is the old preset's: no edit goes out and an assistant isn't given it (DECISIONS #51).
 struct PresetLoads: Equatable {
     private(set) var scope = 0
+    /// The preset the editor is on or is loading, as a running number: another one with every load, and when the pedal
+    /// turns out to be on a preset nobody asked for. An assistant's call is good for the one it was made in.
+    private(set) var load = 0
+    /// The current preset hasn't been read yet: after a load, and from the moment a link is made or lost.
     private(set) var loading = false
     private var expected: Int?
+    private var asked: Int?
     private var current: Int?
 
-    /// A load was asked for, or the pedal changed the preset itself. `preset`: the one to wait for (nil: any).
-    mutating func began(expecting preset: Int?) { scope += 1; loading = true; expected = preset }
+    /// A load was asked for, the pedal changed the preset itself, or the link is new. `preset`: the one to wait for
+    /// (nil: any). Returns the load, for `ended`.
+    @discardableResult
+    mutating func began(expecting preset: Int?) -> Int {
+        scope += 1; load += 1; loading = true; expected = preset; asked = preset
+        return load
+    }
     /// A state read is being applied. While loading, one for another preset is an older read still on its way.
     mutating func stateApplied(preset: Int) {
-        if loading { guard expected == nil || expected == preset else { return } } else if current == preset { return }
-        scope += 1; loading = false; expected = nil; current = preset
+        if loading {
+            guard expected == nil || expected == preset else { return }
+            if let asked, asked != preset { load += 1 }
+        } else if current == preset { return } else { load += 1 }
+        scope += 1; loading = false; expected = nil; asked = nil; current = preset
     }
-    /// The load failed, or is over whatever was read.
-    mutating func ended() { loading = false; expected = nil }
+    /// The load `id` is over. True when its state never came: which preset is loaded is unknown then, so it still counts
+    /// as loading, and the next read counts whatever preset it is.
+    mutating func ended(_ id: Int) -> Bool {
+        guard loading, load == id else { return false }
+        expected = nil
+        return true
+    }
+    /// Disconnected.
+    mutating func reset() { scope += 1; load += 1; loading = false; expected = nil; asked = nil; current = nil }
 }
 
 /// One drag of a knob.

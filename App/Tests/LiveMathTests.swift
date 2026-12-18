@@ -241,7 +241,59 @@ final class KnobEditTests: XCTestCase {
         XCTAssertEqual(l.scope, after, "a plain refresh ends no edit")
         l.stateApplied(preset: 5)
         XCTAssertNotEqual(l.scope, after, "the pedal turns out to be on another preset")
-        l.began(expecting: nil); l.ended()
-        XCTAssertFalse(l.loading, "a load that failed")
+    }
+
+    /// A knob used after the switch and before the new state is read starts from the old preset's amount: it writes nothing.
+    func testAKnobUsedWhileAPresetLoadsWritesNothing() {
+        var l = PresetLoads()
+        l.stateApplied(preset: 0)
+        l.began(expecting: 4)
+        var drag = KnobDrag(y: 0, norm: 0.7, scope: l.scope)
+        var field = KnobEntry(text: "70%", scope: l.scope)
+        drag.moved(to: 71); field.type("71")
+        XCTAssertTrue(l.loading, "every edit write is held back while this is true (editWrite)")
+        l.stateApplied(preset: 4)
+        XCTAssertFalse(drag.alive(in: l.scope)); XCTAssertNil(drag.released(shown: 71, in: l.scope, step: 1))
+        XCTAssertNil(field.submitted(in: l.scope))
+    }
+
+    /// The old preset's amounts never count as the new one's because its state read failed.
+    func testALoadWhoseStateNeverCameStaysUnread() {
+        var l = PresetLoads()
+        l.stateApplied(preset: 0)
+        let load = l.began(expecting: 4)
+        XCTAssertTrue(l.ended(load)); XCTAssertTrue(l.loading, "nobody knows which preset is loaded")
+        l.stateApplied(preset: 0)
+        XCTAssertFalse(l.loading, "the pedal had stayed where it was: the next read counts")
+        XCTAssertFalse(l.ended(load), "read: nothing left to ask for")
+        let first = l.began(expecting: 4), second = l.began(expecting: 6)
+        XCTAssertFalse(l.ended(first), "a newer load is not ended by an older one")
+        l.stateApplied(preset: 0)
+        XCTAssertTrue(l.loading, "still waiting for the newer one")
+        XCTAssertTrue(l.ended(second))
+        l.reset(); XCTAssertFalse(l.loading)
+    }
+
+    /// An assistant's call made while preset B loads is bound to B: not to C, whichever way the pedal gets there.
+    func testALoadIsAnotherOneWhenThePedalMovesOn() {
+        var l = PresetLoads()
+        let connecting = l.began(expecting: nil)
+        l.stateApplied(preset: 0)
+        XCTAssertEqual(l.load, connecting, "the first read after connecting")
+        let b = l.began(expecting: 1)
+        l.stateApplied(preset: 1)
+        XCTAssertEqual(l.load, b, "B has been read: the call may go on")
+        l.stateApplied(preset: 1)
+        XCTAssertEqual(l.load, b, "a plain refresh")
+        let again = l.began(expecting: 1)
+        let c = l.began(expecting: 2)
+        l.stateApplied(preset: 2)
+        XCTAssertNotEqual(again, c); XCTAssertEqual(l.load, c)
+        let d = l.began(expecting: 3)
+        _ = l.ended(d); l.stateApplied(preset: 2)
+        XCTAssertNotEqual(l.load, d, "asked for D, found on C")
+        let before = l.load
+        l.stateApplied(preset: 5)
+        XCTAssertNotEqual(l.load, before, "a change nobody reported")
     }
 }

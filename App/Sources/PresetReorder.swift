@@ -123,7 +123,7 @@ extension PedalStore {
             return true
         case "discard":
             guard let session else { return false }
-            loads.began(expecting: current); defer { loads.ended() }
+            let load = loads.began(expecting: current); defer { finishLoad(load) }
             do {
                 let st = try await session.selectPreset(index: current)
                 await applyState(st, presetLoad: true)

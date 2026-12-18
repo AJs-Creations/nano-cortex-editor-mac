@@ -41,6 +41,8 @@ public actor Session {
     private static let presetEdits: Set<UInt32> = [26, 28, 31, 62, 94, 99, 136, 145]
     /// The preset changed on the pedal and its state hasn't been read yet: edits made until then were meant for the old one.
     private var presetUnread = false
+    /// Preset edits that never went out since connecting: dropped by a preset change on the pedal, or a failed write.
+    public private(set) var unsentEdits = 0
     /// The streamed transfer going out now ("capture upload", "IR download", "capture preview"), nil when none.
     public private(set) var streamBusy: String?
     private var streamSenders: [UInt64: Task<Void, Never>] = [:]
@@ -175,13 +177,14 @@ public actor Session {
         let dropped = queue.filter { Self.isEdit($0.bytes) }
         guard !dropped.isEmpty else { return }
         queue.removeAll { Self.isEdit($0.bytes) }
+        unsentEdits += dropped.count
         emit.yield(.log("Dropped \(dropped.count) waiting edit(s): the preset changed on the pedal"))
         for job in dropped { job.waiters.forEach { $0.resume(returning: false) } }
     }
     private static func isEdit(_ bytes: [UInt8]) -> Bool { Frame.type(of: bytes).map(presetEdits.contains) ?? false }
 
     private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil) {
-        if presetUnread, Self.isEdit(bytes) { emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
+        if presetUnread, Self.isEdit(bytes) { unsentEdits += 1; emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
         if let key, let i = queue.firstIndex(where: { $0.key == key }) {
             queue[i].bytes = bytes; queue[i].label = label
             if let waiter { queue[i].waiters.append(waiter) }
@@ -206,6 +209,7 @@ public actor Session {
                 do { try await transport.write(job.bytes); ok = true }
                 catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
             }
+            if !ok, Self.isEdit(job.bytes) { unsentEdits += 1 }
             job.waiters.forEach { $0.resume(returning: ok) }
         }
         pumping = false

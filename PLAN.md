@@ -92,7 +92,14 @@ needs only the pedal's EXIT+CAPTURE press.
 the chain, the knob, the inspector note, the dev remote and the assistants' replies use it. The demo pedal keeps raw
 values outside the range (`-demo.gateRaw 82`).
 **Found:** the live report of a gate turn (26, control 11) clamped the same way, so it changed too.
-**Decisions:** #50. **Next:** the true scale, measured on the pedal.
+**Then, from the review of the Electron fix:** an edit belongs to the preset it was made on (knobs, value fields, queued
+writes, assistants' calls), and nothing counts as the current preset until it has been read (#51; `PresetLoads`, the
+contract's `errors.busy` line).
+**Known, not changed (older than this fix):** after a preset change the cab's level and filters keep the last preset's
+amounts on screen until the cab is read; an effect's knobs start from its defaults until its values are read; a
+confirmation dialog of an assistant (cab mic, Save) stays open when the preset changes on the pedal and then acts on the
+new one; for a cab that plays from the library, `get_current_preset` gives the last cab's level and filters.
+**Decisions:** #50, #51. **Next:** the true scale, measured on the pedal.
 
 ### 2026-11-24 — MCP hardware session, effect values, ChatGPT check, 1.3.0 docs (rows 43, 44)
 **Model:** Fable (leader), Sonnet for the docs · **Did:** effect values re-measured against the official app and fixed in
