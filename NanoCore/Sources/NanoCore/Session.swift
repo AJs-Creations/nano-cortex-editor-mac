@@ -37,6 +37,8 @@ public actor Session {
     // Write queue
     private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>]; var request: UInt64? = nil; var assistant = false }
     private var queue: [Job] = []
+    /// What waits to go out, in order (for the tests).
+    var waiting: [String] { queue.map(\.label) }
     private var pumping = false
     /// Messages that change the loaded preset: knobs, slots, on/off, expression, cab, effects, tempo.
     private static let presetEdits: Set<UInt32> = [26, 28, 31, 62, 94, 99, 136, 145]

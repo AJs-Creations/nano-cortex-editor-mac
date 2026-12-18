@@ -138,12 +138,20 @@ final class PresetChangeQueueTests: XCTestCase {
     func testAnAssistantsEditTheUserReplacedIsCounted() async throws {
         for (assistantFirst, assistantSecond, replaced) in [(true, false, 1), (false, true, 0), (true, true, 0), (false, false, 0)] {
             let (pedal, session) = try await connected()
-            await slow(pedal, 80)
+            // The knob's write is held until the other two have been asked for.
+            let (open, opening) = AsyncStream<Void>.makeStream()
+            await pedal.setWriteGate { if Frame.type(of: $0) == 26, $0 == Writes.amp(.gain, 100) { for await _ in open { break } } }
+            let until: (String) async throws -> Void = { label in
+                let end = Date() + 8
+                while await session.waiting != [label] { guard Date() < end else { XCTFail("never waited: \(label)"); opening.finish(); throw CancellationError() }; try await Task.sleep(for: .milliseconds(2)) }
+            }
             async let ahead: Bool = session.setAmp(.gain, 100)
             while await !session.isBusy { await Task.yield() }
+            while await !session.waiting.isEmpty { await Task.yield() }   // it is on its way
             async let one: Void = Session.$forAssistant.withValue(assistantFirst) { await session.setGateReduction(percent: 40) }
-            try await Task.sleep(for: .milliseconds(20))
+            try await until("Gate reduction 40%")
             async let two: Void = Session.$forAssistant.withValue(assistantSecond) { await session.setGateReduction(percent: 60) }
+            try await until("Gate reduction 60%"); opening.finish()
             _ = await (ahead, one, two)
             let l = await session.editLosses, sent = await pedal.writes
             XCTAssertEqual(l.replaced, replaced, "\(assistantFirst), \(assistantSecond)"); XCTAssertEqual(l.unsent, 0)
