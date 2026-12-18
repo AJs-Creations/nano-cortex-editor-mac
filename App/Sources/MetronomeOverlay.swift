@@ -524,26 +524,25 @@ private struct LevelsPanel: View {
 private struct PedalMetronomeTab: View {
     @Environment(Metronome.self) private var metro
     @Environment(PedalStore.self) private var store
-    @State private var bpmText = ""
+    @State private var bpmEntry: KnobEntry?
     @FocusState private var bpmFocused: Bool
     var body: some View {
-        let m = store.pedalMetronome, locked = store.tempoLocked, value = store.presetTempo ?? 120
+        let m = store.pedalMetronome, locked = store.tempoLocked, value = store.shownTempo ?? 120, scope = store.loads.scope
         VStack(spacing: 0) {
             HStack(spacing: 16) {
                 Button { step(-1) } label: { Image(systemName: "minus") }.buttonStyle(ThemedButton()).disabled(locked || value <= Tempo23.range.lowerBound)
                     .help("Slower (−1, hold Shift for −10)").accessibilityIdentifier("pmetro-down")
-                TextField("", text: $bpmText, onCommit: { commit() })
+                TextField("", text: Binding(get: { bpmEntry?.text ?? shown(store.shownTempo) }, set: { if bpmEntry == nil { bpmEntry = KnobEntry(text: shown(store.shownTempo), scope: scope) }; bpmEntry?.type($0) }), onCommit: { commit() })
                     .textFieldStyle(.plain).font(Theme.font(56, .semibold)).monospacedDigit().foregroundStyle(locked ? Theme.dim : Theme.text).multilineTextAlignment(.center)
                     .frame(width: 160, height: 64)
                     .focused($bpmFocused)
                     .disabled(locked)
-                    .onExitCommand { bpmText = shown(store.presetTempo); bpmFocused = false }
+                    .onExitCommand { bpmEntry = nil; bpmFocused = false }
                     .onChange(of: bpmFocused) { _, f in
                         metro.editingField = f ? "pedal-bpm" : (metro.editingField == "pedal-bpm" ? nil : metro.editingField)
                         if !f { commit() }
                     }
-                    .onAppear { bpmText = shown(store.presetTempo) }
-                    .onChange(of: store.presetTempo) { _, v in if !bpmFocused { bpmText = shown(v) } }
+                    .onChange(of: scope) { bpmEntry = nil }
                     .accessibilityIdentifier("pmetro-bpm")
                 Button { step(1) } label: { Image(systemName: "plus") }.buttonStyle(ThemedButton()).disabled(locked || value >= Tempo23.range.upperBound)
                     .help("Faster (+1, hold Shift for +10)").accessibilityIdentifier("pmetro-up")
@@ -610,13 +609,9 @@ private struct PedalMetronomeTab: View {
     private func shown(_ v: Double?) -> String { v.map(Tempo23.format) ?? "–" }
     private func step(_ d: Double) {
         let n = NSEvent.modifierFlags.contains(.shift) ? d * 10 : d
-        store.nudgeTempo((store.presetTempo ?? 120) + n)
+        store.nudgeTempo((store.shownTempo ?? 120) + n)
     }
-    private func commit() {
-        guard let v = TypedNumber.commitDecimal(bpmText, range: Tempo23.range), !store.tempoLocked else { bpmText = shown(store.presetTempo); return }
-        if v != store.presetTempo { store.setTempo(v, live: false) }
-        bpmText = shown(v)
-    }
+    private func commit() { let typed = bpmEntry; bpmEntry = nil; store.typedTempo(typed) }
 }
 
 /// The pedal's 21 time signatures, in the official app's order, as a themed drop-down.

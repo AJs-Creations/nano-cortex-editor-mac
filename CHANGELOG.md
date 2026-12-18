@@ -31,6 +31,11 @@ The release workflow copies the section of a version into its GitHub Release not
   went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost. AI assistants are told
   that Save as was *sent*, not that it was saved: the pedal doesn't confirm that part.
 - **Edits the pedal did not take** no longer stay on screen as if they had arrived: the editor reads the pedal again.
+- **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before another
+  preset loads are dropped instead of changing the new preset's tempo, and Return in a tempo field you didn't type into sends
+  nothing. A step or a tap is no longer undone when the editor happens to read the same preset before it is written, and a
+  tempo the pedal did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer or a tap
+  on the pedal no longer takes the place of the preset's tempo.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and

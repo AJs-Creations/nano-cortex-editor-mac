@@ -327,8 +327,12 @@ final class AgentBridge {
             if store.tempoLocked { throw MCPRefusal("An external MIDI clock sets the tempo right now, so it can't be changed.") }
             let value: Double
             switch MCPRules.tempo(bpm, nanos23: store.tempo23, messages: messages) { case .success(let v): value = v; case .failure(let r): throw r }
-            store.setTempo(value, live: false)
-            try? await Task.sleep(for: .milliseconds(200))
+            // Nothing to send only when the preset has it, nothing is under way and the pedal plays it.
+            if !store.hasTempo(value) {
+                store.setTempo(value, live: false)
+                _ = await until(seconds: 5) { !self.store.live.edits.waiting("tempo") }; try stillOn(load)
+                guard !store.live.edits.open("tempo") else { throw MCPRefusal("The pedal did not take the tempo. Read the preset again (get_current_preset) and repeat it.") }
+            }
             let shown = store.presetTempo ?? value
             let summary = "tempo \(MCPValidator.format(shown)) BPM"
             return (["summary": .string(summary), "tempo": ["bpm": .number(shown)]], summary)
