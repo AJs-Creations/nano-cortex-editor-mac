@@ -159,6 +159,16 @@ const ui = () => remote('/ui');
   await remote('/fakehooks?dropstate=0');
   next = await arrive(8);
   check('a gate knob turned while a preset loads changes nothing on it', next.ok && next.result.gate.reduction === G && !next.result.unsaved, next.result ? next.result.gate : next);
+  // The same after a switch made in the editor.
+  await remote('/fakehooks?dropstate=1');
+  const switching = remote('/preset?i=8');
+  await sleep(200);
+  await remote('/live?drag=gate&wait=0&v=' + other);
+  await remote('/live?drag=gate&release=1&wait=0&v=' + other);
+  await remote('/fakehooks?dropstate=0');
+  await switching;
+  next = await arrive(9);
+  check('a gate knob turned right after a switch in the editor changes nothing on the new preset', next.ok && next.result.gate.reduction === G && !next.result.unsaved, next.result ? next.result.gate : next);
   // An edit made while B loads waits and lands on B.
   await remote('/fakehooks?dropstate=1');
   await change(5);
