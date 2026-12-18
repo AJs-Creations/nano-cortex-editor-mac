@@ -96,9 +96,9 @@ final class AgentBridge {
     let contract: MCPContract?
     weak var server: AgentServer?
 
-    init(store: PedalStore, cloud: CloudController) {
+    init(store: PedalStore, cloud: CloudController, contract: MCPContract? = AgentBridge.bundledContract) {
         self.store = store; self.cloud = cloud
-        contract = Self.bundledContract
+        self.contract = contract
     }
 
     /// How long an assistant's dialog waits for the user (PROTOCOL.md §4: 9 minutes; the helper gives up at 10). Debug
