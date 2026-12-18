@@ -411,7 +411,7 @@ final class FXMappingTests: XCTestCase {
         let session = Session(transport: pedal)
         _ = try await session.connect()
         let got = FXReplyLog()
-        let listener = Task { for await e in session.events { if case .fxParams(let s, let f) = e { got.add(s, f) } } }
+        let listener = Task { for await e in session.events { if case .fxParams(let s, let f, asked: _) = e { got.add(s, f) } } }
         defer { listener.cancel() }
         var h = FakePedal.Hooks(); h.dropFXReads = true; await pedal.setHooks(h)
         await session.readFXParams([.pre1])

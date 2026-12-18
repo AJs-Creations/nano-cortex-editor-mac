@@ -24,6 +24,17 @@ The release workflow copies the section of a version into its GitHub Release not
   change they ask for is never made on a preset the pedal switched to in the meantime, and a tone that did not fully
   arrive is no longer reported as done. If you move the same knob while the assistant's change still waits, yours is sent
   and the assistant is told.
+- **Save:** Save and Save as first wait until every edit on screen is on the pedal, switches included, also one made while
+  they wait. When one did not arrive, nothing is saved until the pedal has been read again. Save only reports success when
+  the pedal has confirmed it, and it never saves over the preset the pedal was switched to in the meantime. **Save and
+  switch**, **Save and assign** and **Save and reorder** go on only after a confirmed save. Anything changed after the save
+  went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost. AI assistants are told
+  that Save as was *sent*, not that it was saved: the pedal doesn't confirm that part.
+- **Edits the pedal did not take** no longer stay on screen as if they had arrived: the editor reads the pedal again.
+- **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
+  knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
+  switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and
+  can't change an unknown level.
 
 ## [1.3.0] - 2026-11-24
 

@@ -170,7 +170,7 @@ extension DevRemote {
 
         var blocks: [String: Any] = [:]
         for (slot, b) in store.blocks { blocks[slot.rawValue] = ["model": b.model?.name ?? "", "on": b.on, "values": b.values] }
-        return ["notice": store.notice ?? "", "dirty": store.dirty, "dirtyForPrompt": store.dirtyForPrompt, "movePrompt": store.reorder.prompt != nil, "moving": store.reorder.moving, "editsInFlight": store.live.edits.inFlight,
+        return ["notice": store.notice ?? "", "dirty": store.dirty, "dirtyForPrompt": store.dirtyForPrompt, "movePrompt": store.reorder.prompt != nil, "moving": store.reorder.moving, "editsInFlight": store.live.edits.waiting ? 1 : 0,
                 "presetUnknown": store.reorder.knowledge.unknown, "presetIndex": store.presetIndex,
                 "expressionPosition": store.live.expressionPosition ?? -1, "applied": store.live.applied, "refreshes": store.live.refreshes,
                 "amp": Dictionary(uniqueKeysWithValues: store.amp.map { ($0.key.rawValue, $0.value) }), "captureVolumeDb": store.captureVolumeDb,

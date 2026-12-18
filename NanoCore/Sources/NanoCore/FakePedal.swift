@@ -70,6 +70,8 @@ public struct DemoState: Sendable {
     public static let cloudIdSlot = 5
     public static let demoCloudId = "5D3E0C10-0D00-4A11-8C55-0000000000A5"
 
+    /// A cab "slot" beyond the five: the preset plays it straight from the library.
+    var cabName: String { cabSlot == 0 ? "" : cabSlot <= irNames.count ? irNames[cabSlot - 1] : "412 From The Library" }
     public static func demo() -> DemoState {
         let presets = (1...64).map { i -> String in i <= 24 ? ["Princeton Clean", "JP2C Lead", "Jubilee Crunch", "5150 Rhythm", "VH4 Ambient Lead", "SVT Bass", "Tremolo Surf", "Funk Wah", "Fuzz Wall", "Octave Down Riff"][(i - 1) % 10] + (i > 10 ? " \((i - 1) / 10 + 1)" : "") : "" }
         let captures = ["Silver Jubilee Ch1", "5150 Lead", "JP2C Ch3", "Princeton 65", "VH4 Ch3", "SVT Classic", "Plexi 1959 Bright", "AC30 Top Boost", "Deluxe Reverb Vib", "Dumble ODS", "Recto Modern", "JCM800 2203", "Bassman 59", "Matchless DC30", "Friedman BE100", "Soldano SLO", "Orange OR50", "Two Rock Classic", "Bogner Ecstasy Blue", "Hiwatt DR103", "Trainwreck Express", "Fryette Deliverance", "EVH 5153 Red", "Darkglass B7K", "Tone King Imperial"]
@@ -100,7 +102,7 @@ public enum StateEncoder {
         w = w.bytes(31, Slot.allCases.map { s.fxOn[$0] == true ? 0 : 1 })
         let capName = s.previewCapture ?? (s.captureSlot > 0 ? s.captureNames[s.captureSlot - 1] : "")
         w = w.message(32, ProtoWriter().int(1, 1).string(2, capName).string(3, "demo-id"))
-        let irName = s.cabSlot > 0 ? s.irNames[s.cabSlot - 1] : ""
+        let irName = s.cabName
         w = w.message(33, ProtoWriter().int(1, 1).string(2, irName).string(3, irName + "/" + s.cabMic + "/\(s.cabPosition - 1)"))
         if s.dirty { w = w.int(41, 1) }
         w = w.int(44, UInt64(s.captureVolumeRaw)).float32(46, 440)
@@ -165,7 +167,7 @@ public actor FakePedal: NanoTransport {
     public var replyDelayMs: UInt64 = 5
 
     /// The sound as last saved: a preset change reloads it, so unsaved edits are dropped like on the real pedal.
-    private var saved: DemoState
+    public private(set) var saved: DemoState
     public init(state: DemoState = .demo()) { self.state = state; self.saved = state }
 
     public nonisolated func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }
@@ -181,11 +183,17 @@ public actor FakePedal: NanoTransport {
     /// `failEdits` makes the write of a live edit fail, as a link in trouble does. `stallCabReads`: the write of a cab read
     /// (95) doesn't come back until the hook is off again, and everything behind it waits.
     /// `dropFXReads` leaves parameter reads (137) unanswered, like a reply lost or late (the session's drain).
-    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0; public init() {} }
+    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, refuseSaves = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0; public init() {} }
     public private(set) var hooks = Hooks()
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
     public func setHooks(_ h: Hooks) { hooks = h }
+    /// Runs, and is waited for, before a write reaches the pedal (the tests hold one back here); what it throws fails the write.
+    public func setWriteGate(_ gate: (@Sendable ([UInt8]) async throws -> Void)?) { writeGate = gate }
+    private var writeGate: (@Sendable ([UInt8]) async throws -> Void)?
+    /// Replies of these types get lost.
+    public func setLostReplies(_ types: Set<UInt32>) { lostReplies = types }
+    private var lostReplies: Set<UInt32> = []
     /// The tempo changes on the pedal itself (hold footswitch I and tap): it plays it and says so with an unsolicited echo.
     public func tapTempoOnPedal(bpm: Double) {
         state.liveTempo = Tempo.clamp(bpm)
@@ -232,7 +240,7 @@ public actor FakePedal: NanoTransport {
 
     // Replies are queued during write() and emitted later, in order, like the real pedal's notifications.
     private var pending: [(body: [UInt8], type: UInt32)] = []
-    private func reply(body: [UInt8], type: UInt32) { pending.append((body, type)) }
+    private func reply(body: [UInt8], type: UInt32) { if !lostReplies.contains(type) { pending.append((body, type)) } }
     private func dirty(_ on: Bool) { state.dirty = on; reply(body: on ? ProtoWriter().int(3, 1).build() : [], type: 115) }
     /// After an edit the pedal reports whether the preset still matches what is saved: an edit put back is clean again.
     private func edited() {
@@ -346,12 +354,14 @@ public actor FakePedal: NanoTransport {
         state.fxModel = saved.fxModel; state.fxOn = saved.fxOn; state.fxParams = saved.fxParams
         state.expression = saved.expression
     }
+    private var lastFlush: [UInt64: Task<Void, Never>] = [:]
     private func flush() {
         let out = pending; pending = []
         guard !out.isEmpty else { return }
-        let delay = replyDelayMs
-        Task { [hub] in
+        let delay = replyDelayMs, before = lastFlush[delay]
+        lastFlush[delay] = Task { [hub] in
             try? await Task.sleep(for: .milliseconds(delay))
+            await before?.value   // in the order they were made, unless the delay was changed in between
             for r in out { for chunk in Frame.chunks(body: r.body, type: r.type, pad: false) { hub.yield(chunk) } }
         }
     }
@@ -359,6 +369,7 @@ public actor FakePedal: NanoTransport {
     public func write(_ bytes: [UInt8]) async throws {
         if hooks.writeDelayMs > 0 { try? await Task.sleep(for: .milliseconds(hooks.writeDelayMs)) }
         if hooks.failEdits, let type = Frame.type(of: bytes), [26, 28, 31, 94, 99, 136].contains(type) { throw TransportError.notConnected }
+        try await writeGate?(bytes)
         while hooks.stallCabReads, Frame.type(of: bytes) == 95 { try? await Task.sleep(for: .milliseconds(20)) }
         defer { flush() }
         writes.append(bytes)
@@ -381,6 +392,7 @@ public actor FakePedal: NanoTransport {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }
             reply(body: StateEncoder.dump(state, withLists: f.int(3) == nil), type: 2)
+        case 3 where hooks.refuseSaves: reply(body: ProtoWriter().int(3, f.int(3) ?? 0).build(), type: 4)
         case 3:   // save
             state.presetTempos[Int(f.int(3) ?? 0)] = state.tempo
             state.dirty = false; saved = state
@@ -423,7 +435,7 @@ public actor FakePedal: NanoTransport {
             if let m = f.message(3) { if let mic = m.string(4) { state.cabMic = mic }; if let p = m.int(3) { state.cabPosition = Int(p) + 1 } }
             edited()
         case 95:  // cab refresh → type 96
-            let name = state.cabSlot > 0 ? state.irNames[state.cabSlot - 1] : ""
+            let name = state.cabName
             let rec = ProtoWriter().int(1, UInt64(max(0, state.cabSlot - 1))).string(2, name).int(3, UInt64(state.cabPosition - 1)).string(4, state.cabMic).string(5, name + "/" + state.cabMic + "/\(state.cabPosition - 1)")   // 0-based in the name, as on the pedal
             let p = ProtoWriter().float32(1, Float(Cab.levelDbToNormalized(state.cabLevelDb))).float32(2, Float(Cab.highPassToNormalized(state.cabHighPassHz))).float32(3, Float(Cab.lowPassToNormalized(state.cabLowPassHz)))
             reply(body: ProtoWriter().int(1, 6).int(3, 1).message(5, rec).message(8, p).build(), type: 96)

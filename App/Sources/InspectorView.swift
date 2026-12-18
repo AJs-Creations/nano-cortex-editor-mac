@@ -116,14 +116,15 @@ struct InspectorView: View {
         let micsOn = store.cab.on && store.cab.slot > 0 && !irPreviewing
         return VStack(alignment: .leading, spacing: 0) {
             Section("Tone") {
+                if store.cab.on, store.cab.fromLibrary, !store.cab.loaded { Note("The pedal doesn’t report the level and filters of a cab that plays straight from its library. Click a “?” to type a value.") }
                 LazyVGrid(columns: paramColumns, alignment: .leading, spacing: 18) {
-                    Knob(label: "Level", color: Theme.cab, min: -96, max: 12, step: 0.1, defaultValue: 0, locked: !store.cab.on,
+                    Knob(label: "Level", color: Theme.cab, min: -96, max: 12, step: 0.1, defaultValue: 0, locked: !store.cab.on, unknown: !store.cab.known.contains(.level),
                          value: store.cab.levelDb, format: { Fmt.db($0) },
                          live: { store.setCabLevel($0, commit: false) }, commit: { store.setCabLevel($0, commit: true) })
-                    Knob(label: "High pass", color: Theme.cab, min: 20, max: 800, step: 1, defaultValue: 20, logScale: true, locked: !store.cab.on,
+                    Knob(label: "High pass", color: Theme.cab, min: 20, max: 800, step: 1, defaultValue: 20, logScale: true, locked: !store.cab.on, unknown: !store.cab.known.contains(.highPass),
                          value: store.cab.highPassHz, format: { Fmt.hz($0) },
                          live: { store.setCabHighPass($0, commit: false) }, commit: { store.setCabHighPass($0, commit: true) })
-                    Knob(label: "Low pass", color: Theme.cab, min: 1000, max: 20000, step: 1, defaultValue: 20000, logScale: true, locked: !store.cab.on,
+                    Knob(label: "Low pass", color: Theme.cab, min: 1000, max: 20000, step: 1, defaultValue: 20000, logScale: true, locked: !store.cab.on, unknown: !store.cab.known.contains(.lowPass),
                          value: store.cab.lowPassHz, format: { Fmt.hz($0) },
                          live: { store.setCabLowPass($0, commit: false) }, commit: { store.setCabLowPass($0, commit: true) })
                 }
@@ -134,7 +135,7 @@ struct InspectorView: View {
                     // DECISION #11: mic and position belong to the cab slot on the pedal, not to the preset.
                     Note("Mic and position are stored in cab slot \(store.cab.slot) itself: changing them changes every preset that uses this slot, and no save is needed.")
                 }
-                if store.cab.on, !store.cab.loaded { Note("Reading cab settings from the pedal…") }
+                if store.cab.on, !store.cab.fromLibrary, !store.cab.loaded { Note("Reading cab settings from the pedal…") }
                 // `.params.wide`: flex row, 14 × 28 gaps.
                 HStack(alignment: .top, spacing: 28) {
                     Choice(label: "Mic", locked: !micsOn) {

@@ -146,7 +146,8 @@ preset:
 
 <img src="images/switch-prompt.png" alt="Save changes to JP2C Lead? Switching presets discards edits that haven't been saved to the pedal. Cancel, Don't save, Save and switch" width="420">
 
-**Save** (⌘S) writes the live sound into the current preset.
+**Save** (⌘S) writes the live sound into the current preset. It waits until your last edits are on the pedal; if one did not
+arrive, nothing is saved, the editor reads the pedal again and says so.
 
 **Save as…** (⇧⌘S) writes the current sound, including unsaved edits, into another slot under a new name, then
 switches to it. The preset you started from keeps what it had. Pick a slot (empty ones are at the end) and press
@@ -238,7 +239,8 @@ Info shows **Open in Cortex Cloud** there instead, which opens the capture's pag
 
 <img src="images/inspector-cab.png" alt="The Cab / IR inspector: Level, High pass and Low pass knobs, the microphone and position pickers, the five cab slots, and From the library with a search box, factory cabs and your IRs, each with a ▶ button" width="1000">
 
-**Tone**: Level, High pass and Low pass. **Microphone**: five mics and positions 1–6. Note that mic and position
+**Tone**: Level, High pass and Low pass. A **?** on one of them means that the pedal doesn't report it (the cab is off, or
+plays straight from the library): click it to type a value. **Microphone**: five mics and positions 1–6. Note that mic and position
 are stored **in the cab slot itself**: changing them changes every preset that uses the slot, and no save is needed.
 **Cabs and IRs on the pedal** lists the five cab slots; **Bypass cab** turns the cab off; **Load from library…** works
 as for captures.

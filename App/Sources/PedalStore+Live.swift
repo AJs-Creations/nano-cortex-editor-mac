@@ -12,7 +12,11 @@ import NanoCore
 /// Transient live-sync state. Nothing here survives a disconnect (`PedalStore.resetLive`).
 @MainActor @Observable
 final class LiveSync {
-    @ObservationIgnored var edits = EditGuard()
+    @ObservationIgnored var edits = EditRecords()
+    /// The newest question for the cab's settings: its number (EditRecords.asked), the preset load and the cab slot it is about.
+    @ObservationIgnored var cabAsk: (asked: Int, load: Int, slot: Int)?
+    /// The preset load whose values are being read again after a failed edit.
+    @ObservationIgnored var recovering: Int?
     @ObservationIgnored var gestures = GestureHolds()
     @ObservationIgnored var bypass = BypassHolds()
     /// One coalesced state read for reports the editor can't apply on the spot.
@@ -35,7 +39,7 @@ final class LiveSync {
     func cancelExpression() { readbackTask?.cancel(); readbackTask = nil; readbackAt = .distantPast; expressionPosition = nil; expressionOverrides = [] }
     func reset() {
         cancelRefresh(); cancelExpression()
-        edits.reset(); gestures.reset(); bypass.reset()
+        edits.reset(); gestures.reset(); bypass.reset(); cabAsk = nil; recovering = nil
         recentFXParam = nil; applied = [:]; refreshes = 0
     }
 }
@@ -43,7 +47,7 @@ final class LiveSync {
 extension PedalStore {
     // MARK: unsaved changes
 
-    /// For the "Save changes to …?" prompts: the pedal's report, or an edit write still on its way (EditGuard).
+    /// For the "Save changes to …?" prompts: the pedal's report, or an edit the pedal hasn't got yet (EditRecords).
     /// The header's mark, Save and Discard follow `dirty` alone.
     var dirtyForPrompt: Bool { dirty || live.edits.pending(now: Date()) }
 
@@ -65,24 +69,66 @@ extension PedalStore {
     }
     static let loadingNotice = "The preset is still loading. Nothing was changed."
 
-    /// Sends an edit write and counts it as unsaved until it has gone out (and 300 ms after, unless the pedal reports).
+    /// Sends an edit write under its record `key` (EditRecords), which stays open until the pedal has taken it.
     /// The write belongs to the preset it was made for: if another one is loaded before its turn comes, it doesn't go out.
-    /// `sent` runs once it has.
-    func editWrite(_ op: @escaping @Sendable (Session) async -> Void, sent: (@MainActor () -> Void)? = nil) {
+    /// `sent` runs once the pedal has it.
+    func editWrite(_ key: String, _ op: @escaping @Sendable (Session) async -> Bool, sent: (@MainActor () -> Void)? = nil) {
         guard let session else { return }
         // The last line behind `mayEdit`: nothing meant for the old preset goes to the new one.
         guard !loads.loading else { append("Edit dropped: another preset is loading"); return }
-        live.edits.began()
-        let load = loads.load
+        let edit = live.edits.began(key), load = loads.load
         Task {
             #if DEBUG
             if let editPause { try? await Task.sleep(for: editPause) }
             #endif
-            let current = loads.load == load && !loads.loading
-            if current { await op(session) } else { await session.editNotSent() }
-            live.edits.ended(at: Date())
-            if current { sent?() }
+            var ok = false
+            if loads.load == load, !loads.loading { ok = await op(session) } else { await session.editNotSent() }
+            if live.edits.ended(edit, ok: ok, at: Date()) { editFailed(key) }
+            if ok { sent?() }
         }
+    }
+    /// The pedal didn't take it, so what it reports counts again, and a cab value that isn't there isn't known either.
+    func editFailed(_ key: String) {
+        append("Edit failed: \(key)")
+        let part = key.split(separator: ":").map(String.init)
+        live.gestures.failed(part[0] == "param" ? "fx:\(part[1]):\(part[2])" : key)
+        if part[0] == "switch" { live.bypass.failed("on:\(part[1])") }
+        if let v = CabValue.allCases.first(where: { $0.key == key }) { cab.known.remove(v) }
+        live.expressionOverrides = []
+    }
+
+    // MARK: after a failed edit
+
+    /// After a failed edit the screen shows what the pedal doesn't have: read it again. The records close when the answers are
+    /// on screen (EditRecords.seen), so until then nothing is saved; every further try asks again. What the pedal can't
+    /// tell (a value of an effect that is off, the tone of a cab that is off or from the library) is shown as not read.
+    func recoverEdits() {
+        let failed = live.edits.failed, load = loads.load
+        guard !failed.isEmpty, live.recovering != load, let session else { return }
+        live.recovering = load
+        Task {
+            defer { if live.recovering == load { live.recovering = nil } }
+            let asked = live.edits.asked()
+            if failed.contains("expression") { await readExpression() }
+            guard await refreshState(), loads.load == load else { return }
+            var effects: [Slot] = [], unreadable: Set<String> = []
+            for key in failed where key.hasPrefix("param:") {
+                guard let slot = Slot(rawValue: String(key.split(separator: ":")[1])), var b = blocks[slot] else { continue }
+                if b.on, b.model != nil, b.unknownId == nil { effects.append(slot) } else { b.fromSaved = b.model != nil; blocks[slot] = b; unreadable.insert(key) }
+            }
+            if failed.contains(where: { $0.hasPrefix("cab:") }) {
+                if cab.on, cab.slot > 0, !cab.fromLibrary { askForCab() } else { unreadable.formUnion(CabValue.allCases.map(\.key)) }
+            }
+            live.edits.seen(asked) { unreadable.contains($0) }
+            if !effects.isEmpty { await session.readFXParams(effects, replacing: true, asked: live.edits.asked()) }
+        }
+    }
+    /// A state asked for at `asked` is on screen: what it shows closes the failed edits. An edit it can't know yet had its old
+    /// value put on screen: what is drawn then is wrong until the next read, so there is one.
+    func stateShown(_ asked: Int, held: [String: Double], keepModels: Bool) {
+        let elsewhere = { (key: String) in key.hasPrefix("param:") || key.hasPrefix("cab:") || key == "expression" }
+        live.edits.seen(asked) { !elsewhere($0) && held[$0] == nil && !(keepModels && $0.hasPrefix("model:")) && !($0 == "tempo" && tempoIsOurs) }
+        if live.edits.newer(than: asked).contains(where: { !elsewhere($0) && held[$0] == nil && $0 != "tempo" }) { scheduleStateRefresh(keepModels: false) }
     }
 
     /// A knob moved here (`commit` false while dragging, true at the end): reports for it wait, and the pedal's
@@ -108,8 +154,14 @@ extension PedalStore {
         reorder.knowledge.stateRead()
         if presetLoad { live.cancelRefresh(); live.cancelExpression(); live.bypass.reset() }
     }
-    /// The values a held gesture owns, so a state read in the middle of a drag doesn't yank the knob.
-    func heldValues() -> [String: Double] {
+    /// The values a held gesture owns, so a state read in the middle of a drag doesn't yank the knob, and those set after the
+    /// question that is answered now (`newerThan`).
+    func heldValues(newerThan asked: Int?) -> [String: Double] {
+        func held(_ key: String) -> Bool {
+            if self.held(key) { return true }
+            let parts = key.split(separator: ":").map(String.init), record = parts[0] == "fx" ? "param:\(parts[1]):\(parts[2])" : key
+            return asked.map { live.edits.newer(record, than: $0) } ?? false
+        }
         var out: [String: Double] = [:]
         for k in AmpKnob.allCases where held("amp:\(k.rawValue)") { out["amp:\(k.rawValue)"] = Double(amp[k] ?? 0) }
         if held("capture-volume") { out["capture-volume"] = captureVolumeDb }
@@ -143,6 +195,9 @@ extension PedalStore {
             if !applyFXParam(slot, index: index, raw: raw) { scheduleStateRefresh(keepModels: false) }
         case .fxEnabled(let slot, let on): applyEnable(slot, on: on)
         case .expression(let position): applyExpressionReport(position)
+        case .gateEnabled(let on):
+            if gateOn != on, !live.edits.open("switch:gate") { live.edits.changedOnPedal() }
+            scheduleStateRefresh(keepModels: true)
         case .stateChanged(let keepModels): scheduleStateRefresh(keepModels: keepModels)
         case .settings(let s): applyMonitoringReport(s)
         }
@@ -155,13 +210,16 @@ extension PedalStore {
         switch c {
         case .amp(let k):
             guard !held("amp:\(k.rawValue)") else { return }
+            if amp[k] != raw { live.edits.changedOnPedal() }
             amp[k] = raw
             switch k { case .gain: state?.gain = raw; case .level: state?.level = raw; case .bass: state?.bass = raw; case .mid: state?.mid = raw; case .treble: state?.treble = raw }
         case .captureVolume:
             guard !held("capture-volume") else { return }
+            if Capture.dbToRaw(captureVolumeDb) != raw { live.edits.changedOnPedal() }
             captureVolumeDb = Capture.rawToDb(raw); state?.captureVolumeRaw = raw
         case .gateReduction:
             guard !held("gate-reduction") else { return }
+            if gate != GateReduction(raw: raw) { live.edits.changedOnPedal() }
             gate = GateReduction(raw: raw); state?.gate = gate
         }
     }
@@ -175,6 +233,7 @@ extension PedalStore {
         guard !held("fx:\(slot.rawValue):\(index)") else { return true }
         let value = Self.paramValue(Double(raw) / 255, meta: p.meta)
         guard index >= b.values.count || b.values[index] != value else { return true }
+        if index >= b.values.count || abs(Double(FXParams.normalized(b.values[index], meta: p.meta)) * 255 - Double(raw)) > 0.5 { live.edits.changedOnPedal() }   // not our own write, rounded
         b.set(value, at: index, preset: presetIndex)
         blocks[slot] = b
         saveCurrentValues(slot)   // only this value is now known: a saved set stays marked as saved
@@ -189,7 +248,7 @@ extension PedalStore {
         if live.bypass.keepsLocal("on:\(slot.rawValue)", reportedOn: on, preset: presetIndex, now: Date()) { return }
         guard var b = blocks[slot] else { return }
         let turnedOn = on && !b.on
-        if b.on != on { b.on = on; blocks[slot] = b }
+        if b.on != on { live.edits.changedOnPedal(); b.on = on; blocks[slot] = b }
         state?.fx[slot.rawValue]?.on = on
         if turnedOn, b.model != nil, b.unknownId == nil { readAfterEnable(slot) }   // the pedal reports an effect only while it is on
     }
@@ -298,7 +357,8 @@ extension PedalStore {
         live.refreshPending = false; live.refreshTask = nil; live.refreshKeepModels = true
         live.refreshes += 1
         append("Pedal state changed; refreshing the current preset")
-        do { let st = try await session.requestState(); await applyState(st, presetLoad: false, keepModels: keepModels) }
+        let asked = live.edits.asked()
+        do { let st = try await session.requestState(); await applyState(st, presetLoad: false, keepModels: keepModels, asked: asked) }
         catch { append("Refreshing after a pedal change failed: \(error)") }
     }
 

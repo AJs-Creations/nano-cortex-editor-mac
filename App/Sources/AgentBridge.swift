@@ -141,6 +141,7 @@ final class AgentBridge {
             if MCPRules.needsPedal(name), !store.connected || (store.state == nil && !needsPreset) { throw MCPRefusal(contract.errors.notConnected) }
             if acts, await userBusy() { throw MCPRefusal(contract.errors.busy) }
             if needsPreset { try await presetRead(acts ? load : nil) }
+            if acts || name == "get_current_preset" { try await editsRead() }
             let edits = Self.presetEdits.contains(name), before = edits ? await losses() : .init()
             #if DEBUG
             if let callPause { try? await Task.sleep(for: callPause) }
@@ -177,9 +178,15 @@ final class AgentBridge {
         guard read else { throw MCPRefusal(errors.busy) }
         if let load { try stillOn(load) }
     }
+    /// After an edit the pedal didn't take, the editor shows what the pedal doesn't have: read it again first.
+    private func editsRead() async throws {
+        guard !store.live.edits.failed.isEmpty else { return }
+        store.recoverEdits()
+        guard await until(seconds: 5, { self.store.live.edits.failed.isEmpty || !self.store.connected }), store.connected else { throw MCPRefusal(store.connected ? errors.busy : errors.notConnected) }
+    }
     /// Success is only reported once every write of the call has gone out, to the preset it was made for.
     private func allSent(since before: Session.EditLosses, _ load: Int) async throws {
-        let out = await until(seconds: 5) { self.store.live.edits.inFlight == 0 }
+        let out = await until(seconds: 5) { !self.store.live.edits.waiting }
         try stillOn(load)
         let now = await losses()
         guard out, store.session != nil, now.unsent == before.unsent else {
@@ -306,13 +313,12 @@ final class AgentBridge {
             return (["summary": .string(p.lines.joined(separator: "; ")), "gate": ["on": .bool(store.gateOn), "reduction": store.gateReduction.map { .number(Double($0)) } ?? .null]], p.lines.joined(separator: "; "))
         case "set_cab_tone":
             guard store.cab.on else { throw MCPRefusal("The preset's cab/IR is off; choose a cab slot first (use_cab_slot).") }
-            if a["level_db"] != nil { await loadCabLevel(); try stillOn(load) }
+            await loadCabLevel(); try stillOn(load)
             var p = MCPTonePlan()
             try MCPTone.planCabTone(a, state: toneState(), safety: safety, into: &p)
             guard !p.isEmpty else { throw MCPRefusal("Give at least one of level_db, high_pass_hz, low_pass_hz.") }
             execute(p)
-            let c = store.cab
-            return (["summary": .string(p.lines.joined(separator: "; ")), "cab": ["level_db": .number((c.levelDb * 10).rounded() / 10), "high_pass_hz": .number(c.highPassHz.rounded()), "low_pass_hz": .number(c.lowPassHz.rounded())]],
+            return (["summary": .string(p.lines.joined(separator: "; ")), "cab": .object(cabTone())],
                     p.lines.joined(separator: "; "))
         case "use_capture_slot": return try await useCaptureSlot(a)
         case "use_cab_slot": return try await useCabSlot(a)
@@ -373,7 +379,7 @@ final class AgentBridge {
         case "save_as": return try await saveAs(a, client)
         case "rename": return try await rename(a, client)
         case "load_capture_into_slot", "load_cab_into_slot": return try await loadIntoSlot(a, cab: name == "load_cab_into_slot", client)
-        case "set_cab_mic": return try await setCabMic(a, client)
+        case "set_cab_mic": return try await setCabMic(a, client, load)
         case "assign_footswitch": return try await assignFootswitch(a, client)
 
         // MARK: Cortex Cloud
@@ -418,8 +424,14 @@ final class AgentBridge {
         return ["gain": k(.gain), "bass": k(.bass), "mid": k(.mid), "treble": k(.treble), "level": k(.level), "volume_db": .number((store.captureVolumeDb * 10).rounded() / 10)]
     }
 
+    /// The cab's level and filters; null for one the pedal has not reported for this preset (mcp/PROTOCOL.md).
+    func cabTone() -> [String: JSONValue] {
+        let c = store.cab
+        func v(_ k: PedalStore.CabValue, _ n: Double) -> JSONValue { c.on && c.known.contains(k) ? .number(n) : .null }
+        return ["level_db": v(.level, (c.levelDb * 10).rounded() / 10), "high_pass_hz": v(.highPass, c.highPassHz.rounded()), "low_pass_hz": v(.lowPass, c.lowPassHz.rounded())]
+    }
     func currentPreset() -> JSONValue {
-        let s = store, c = s.cab, factoryCab = s.state?.cabMicAndPosition != nil
+        let s = store, c = s.cab, tone = cabTone(), factoryCab = s.state?.cabMicAndPosition != nil
         let i = s.presetIndex
         return ["number": .number(Double(i + 1)), "name": .string(s.presetName(i)), "unsaved": .bool(s.dirtyForPrompt),
                 "amp": ampJSON(),
@@ -427,8 +439,8 @@ final class AgentBridge {
                             "name": .string(s.captureName), "fromLibrary": .bool(s.captureFromLibrary)],
                 "cab": ["on": .bool(c.on), "slot": c.fromLibrary || c.slot == 0 ? .null : .number(Double(c.slot)), "name": .string(c.name), "factory": .bool(factoryCab),
                         "mic": factoryCab ? .string(c.mic) : .null, "position": factoryCab ? .number(Double(c.position)) : .null,
-                        "mics": .array((factoryCab ? s.cabMicChoices : []).map(JSONValue.string)), "level_db": .number((c.levelDb * 10).rounded() / 10), "high_pass_hz": .number(c.highPassHz.rounded()),
-                        "low_pass_hz": .number(c.lowPassHz.rounded()), "fromLibrary": .bool(c.fromLibrary)],
+                        "mics": .array((factoryCab ? s.cabMicChoices : []).map(JSONValue.string)), "level_db": tone["level_db"]!, "high_pass_hz": tone["high_pass_hz"]!,
+                        "low_pass_hz": tone["low_pass_hz"]!, "fromLibrary": .bool(c.fromLibrary)],
                 "gate": ["on": .bool(s.gateOn), "reduction": s.gateReduction.map { .number(Double($0)) } ?? .null],
                 "effects": .array(Slot.allCases.map { MCPResults.effect(slot: $0, block: s.blocks[$0], preset: i) }),
                 "tempo": ["bpm": s.presetTempo.map(JSONValue.number) ?? .null]]
@@ -446,7 +458,7 @@ final class AgentBridge {
         // The cab level a level_db step is checked against: only one read from the pedal for the slot that plays, and
         // only when the call keeps that slot (review #2); otherwise unknown, and level_db is refused.
         let c = store.cab
-        let cabLevel: Double? = c.loaded && c.on && !c.fromLibrary && c.slot > 0 && (cabSlot == nil || cabSlot == c.slot) ? c.levelDb : nil
+        let cabLevel: Double? = c.known.contains(.level) && c.on && !c.fromLibrary && c.slot > 0 && (cabSlot == nil || cabSlot == c.slot) ? c.levelDb : nil
         return MCPToneState(amp: store.amp, captureVolumeDb: store.captureVolumeDb, cabLevelDb: cabLevel, gateOn: store.gateOn, gateReduction: store.gateReduction,
                             effects: fx, captureNames: caps, irNames: irs)
     }
@@ -488,7 +500,7 @@ final class AgentBridge {
     /// state read back (at most ~3 s).
     private func applyTone(_ a: [String: JSONValue], load: Int) async throws -> (JSONValue, String) {
         var plan: MCPTonePlan
-        if a["cab_tone"]?["level_db"] != nil, a["cab_slot"] == nil || a["cab_slot"]?.intValue == store.cab.slot { await loadCabLevel() }
+        if a["cab_tone"] != nil, a["cab_slot"] == nil || a["cab_slot"]?.intValue == store.cab.slot { await loadCabLevel() }
         let before = await losses()
         try stillOn(load)
         switch MCPTone.plan(applyTone: a, state: toneState(cabSlot: a["cab_slot"]?.intValue), safety: safety, messages: messages) { case .success(let p): plan = p; case .failure(let r): throw r }
@@ -520,6 +532,7 @@ final class AgentBridge {
         if !read { read = await store.refreshState(timeout: 3); try stillOn(load) }
         guard read else { throw MCPRefusal("The changes were sent, but the pedal did not answer when they were read back. Read the preset again (get_current_preset) to see what it holds.") }
         try? await Task.sleep(for: .milliseconds(300))
+        if plan.cabSlot != nil { await loadCabLevel() }
         try stillOn(load)
         return (["changes": .array(plan.lines.map(JSONValue.string)), "preset": currentPreset()], "apply_tone: " + plan.lines.joined(separator: "; "))
     }
@@ -584,10 +597,12 @@ final class AgentBridge {
         if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
         let i = store.presetIndex, name = store.presetName(i)
         if let r = MCPRules.save(unsaved: store.dirtyForPrompt, number: i + 1, messages: messages) { throw r }
+        let sound = store.currentSound   // the pedal may go to another preset while the dialog is open
         guard try await confirm("save", askedBy: client, title: "Save changes to preset \(i + 1) “\(name)”?",
                             lines: ["The unsaved edits are written into this preset on the pedal, replacing what it has stored."], button: "Save")
         else { throw MCPRefusal(errors.cancelled) }
-        guard await store.save() else { throw MCPRefusal("The pedal did not save the preset (see the editor's message).") }
+        let saved = await store.save(sound)
+        guard saved.ok else { throw MCPRefusal(saved.text) }
         let summary = "saved preset \(i + 1) “\(store.presetName(i))”"
         return (["saved": true, "number": .number(Double(i + 1)), "name": .string(store.presetName(i))], summary)
     }
@@ -615,7 +630,7 @@ final class AgentBridge {
         store.agentSaveAs = nil; store.saveAsPrefill = nil
         if case .failed(let why) = outcome { throw MCPRefusal(why) }
         guard case .saved(let number, let saved) = outcome else { throw MCPRefusal(errors.cancelled) }
-        return (["saved": true, "number": .number(Double(number)), "name": .string(saved)], "saved the live state as preset \(number) “\(saved)”")
+        return (["sent": true, "number": .number(Double(number)), "name": .string(saved)], "saved the live state as preset \(number) “\(saved)”")
     }
 
     private func rename(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
@@ -662,7 +677,7 @@ final class AgentBridge {
         return (["loaded": true, "slot": .number(Double(slot)), "name": .string(item.name)], "loaded \(item.name) into \(kindWord) \(slot)")
     }
 
-    private func setCabMic(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
+    private func setCabMic(_ a: [String: JSONValue], _ client: String, _ load: Int) async throws -> (JSONValue, String) {
         let c = store.cab
         guard c.on, c.slot > 0, !c.fromLibrary else { throw MCPRefusal("The preset plays no cab from a cab slot, so there is no mic to change.") }
         guard store.state?.cabMicAndPosition != nil else { throw MCPRefusal("Cab slot \(c.slot) holds a user IR; user IRs have no mic.") }
@@ -679,8 +694,9 @@ final class AgentBridge {
                             lines: ["\(c.mic), position \(c.position) → \(mic), position \(position)",
                                     "The mic is stored in the cab slot, so it changes for every preset that uses slot \(c.slot)."], button: "Change")
         else { throw MCPRefusal(errors.cancelled) }
-        guard await store.changeCabMic(mic, position: position) else { throw MCPRefusal("The editor couldn't find this cab in the pedal's library, so the mic was not changed.") }
-        _ = await until(seconds: 2) { !self.store.live.edits.pending(now: Date()) }
+        let now = store.cab
+        guard store.loads.load == load, !store.loads.loading, now.on, now.slot == c.slot, now.name == c.name, !now.fromLibrary else { throw MCPRefusal("The preset or its cab changed while the dialog was open, so the mic was not changed.") }
+        guard await store.changeCabMic(mic, position: position) else { throw MCPRefusal("The mic was not changed: the pedal did not take it, or the editor couldn't find this cab in the pedal's library (see the editor's message).") }
         return (["mic": .string(store.cab.mic), "position": .number(Double(store.cab.position))], "cab slot \(c.slot) mic \(mic), position \(position)")
     }
 
@@ -810,6 +826,7 @@ final class AgentBridge {
     func loadCabLevel() async {
         let c = store.cab
         guard c.on, c.slot > 0, !c.fromLibrary, !c.loaded else { return }
+        if await until(seconds: 1, { self.store.cab.loaded }) { return }   // asked for already, with the state
         store.refreshCab()
         _ = await until(seconds: 2) { self.store.cab.loaded }
     }

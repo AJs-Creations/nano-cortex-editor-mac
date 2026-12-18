@@ -158,7 +158,7 @@ the bridge and answers its dialogs.
 ## Commands
 ```bash
 swift test --package-path NanoCore          # protocol core, headless
-xcodebuild -project NanoCortexEditor.xcodeproj -scheme NanoCortexEditor -destination 'platform=macOS' -only-testing:NanoCortexEditorTests test   # app unit tests (metronome pattern), no app launch
+xcodebuild -project NanoCortexEditor.xcodeproj -scheme NanoCortexEditor -destination 'platform=macOS' -only-testing:NanoCortexEditorTests test   # app unit tests, no app launch: App/Sources compiled into the bundle; StoreHarness.swift runs the real PedalStore and AgentBridge on FakePedal
 xcodebuild -project NanoCortexEditor.xcodeproj -scheme NanoCortexEditor -destination 'platform=macOS' -only-testing:NanoCortexEditorUITests test   # demo-mode UI smoke
 swift scripts/build-icon.swift              # App/Resources/icon.svg → AppIcon asset catalog
 xcodegen generate                           # writes NanoCortexEditor.xcodeproj
