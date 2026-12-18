@@ -91,6 +91,73 @@ struct GestureHolds: Equatable {
     }
 }
 
+/// Which preset load the editor is in. `scope` changes whenever another sound is loaded: an edit begun in an earlier
+/// scope is over and sends nothing. `loading`: the pedal is changing presets and its state hasn't been read yet, so what
+/// is shown is the old preset's: no edit goes out and an assistant isn't given it (DECISIONS #51).
+struct PresetLoads: Equatable {
+    private(set) var scope = 0
+    /// The preset the editor is on or is loading, as a running number: another one with every load, and when the pedal
+    /// turns out to be on a preset nobody asked for. An assistant's call is good for the one it was made in.
+    private(set) var load = 0
+    /// The current preset hasn't been read yet: after a load, and from the moment a link is made or lost.
+    private(set) var loading = false
+    private var expected: Int?
+    private var asked: Int?
+    private var current: Int?
+
+    /// A load was asked for, the pedal changed the preset itself, or the link is new. `preset`: the one to wait for
+    /// (nil: any). Returns the load, for `ended`.
+    @discardableResult
+    mutating func began(expecting preset: Int?) -> Int {
+        scope += 1; load += 1; loading = true; expected = preset; asked = preset
+        return load
+    }
+    /// A state was read. False: while another preset loads, this is an older answer still on its way, and none of it may
+    /// be used.
+    mutating func stateApplied(preset: Int) -> Bool {
+        if loading {
+            guard expected == nil || expected == preset else { return false }
+            if let asked, asked != preset { load += 1 }
+        } else if current == preset { return true } else { load += 1 }
+        scope += 1; loading = false; expected = nil; asked = nil; current = preset
+        return true
+    }
+    /// The load `id` is over. True when its state never came: which preset is loaded is unknown then, so it still counts
+    /// as loading, and the next read counts whatever preset it is.
+    mutating func ended(_ id: Int) -> Bool {
+        guard loading, load == id else { return false }
+        expected = nil
+        return true
+    }
+    /// Disconnected.
+    mutating func reset() { scope += 1; load += 1; loading = false; expected = nil; asked = nil; current = nil }
+}
+
+/// One drag of a knob.
+struct KnobDrag: Equatable {
+    let y: Double, norm: Double, scope: Int
+    private(set) var last: Double?
+    init(y: Double, norm: Double, scope: Int) { self.y = y; self.norm = norm; self.scope = scope }
+    func alive(in scope: Int) -> Bool { scope == self.scope }
+    mutating func moved(to value: Double) { last = value }
+    /// What the release writes: the drag's last value, if that is still what is shown (`shown` nil: a value with no place
+    /// on the knob) and no other preset was loaded. A newer report wins over an older drag.
+    func released(shown: Double?, in scope: Int, step: Double) -> Double? {
+        guard alive(in: scope), let last, let shown, abs(shown - last) <= max(step, 1e-6) / 2 else { return nil }
+        return last
+    }
+}
+
+/// A knob's value field while it is open. It sends only what was typed into it, and only to the preset it was opened on.
+struct KnobEntry: Equatable {
+    private(set) var text: String
+    let scope: Int
+    private var touched = false
+    init(text: String, scope: Int) { self.text = text; self.scope = scope }
+    mutating func type(_ new: String) { if new != text { text = new; touched = true } }
+    func submitted(in scope: Int) -> String? { touched && scope == self.scope ? text : nil }
+}
+
 /// A bypass click the pedal hasn't confirmed yet wins over an older report for that block (Electron: keepLocalBypass).
 struct BypassHolds: Equatable {
     static let grace: TimeInterval = 0.3

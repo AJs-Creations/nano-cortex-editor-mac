@@ -191,6 +191,8 @@ number. Changes go to the pedal while you drag.
 ### Gate
 
 The adaptive noise gate sits at the input, before everything else. Turn it on and set **Reduction** (0–100 %).
+A preset saved in the official app can hold a gate value outside the range this editor knows. It then shows the pedal's
+raw value ("raw 82") instead of a percentage; the preset plays as it is stored until you turn the knob.
 
 ### Pre FX and Post FX
 

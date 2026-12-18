@@ -175,6 +175,36 @@ import XCTest
         app.terminate()
     }
 
+    /// A preset whose gate value lies outside the range the editor shows as 0–100 % (the official app stores such values):
+    /// the chain and the knob show the raw value, never the 50 % that was on screen before, and the inspector says why.
+    func testGateOutsideTheKnownRange() {
+        let app = XCUIApplication()
+        app.launchArguments = Self.base + ["-ui.devTools", "NO", "-demo.gateRaw", "82", "-demo.stage", "gate"]
+        app.launch()
+        app.activate()
+        XCTAssertTrue(app.descendants(matching: .any)["node-capture"].firstMatch.waitForExistence(timeout: 40), "demo pedal should sync")
+        XCTAssertTrue(app.staticTexts["Raw value 82"].firstMatch.waitForExistence(timeout: 10), "the chain's gate node")
+        XCTAssertTrue(app.staticTexts["raw 82"].firstMatch.exists, "the knob's value")
+        XCTAssertTrue(app.descendants(matching: .any)["gateOutsideRange"].firstMatch.exists, "the inspector's explanation")
+        XCTAssertFalse(app.staticTexts["Reduction 50%"].firstMatch.exists, "no left-over percentage")
+
+        // Opening the value and leaving it without typing sends nothing; a typed number does; so does a drag.
+        let value = app.staticTexts["raw 82"].firstMatch
+        let field = app.textFields.matching(NSPredicate(format: "value == 'raw 82'")).firstMatch
+        XCTAssertTrue(clickSettled(value, until: field), "the value field opens")
+        field.click(); field.typeKey(.return, modifierFlags: [])   // it opens without the keyboard focus
+        XCTAssertTrue(value.waitForExistence(timeout: 5), "still the pedal's value")
+        XCTAssertTrue(app.staticTexts["Raw value 82"].firstMatch.exists)
+        XCTAssertTrue(clickSettled(value, until: field))
+        field.click(); field.typeKey("a", modifierFlags: .command); field.typeText("40%\r")
+        XCTAssertTrue(app.staticTexts["Reduction 40%"].firstMatch.waitForExistence(timeout: 5), "a typed value is sent")
+        let knob = app.staticTexts["40%"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -1.6))
+        knob.press(forDuration: 0.1, thenDragTo: knob.withOffset(CGVector(dx: 0, dy: -60)))
+        XCTAssertTrue(app.staticTexts["Reduction 40%"].firstMatch.waitForNonExistence(timeout: 5), "a drag turns the knob")
+        XCTAssertFalse(app.staticTexts["Raw value 82"].firstMatch.exists)
+        app.terminate()
+    }
+
     /// Ported from the Electron edition's #14: the header's Mute (Mute Input) turns on and off, Settings → Device has
     /// both Monitoring switches, and a preset row dragged onto another moves that preset there (the demo pedal answers
     /// 143 with 144, and the list is read back from it).

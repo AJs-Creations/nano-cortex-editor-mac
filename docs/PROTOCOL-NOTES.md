@@ -84,7 +84,7 @@ Recording: an Electron session recording on the pedal (not published; the frames
 | Library cab → slot | type 78 | type 79 `{3: 1}` | Works. |
 | Cab level | type 94 float | read-back (type 96) shows the new level | Works. |
 | **Cab mic / position** | type 94 record `{1: libraryIndex, 2: cabName, 3: pos−1, 4: micName}` | read-back shows the new mic | **Upstream sends `1: 0` and the pedal ignores it.** With the cab's index in the pedal's factory IR library (field 1 of the type 96 record, e.g. 5 for "412 Brit TV GB75Hz '69") it works. Fixed in `pro/ui.js`; worth sending upstream. |
-| Gate on + reduction | types 31 and 26 | state dump field 54 absent = on; **field 53 = f32 `(percent + 108) / 255`** | Works. Upstream doesn't read field 53; `pro/ui.js` does. |
+| Gate on + reduction | types 31 and 26 | state dump field 54 absent = on; **field 53 = f32 `(percent + 108) / 255`** | Works. Upstream doesn't read field 53; `pro/ui.js` does. The official app wrote raw 53–82 (`TRACE-2026-10-09.md` §2.12), below our 108–208: the scale is open, and such a value is shown raw (DECISIONS #50). |
 
 Other notes:
 

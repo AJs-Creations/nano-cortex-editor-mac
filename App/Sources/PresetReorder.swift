@@ -104,7 +104,7 @@ extension PedalStore {
         guard let session else { return (false, false) }
         var listed = false, read = false
         do { metadata = try await session.requestMetadata(); listed = true } catch { append("Preset list read after the move failed: \(error)") }
-        do { let st = try await session.requestState(); await applyState(st, presetLoad: true); read = true } catch { append("State read after the move failed: \(error)") }
+        do { let st = try await session.requestState(); read = await applyState(st, presetLoad: true) } catch { append("State read after the move failed: \(error)") }
         return (listed, read)
     }
 
@@ -123,10 +123,10 @@ extension PedalStore {
             return true
         case "discard":
             guard let session else { return false }
+            let load = loads.began(expecting: current); defer { finishLoad(load) }
             do {
                 let st = try await session.selectPreset(index: current)
-                await applyState(st, presetLoad: true)
-                return true
+                return await applyState(st, presetLoad: true)
             } catch { toast("The pedal did not confirm reloading the saved preset."); return false }
         default:
             return false

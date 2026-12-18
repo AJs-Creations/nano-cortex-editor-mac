@@ -133,6 +133,8 @@ footswitch assignment, …).
 - `get_status`: `{ editor: { edition, version }, connected, pedal: { name, firmware } | null, preset: { number, name, unsaved } | null, audition: { kind: "capture"|"cab", name } | null, cloud: { signedIn: true|false|null }, assistants: { clients: [names] } }`
 - `get_current_preset`: `{ number, name, unsaved, amp: { gain, bass, mid, treble, level, volume_db }, capture: { on, slot, name, fromLibrary }, cab: { on, slot, name, factory, mic, position, mics: [names], level_db, high_pass_hz, low_pass_hz, fromLibrary }, gate: { on, reduction }, effects: [ { slot, title, on, model, category, known, params: [ { name, value, display, unit, min, max, step } | { name, value: "<option>", options: [..] } ], valuesKnown } ], tempo: { bpm } }`.
   Amp knobs are 0–10 with one decimal (raw / 25.5). `slot` is null when the preset plays from the library.
+  `gate.reduction` is 0–100 (percent), or null when the pedal's amount is outside the range the editor knows or was not reported.
+  `get_current_preset` and the tools that change the current sound wait a few seconds until the current preset has been read, then answer `ok:false` with `errors.busy`.
   `valuesKnown: false` when the editor has not read that effect's parameters (values are then the defaults).
 - `list_presets`: `{ current, presets: [ { number, name, empty } ×64 ], footswitches: { IA, IB, IIA, IIB } }` (`name` null for an empty preset; footswitches are preset numbers or null).
 - `list_library`: `{ kind, slots: [ { slot, name } ], library: [ { source: "factory"|"user", name, type, instrument, description } ] }` (cab items have no type/instrument; `description` only where the pedal gives one).

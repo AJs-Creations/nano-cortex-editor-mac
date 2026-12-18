@@ -10,6 +10,15 @@ public struct Metadata: Equatable, Sendable {
     public var captureNames: [String]     // ≥ 25 entries
     public var irNames: [String]          // ≥ 5 entries
 
+    /// nil unless the lists are all there: 64 presets, 25 capture slots and 5 IR slots. `parse` fills up what is missing with
+    /// empty names, and a preset that looks empty is offered to save over.
+    public static func complete(_ body: [UInt8]) -> Metadata? {
+        let top = ProtoFields.parse(body)
+        return top[17].count >= 25 && top[18].count >= 64 && top[19].count >= 5 ? parse(body) : nil
+    }
+    /// Whether an answer of type 2 carries the lists, not just the state.
+    static func hasLists(_ body: [UInt8]) -> Bool { let top = ProtoFields.parse(body); return [17, 18, 19].contains { !top[$0].isEmpty } }
+
     public static func parse(_ body: [UInt8]) -> Metadata {
         let top = ProtoFields.parse(body)
         // At least 25 capture / 5 IR / 64 preset entries; the pedal may list more (firmware 2.2.1 reports capture slot 26 and cab slot 6 in use).

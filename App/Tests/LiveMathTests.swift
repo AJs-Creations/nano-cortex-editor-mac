@@ -194,3 +194,119 @@ final class PresetOrderTests: XCTestCase {
         XCTAssertFalse(k.unknown, "disconnecting clears it")
     }
 }
+
+/// An edit belongs to the preset it was started on, and an untouched value field sends nothing (the review of the gate
+/// fix, G1 and G2; the same rules in the Electron edition).
+final class KnobEditTests: XCTestCase {
+    /// G1: the field opens at "70%", the pedal reports raw 82, the field is left: nothing is sent.
+    func testAnUntouchedFieldSendsNothingWhateverArrives() {
+        var f = KnobEntry(text: "70%", scope: 1)
+        XCTAssertNil(f.submitted(in: 1))
+        f.type("70%")                       // SwiftUI writes the binding back on focus
+        XCTAssertNil(f.submitted(in: 1))
+        f.type("7"); f.type("70%")          // typed again, to the same value: that is a choice
+        XCTAssertEqual(f.submitted(in: 1), "70%")
+    }
+    func testATypedValueDoesNotLandOnAnotherPreset() {
+        var f = KnobEntry(text: "70%", scope: 1)
+        f.type("40")
+        XCTAssertEqual(f.submitted(in: 1), "40")
+        XCTAssertNil(f.submitted(in: 2), "another preset was loaded while the field was open")
+    }
+
+    /// G2: the release of a drag repeats its last value only if that is still what is shown, on the same preset.
+    func testAReleaseNeverPutsAnOlderValueBack() {
+        var d = KnobDrag(y: 100, norm: 0.5, scope: 1)
+        XCTAssertNil(d.released(shown: 50, in: 1, step: 1), "never moved")
+        d.moved(to: 60)
+        XCTAssertEqual(d.released(shown: 60, in: 1, step: 1), 60)
+        XCTAssertNil(d.released(shown: 75, in: 1, step: 1), "a newer report is on screen")
+        XCTAssertNil(d.released(shown: nil, in: 1, step: 1), "a newer report without a percentage: not 0 %")
+        XCTAssertNil(d.released(shown: 60, in: 2, step: 1), "another preset")
+        XCTAssertTrue(d.alive(in: 1)); XCTAssertFalse(d.alive(in: 2), "and its further moves do nothing")
+    }
+
+    func testAPresetLoadEndsEveryEditBeforeAndDuringIt() {
+        var l = PresetLoads()
+        let before = l.scope
+        l.began(expecting: 4)
+        XCTAssertTrue(l.loading); XCTAssertNotEqual(l.scope, before)
+        let during = l.scope
+        _ = l.stateApplied(preset: 2)
+        XCTAssertTrue(l.loading, "an older read, of the preset that was loaded before")
+        _ = l.stateApplied(preset: 4)
+        XCTAssertFalse(l.loading); XCTAssertNotEqual(l.scope, during)
+        let after = l.scope
+        _ = l.stateApplied(preset: 4)
+        XCTAssertEqual(l.scope, after, "a plain refresh ends no edit")
+        _ = l.stateApplied(preset: 5)
+        XCTAssertNotEqual(l.scope, after, "the pedal turns out to be on another preset")
+    }
+
+    /// A knob used after the switch and before the new state is read starts from the old preset's amount: it writes nothing.
+    func testAKnobUsedWhileAPresetLoadsWritesNothing() {
+        var l = PresetLoads()
+        _ = l.stateApplied(preset: 0)
+        l.began(expecting: 4)
+        var drag = KnobDrag(y: 0, norm: 0.7, scope: l.scope)
+        var field = KnobEntry(text: "70%", scope: l.scope)
+        drag.moved(to: 71); field.type("71")
+        XCTAssertTrue(l.loading, "every edit write is held back while this is true (editWrite)")
+        _ = l.stateApplied(preset: 4)
+        XCTAssertFalse(drag.alive(in: l.scope)); XCTAssertNil(drag.released(shown: 71, in: l.scope, step: 1))
+        XCTAssertNil(field.submitted(in: l.scope))
+    }
+
+    /// An answer that was asked for before the load isn't put on screen: not its preset, not its gate (review).
+    func testAnOlderReadIsNotApplied() {
+        var l = PresetLoads()
+        XCTAssertTrue(l.stateApplied(preset: 0), "the first read")
+        XCTAssertTrue(l.stateApplied(preset: 0), "a plain refresh")
+        let load = l.began(expecting: 4)
+        XCTAssertFalse(l.stateApplied(preset: 0)); XCTAssertFalse(l.stateApplied(preset: 9))
+        XCTAssertTrue(l.stateApplied(preset: 4))
+        _ = load
+        let failed = l.began(expecting: 6); _ = l.ended(failed)
+        XCTAssertTrue(l.stateApplied(preset: 4), "read again after a load that failed: this is where the pedal is")
+    }
+
+    /// The old preset's amounts never count as the new one's because its state read failed.
+    func testALoadWhoseStateNeverCameStaysUnread() {
+        var l = PresetLoads()
+        _ = l.stateApplied(preset: 0)
+        let load = l.began(expecting: 4)
+        XCTAssertTrue(l.ended(load)); XCTAssertTrue(l.loading, "nobody knows which preset is loaded")
+        _ = l.stateApplied(preset: 0)
+        XCTAssertFalse(l.loading, "the pedal had stayed where it was: the next read counts")
+        XCTAssertFalse(l.ended(load), "read: nothing left to ask for")
+        let first = l.began(expecting: 4), second = l.began(expecting: 6)
+        XCTAssertFalse(l.ended(first), "a newer load is not ended by an older one")
+        _ = l.stateApplied(preset: 0)
+        XCTAssertTrue(l.loading, "still waiting for the newer one")
+        XCTAssertTrue(l.ended(second))
+        l.reset(); XCTAssertFalse(l.loading)
+    }
+
+    /// An assistant's call made while preset B loads is bound to B: not to C, whichever way the pedal gets there.
+    func testALoadIsAnotherOneWhenThePedalMovesOn() {
+        var l = PresetLoads()
+        let connecting = l.began(expecting: nil)
+        _ = l.stateApplied(preset: 0)
+        XCTAssertEqual(l.load, connecting, "the first read after connecting")
+        let b = l.began(expecting: 1)
+        _ = l.stateApplied(preset: 1)
+        XCTAssertEqual(l.load, b, "B has been read: the call may go on")
+        _ = l.stateApplied(preset: 1)
+        XCTAssertEqual(l.load, b, "a plain refresh")
+        let again = l.began(expecting: 1)
+        let c = l.began(expecting: 2)
+        _ = l.stateApplied(preset: 2)
+        XCTAssertNotEqual(again, c); XCTAssertEqual(l.load, c)
+        let d = l.began(expecting: 3)
+        _ = l.ended(d); _ = l.stateApplied(preset: 2)
+        XCTAssertNotEqual(l.load, d, "asked for D, found on C")
+        let before = l.load
+        _ = l.stateApplied(preset: 5)
+        XCTAssertNotEqual(l.load, before, "a change nobody reported")
+    }
+}

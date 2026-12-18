@@ -3,6 +3,28 @@
 All notable changes to Nano Cortex Editor for Mac. Versions follow [Semantic Versioning](https://semver.org).
 The release workflow copies the section of a version into its GitHub Release notes and into the update alert.
 
+## [Unreleased]
+
+### Fixed
+
+- **Input gate:** a preset whose gate value lies outside the range the editor shows as 0–100 % (the official app can
+  store one) kept showing the previous preset's percentage. It now shows the pedal's raw value ("raw 82") in the chain
+  and on the knob, with a note in the gate's inspector. AI assistants get no percentage for it instead of a wrong one.
+- **Knobs and preset changes:** a value being dragged or typed while the preset changes (a footswitch, for example) is no
+  longer written to the new preset. A change made while the preset is still loading is not made, and a notice says so,
+  instead of showing up and disappearing. Opening a knob's value and leaving it without typing sends nothing, and a typed gate
+  value may carry its % sign.
+- **Effects:** the editor asks the pedal only for the values of effects that are on. A request that was still waiting when you changed
+  the preset or switched the effect off could go out afterwards; reading an effect that is off can crash the pedal.
+  When an answer of the pedal is late, effect values are not read until it has come and the pedal was asked once more, or it was
+  connected again.
+- **Refresh** keeps the preset, capture and cab names when the pedal's answer is not complete, and says that it failed. It could
+  show used presets as empty when another read crossed it.
+- **AI assistants** wait while a preset loads or the editor has just connected, instead of working with the old values. A
+  change they ask for is never made on a preset the pedal switched to in the meantime, and a tone that did not fully
+  arrive is no longer reported as done. If you move the same knob while the assistant's change still waits, yours is sent
+  and the assistant is told.
+
 ## [1.3.0] - 2026-11-24
 
 ### Added

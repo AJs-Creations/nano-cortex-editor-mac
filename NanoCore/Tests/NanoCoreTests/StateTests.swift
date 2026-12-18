@@ -8,7 +8,7 @@ final class StateTests: XCTestCase {
     func testMetadataAndStateFromFirstSync() throws {
         let body = Fixtures.base64(Recorded.metadataDump)
         XCTAssertGreaterThan(body.count, 8000)
-        let m = Metadata.parse(body)
+        let m = try XCTUnwrap(Metadata.complete(body), "a real pedal's lists count as complete")
         XCTAssertEqual(m.presetNames.count, 64)
         XCTAssertEqual(m.presetNames[0], "Clean 1 Simple")
         XCTAssertEqual(m.presetNames[13], "Crunch 2 FX")
