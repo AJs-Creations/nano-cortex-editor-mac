@@ -212,6 +212,15 @@ public actor FakePedal: NanoTransport {
         if !mutesSurvive { state.muteInput = false; state.muteOutputs = false }
     }
 
+    /// Somebody loads another preset on the pedal. `report`: the pedal says so (29), as it does.
+    public func pressFootswitch(to index: Int, report: Bool = true) {
+        state.presetIndex = index; state.dirty = false
+        if stored.indices.contains(index) { let e = saved.expression; saved = stored[index]; saved.expression = e }
+        restoreSavedSound()
+        state.tempo = state.presetTempos[index] ?? Tempo.defaultBPM; state.liveTempo = state.tempo
+        if report { notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, UInt64(index)).build()) }
+    }
+
     public nonisolated func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }
     public func disconnect() { hub.finishAll() }
     public func setReplyDelay(_ ms: UInt64) { replyDelayMs = ms }

@@ -51,6 +51,12 @@ renaming, deleting or moving a preset in use, footswitch assignments, loading a 
 position (they belong to the slot and change every preset that uses it), tempo, tuner, the input mute and the other
 settings. The parameters of an effect are read only after the pedal itself has said that the effect is on.
 
+**The loaded preset is checked before every write.** The messages don't name the preset they are for. So before each edit,
+save and emptying the kit asks the pedal which preset is loaded, and the check above lets nothing go without that answer.
+Another preset than the one the kit loaded, or a footswitch press, ends the test and starts the restore. What remains is
+a press in the few hundredths of a second between the answer and the message: that one edit would land on the other
+preset, unsaved, with the output muted, and the restore drops it by loading a preset.
+
 An emptied preset is type 50 (PROTOCOL-NOTES §9), which worked on a pedal on firmware 2.2.1 and 2.3.0. The kit loads each
 test preset again afterwards and compares it with how it loaded before.
 
@@ -69,7 +75,7 @@ without changing slots. Minutes are estimates until test 10 has run on a pedal.
 | # | Name | Finds out | By hand | Min |
 |---|---|---|---|---|
 | 1 | `gate` | raw value for 0 and 100 % on the knob, and for five percentages in the official app | turn one knob; set five values in the app, closing it each time | 10 |
-| 2 | `roundtrip` | is everything the same after read, change, write back, save and power cycle; 15 effects from every category, with Hall and Graphic 9 | unplug the power once | 6 |
+| 2 | `roundtrip` | is everything the same after read, change, write back, save and power cycle; 15 effects from every category, with Hall and Graphic 9 | unplug the power once | 7 |
 | 3 | `off-effects` | does switching an effect on to read it change the stored preset; what is heard with the mute on | play and listen | 4 |
 | 4 | `empty` | do unused slots stay empty when an empty preset is edited and saved elsewhere | – | 2 |
 | 5 | `not-loaded` | do expression and cab reads answer for a preset that is not loaded | – | 2 |

@@ -125,9 +125,18 @@ actor PedalDriver {
             return reply
         } catch let e as KitError { throw e } catch { throw mapped(error, what) }
     }
+    /// Time spent in `provePreset`, for the timing test.
+    private(set) var proving: Duration = .zero
+    /// Asks the pedal which preset is loaded, before every message that depends on it (the guard lets none go without).
+    /// Another one than the kit loaded ends the test here.
+    private func provePreset() async throws {
+        let clock = ContinuousClock(), start = clock.now
+        _ = try await stateBody()
+        proving += clock.now - start
+    }
     /// A live edit: no reply of its own, so a state read confirms it later.
     func send(_ bytes: [UInt8], pause ms: Double = 60) async throws {
-        try check()
+        try await provePreset()
         guard await session.send(bytes, label: MessageNames.describe(Frame.type(of: bytes) ?? 0, Frame.body(of: bytes) ?? [])) else { try check(); throw KitError.linkLost }
         await pause(ms)
         try check()
@@ -174,8 +183,8 @@ actor PedalDriver {
         try await confirmed(Writes.monitoring(.outputs, on: on), expecting: 68, status: 3)
         guard DeviceSettings.parse(try await settings()).muteOutputs == on else { throw KitError.unexpected("Mute Guitar Output reads \(on ? "off" : "on") after switching it \(on ? "on" : "off")") }
     }
-    func save(_ index: Int, name: String) async throws { try await confirmed(Writes.save(index: index, name: name), expecting: 4, index: index) }
-    func empty(_ index: Int) async throws { try await confirmed(Writes.deletePreset(index: index), expecting: 51, index: index) }
-    func writeExpression(_ index: Int, _ set: ExpressionAssignments) async throws { try await confirmed(Writes.expressionSave(index: index, set), expecting: 63, status: 3) }
+    func save(_ index: Int, name: String) async throws { try await provePreset(); try await confirmed(Writes.save(index: index, name: name), expecting: 4, index: index) }
+    func empty(_ index: Int) async throws { try await provePreset(); try await confirmed(Writes.deletePreset(index: index), expecting: 51, index: index) }
+    func writeExpression(_ index: Int, _ set: ExpressionAssignments) async throws { try await provePreset(); try await confirmed(Writes.expressionSave(index: index, set), expecting: 63, status: 3) }
     func requestExpression(_ index: Int) async throws -> [UInt8] { try await request(Writes.expressionRead(index: index), expecting: 61) }
 }

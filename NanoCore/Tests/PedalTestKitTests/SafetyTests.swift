@@ -12,10 +12,20 @@ final class SafetyTests: XCTestCase {
     /// A guard that has seen the pedal: test preset 63 (index 62) released, the output muted, `preset` loaded.
     private func ready(preset: Int = 62, pre1On: Bool = false, muted: Bool = true, armed: Bool = true) -> SafetyGuard {
         let g = SafetyGuard()
-        if armed { g.arm(testPresets: [62: "KIT TEST 63"]) }
+        g.arm(testPresets: [62: "KIT TEST 63"])
+        _ = g.clear(tx: Writes.settingsRequest); g.observe(rx: 66, settings(muted: true))
+        XCTAssertNil(g.clear(tx: Messages.presetChange(index: preset))); g.observe(rx: 30, [0x08, 0x01])
+        if !armed { return fresh(preset: preset, pre1On: pre1On, muted: muted) }
         _ = g.clear(tx: Writes.settingsRequest); g.observe(rx: 66, settings(muted: muted))
         _ = g.clear(tx: Writes.stateRequest); g.observe(rx: 2, state(preset: preset, pre1On: pre1On))
-        XCTAssertNil(g.violation)
+        if muted { XCTAssertNil(g.violation) }
+        return g
+    }
+    /// The same before the run is released: the pedal has been read, nothing loaded.
+    private func fresh(preset: Int, pre1On: Bool, muted: Bool) -> SafetyGuard {
+        let g = SafetyGuard()
+        _ = g.clear(tx: Writes.settingsRequest); g.observe(rx: 66, settings(muted: muted))
+        _ = g.clear(tx: Writes.stateRequest); g.observe(rx: 2, state(preset: preset, pre1On: pre1On))
         return g
     }
     private let edits: [(String, [UInt8])] = [
@@ -35,6 +45,25 @@ final class SafetyTests: XCTestCase {
             let m = ready(); XCTAssertNil(m.clear(tx: Writes.monitoring(.outputs, on: true)))
             XCTAssertNotNil(m.clear(tx: frame), "\(what) before the mute was read back")
         }
+    }
+
+    /// The messages don't say which preset they are for: each needs the pedal's word, after the last one, that the preset
+    /// the kit loaded is still the one that is loaded.
+    func testEveryWriteNeedsItsOwnLookAtTheLoadedPreset() {
+        for (what, frame) in edits {
+            let g = ready(); XCTAssertNil(g.clear(tx: frame), what)
+            XCTAssertNotNil(g.clear(tx: frame), "\(what): a second one without asking")
+            _ = g.clear(tx: Writes.stateRequest); g.observe(rx: 2, state(preset: 62))
+            XCTAssertNil(g.violation); XCTAssertNil(g.clear(tx: frame), "\(what): asked again")
+            _ = g.clear(tx: Writes.stateRequest); g.observe(rx: 2, state(preset: 7))
+            XCTAssertNotNil(g.violation, what); XCTAssertNotNil(g.clear(tx: frame), "\(what): somebody loaded preset 8")
+        }
+        // Another released test preset is still the wrong one.
+        let g = ready(); g.arm(testPresets: [62: "KIT TEST 63", 61: "KIT TEST 62"])
+        _ = g.clear(tx: Writes.stateRequest); g.observe(rx: 2, state(preset: 61))
+        XCTAssertNotNil(g.violation); XCTAssertNotNil(g.clear(tx: Writes.amp(.gain, 90)))
+        // Emptying a test preset needs it too.
+        let d = ready(preset: 5); XCTAssertNil(d.clear(tx: Writes.deletePreset(index: 62))); XCTAssertNotNil(d.clear(tx: Writes.deletePreset(index: 62)))
     }
 
     /// With the output already muted by the owner, only the missing release holds a preset load or a mute write back.
@@ -155,6 +184,50 @@ final class SafetyTests: XCTestCase {
             guard case .unexpected? = result.stopped else { XCTFail("\(what): \(String(describing: result.stopped))"); continue }
             XCTAssertTrue(result.restored, "\(what): \(bench.person.said.suffix(5))")
             let after = await bench.image(); XCTAssertEqual(after, before, what)
+        }
+    }
+
+    private actor Intruder {
+        private var looks = 0, editing = false, pressed = false
+        private(set) var landed: [UInt32] = [], done = false
+        /// True when the preset changes now: at the n-th state read after the first edit.
+        func saw(_ bytes: [UInt8], at n: Int) -> Bool {
+            let type = Frame.type(of: bytes) ?? 0
+            if pressed {
+                if type == 29 { done = true }                                        // the restore loads its own preset
+                if !done, SafetyGuard.presetWrites.contains(type) { landed.append(type) }
+                return false
+            }
+            if SafetyGuard.presetWrites.contains(type) { editing = true }
+            guard editing, type == 1 else { return false }
+            looks += 1
+            if looks == n { pressed = true }
+            return pressed
+        }
+        var happened: Bool { pressed }
+    }
+    /// Somebody loads another preset in the middle of a test, at every moment the kit looks, with and without the pedal
+    /// saying so: nothing is written to that preset, the test stops, the pedal is put back.
+    func testAFootswitchPressNeverGetsAnEdit() async throws {
+        for reported in [false, true] {
+            var n = 0, stops = 0
+            while true {
+                n += 1
+                let bench = Bench(); await bench.quick(); defer { bench.clean() }
+                let before = await bench.image(), link = TestLink(bench.pedal), pedal = bench.pedal, intruder = Intruder(), at = n
+                link.beforeWrite = { bytes in
+                    guard await intruder.saw(bytes, at: at) else { return }
+                    await pedal.pressFootswitch(to: 7, report: reported)
+                }
+                let result = try await bench.runner(link).run(HardwareTest.find("expression")!)
+                guard await intruder.happened else { break }
+                let landed = await intruder.landed
+                XCTAssertEqual(landed, [], "look \(n), reported \(reported)")
+                if case .unexpected? = result.stopped { stops += 1 }
+                XCTAssertTrue(result.restored, "look \(n), reported \(reported): \(bench.person.said.suffix(5))")
+                let after = await bench.image(); XCTAssertEqual(after, before, "look \(n), reported \(reported)")
+            }
+            XCTAssertGreaterThan(stops, 20, "the kit looks before every edit of the test")
         }
     }
 

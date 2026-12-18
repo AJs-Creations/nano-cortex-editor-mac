@@ -28,6 +28,11 @@ public final class SafetyGuard: @unchecked Sendable {
     // MARK: what the pedal last said (nil = not known)
 
     private var active: Int?
+    /// The preset the kit loaded last on this connection: the one every edit is meant for.
+    private var wanted: Int?
+    /// The pedal has said that `wanted` is loaded, and no edit has gone out since. The messages don't name the preset
+    /// they are for, so each one needs its own state read: somebody may have stepped on a footswitch in between.
+    private var proven = false
     private var effectOn: [Slot: Bool] = [:]
     private var _muted: Bool?
     private var waiting: [UInt32: Int] = [:]
@@ -40,22 +45,26 @@ public final class SafetyGuard: @unchecked Sendable {
     public var violation: String? { lock.withLock { _violation } }
     /// A new connection: nothing is known until the pedal says it again. What the run allows stays.
     public func forgetPedal() {
-        lock.withLock { active = nil; effectOn = [:]; _muted = nil; waiting = [:]; echoes = []; _violation = nil; handsOn = false }
+        lock.withLock { active = nil; wanted = nil; proven = false; effectOn = [:]; _muted = nil; waiting = [:]; echoes = []; _violation = nil; handsOn = false }
     }
 
     // MARK: sending
 
     static let replies: [UInt32: UInt32] = [1: 2, 3: 4, 17: 18, 29: 30, 50: 51, 60: 61, 62: 63, 65: 66, 67: 68, 76: 77, 95: 96, 137: 138]
 
+    /// What depends on the preset that is loaded: the live edits, storing, emptying.
+    static let presetWrites: Set<UInt32> = [3, 26, 28, 31, 50, 62, 94, 99, 136]
+
     /// nil: the packet may go, and is counted as sent. Otherwise why it may not.
     public func clear(tx packet: [UInt8]) -> String? {
         lock.withLock {
             guard let type = Frame.type(of: packet), let body = Frame.body(of: packet) else { return "not a single plain message" }
-            if let why = refusal(type, body, packet) { return why }
+            if let why = refusal(type, body, packet) ?? (Self.presetWrites.contains(type) && !proven ? Self.notProven : nil) { return why }
             let f = ProtoFields.parse(body)
             if let reply = Self.replies[type] { waiting[reply, default: 0] += 1 }
+            if Self.presetWrites.contains(type) { proven = false }
             switch type {
-            case 29: active = nil; effectOn = [:]
+            case 29: active = nil; effectOn = [:]; wanted = Int(Int64(bitPattern: f.int(4) ?? 0))
             case 67: _muted = nil
             case 31: if let s = slot(f, base: 4) { effectOn[s] = nil }; echoes.append([31, f.int(3) ?? 0, f.int(4) ?? 0])
             case 136: if let s = slot(f, base: 0) { effectOn[s] = nil }
@@ -118,6 +127,7 @@ public final class SafetyGuard: @unchecked Sendable {
         default: return "message type \(type) is not one this kit sends"
         }
     }
+    private static let notProven = "the pedal has not said which preset is loaded since the last message"
     private static let notArmed = "no writes before the snapshot is saved and the backup confirmed"
     private var notReady: String? {
         guard armed else { return Self.notArmed }
@@ -140,7 +150,10 @@ public final class SafetyGuard: @unchecked Sendable {
             }
             switch type {
             case 2:
-                active = Int(f.int(13) ?? 0)
+                let now = Int(f.int(13) ?? 0)
+                active = now
+                proven = now == wanted
+                if let wanted, now != wanted { violate("preset \(now + 1) is loaded instead of preset \(wanted + 1)") }
                 let off = f.first(31)?.bytes ?? []
                 // An empty slot has no model: there is nothing to read in it, whatever its on/off byte says.
                 for (i, s) in Slot.allCases.enumerated() { effectOn[s] = i < off.count && off[i] == 0 && (f.int(s.stateField) ?? 0) != 0 }
@@ -148,7 +161,7 @@ public final class SafetyGuard: @unchecked Sendable {
                 let now = DeviceSettings.parse(body).muteOutputs
                 if _muted == true, !now { violate("Mute Guitar Output went off by itself") }
                 _muted = now
-            case 29: active = nil; effectOn = [:]; violate("the preset was changed on the pedal")
+            case 29: active = nil; proven = false; effectOn = [:]; violate("the preset was changed on the pedal")
             case 26, 31, 99:
                 if type == 31, f.int(3) == nil { break }   // a bare "something changed" notice follows loads and deletes
                 if type == 31, let s = slot(f, base: 4) { effectOn[s] = nil }

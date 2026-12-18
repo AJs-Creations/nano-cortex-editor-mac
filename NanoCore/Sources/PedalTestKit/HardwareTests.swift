@@ -332,10 +332,10 @@ extension KitRunner {
         let left = StateDump.parse(try await driver.stateBody())
         find(nil, "after reconnecting, preset \(left.presetIndex + 1) is loaded and the half-written edits are \(left.dirty ? "still there, unsaved" : "gone")")
         find(Compare.presets(stored, try await readAgain(t), "stored preset after the dropped connection"), same: "the stored preset is untouched by the half-written one")
-        let start = clock.now
+        let start = clock.now, proving = await driver.proving
         try await edit(second); try await saveTestPreset(t)
-        let written = ms(clock.now - start)
+        let written = ms(clock.now - start), checks = ms(await driver.proving - proving)
         compare(second, try await readAgain(t), "written again from the start")
-        find(nil, String(format: "writing and saving one full preset: %.1f s", written / 1000))
+        find(nil, String(format: "writing and saving one full preset: %.1f s, of which %.1f s is the kit asking which preset is loaded before every message", written / 1000, checks / 1000))
     }
 }

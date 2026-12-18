@@ -41,7 +41,7 @@ final class RestoreTests: XCTestCase {
 
     /// The link drops at write 1, 2, 3, … of the whole run, the restore included. `back`: the pedal answers again at
     /// once, and the same run puts it back; otherwise it stays away and a later `restore` does.
-    /// The two long tests (863 and 305 writes, mostly the same message over and over) take every 9th place here; set
+    /// The two long tests (1502 and 490 writes, mostly the same message over and over) take every 9th place here; set
     /// `KIT_EVERY_CUT=1` for all of them, as done before the kit goes near a pedal.
     private func cutEverywhere(_ test: HardwareTest, how: TestLink.Cut, back: Bool) async throws -> Int {
         let total: Int = try await {

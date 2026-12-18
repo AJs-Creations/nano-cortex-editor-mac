@@ -14,6 +14,8 @@ final class TestLink: KitConnector, @unchecked Sendable {
     /// After the first cut, connecting fails until `backInReach()`.
     private var staysAway: Bool, away = false
     var onWrite: (@Sendable (Int) -> Void)?
+    /// Runs, and is waited for, before the pedal gets a write.
+    var beforeWrite: (@Sendable ([UInt8]) async -> Void)?
     var writes: Int { lock.withLock { _writes } }
     var types: Set<UInt32> { lock.withLock { _types } }
 
@@ -48,6 +50,7 @@ final class TestLink: KitConnector, @unchecked Sendable {
         func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }
         func write(_ bytes: [UInt8]) async throws {
             if lock.withLock({ dead }) { throw TransportError.notConnected }
+            await owner.beforeWrite?(bytes)
             guard owner.count(bytes) else { try await owner.pedal.write(bytes); return }
             kill()
             if owner.how == .afterThePedalGotIt { try? await owner.pedal.write(bytes) }
