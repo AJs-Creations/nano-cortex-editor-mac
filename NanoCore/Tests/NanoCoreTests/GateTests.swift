@@ -16,6 +16,7 @@ final class GateTests: XCTestCase {
             XCTAssertEqual(gate.percent, pct)
             XCTAssertEqual(gate, GateReduction(percent: pct), "the raw value we would write for it")
             XCTAssertEqual(gate.text, "\(pct)%")
+            XCTAssertEqual(gate.cardText, "Reduction \(pct)%")
         }
     }
 
@@ -26,6 +27,7 @@ final class GateTests: XCTestCase {
             XCTAssertNil(gate.percent, "raw \(raw) is no percentage we know")
             XCTAssertEqual(gate.value, Float(raw) / 255, "kept exactly as the pedal sent it")
             XCTAssertEqual(gate.text, "raw \(raw)")
+            XCTAssertEqual(gate.cardText, "Raw value \(raw)")
         }
     }
 

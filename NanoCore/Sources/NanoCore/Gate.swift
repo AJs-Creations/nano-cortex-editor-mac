@@ -26,9 +26,14 @@ public struct GateReduction: Equatable, Sendable {
     /// "50%", or "raw 82" outside the range we know (one decimal when the value lies between two steps).
     public var text: String {
         if let percent { return "\(percent)%" }
-        let raw = (Double(value) * 2550).rounded() / 10
-        return raw == raw.rounded() ? String(format: "raw %.0f", raw) : String(format: "raw %.1f", raw)
+        return "raw " + rawText
     }
+    private var rawText: String {
+        let raw = (Double(value) * 2550).rounded() / 10
+        return raw == raw.rounded() ? String(format: "%.0f", raw) : String(format: "%.1f", raw)
+    }
+    /// The gate card's second line, about 14 characters wide.
+    public var cardText: String { percent.map { "Reduction \($0)%" } ?? "Raw value \(rawText)" }
     /// Why there is no percentage, for the gate's inspector; nil inside the range we know.
     public var outsideRangeNote: String? {
         guard percent == nil else { return nil }

@@ -183,7 +183,7 @@ import XCTest
         app.launch()
         app.activate()
         XCTAssertTrue(app.descendants(matching: .any)["node-capture"].firstMatch.waitForExistence(timeout: 40), "demo pedal should sync")
-        XCTAssertTrue(app.staticTexts["Unknown: raw 82"].firstMatch.waitForExistence(timeout: 10), "the chain's gate node")
+        XCTAssertTrue(app.staticTexts["Raw value 82"].firstMatch.waitForExistence(timeout: 10), "the chain's gate node")
         XCTAssertTrue(app.staticTexts["raw 82"].firstMatch.exists, "the knob's value")
         XCTAssertTrue(app.descendants(matching: .any)["gateOutsideRange"].firstMatch.exists, "the inspector's explanation")
         XCTAssertFalse(app.staticTexts["Reduction 50%"].firstMatch.exists, "no left-over percentage")
