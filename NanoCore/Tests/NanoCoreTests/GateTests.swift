@@ -166,9 +166,10 @@ final class PresetChangeQueueTests: XCTestCase {
     func testAskingForTheCabDoesNotWaitForTheWrite() async throws {
         let (pedal, session) = try await connected()
         var h = FakePedal.Hooks(); h.stallCabReads = true; await pedal.setHooks(h)
-        let start = Date(); await session.refreshCab(slot: 1)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
-        await pedal.setHooks(.init())
+        // Not awaited here: a refresh that waits for the stalled write would hang the test instead of failing it.
+        let back = expectation(description: "refreshCab came back"), asking = Task { await session.refreshCab(slot: 1); back.fulfill() }
+        await fulfillment(of: [back], timeout: 2)
+        asking.cancel(); await pedal.setHooks(.init())
     }
     func testAnEditWhoseWriteFailsIsCounted() async throws {
         let pedal = FakePedal(); await pedal.setReplyDelay(1)
