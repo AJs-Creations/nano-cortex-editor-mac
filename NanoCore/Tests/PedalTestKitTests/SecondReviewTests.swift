@@ -90,8 +90,9 @@ final class SecondReviewTests: XCTestCase {
     // MARK: 4, a damaged list entry
 
     func testADamagedOrIncompleteEntryIsNotEmpty() async throws {
-        let exact = ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, "")).build()
-        for (what, entry) in [("cut short", Array(exact.dropLast())), ("nothing", []), ("no name, but a capture", ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, "")).string(8, "abc").build()), ("a name that is cut", [0x0A, 0x09, 0x41])] as [(String, [UInt8])] {
+        let exact: [UInt8] = [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00]   // from the real lists
+        XCTAssertTrue(Snapshot.isEmpty(exact))
+        for (what, entry) in [("cut short", Array(exact.dropLast())), ("without the empty name", without(1, exact)), ("nothing", []), ("no name, but a capture", exact + ProtoWriter().string(8, "abc").build()), ("a name that is cut", [0x0A, 0x09, 0x41])] as [(String, [UInt8])] {
             let b = try await Bench.ready(); defer { b.clean() }
             let link = TestLink(b.pedal), changed = Lines()
             link.before = { _, p in if Frame.type(of: p) == 26 { changed.add("edited") } }
@@ -149,13 +150,19 @@ final class SecondReviewTests: XCTestCase {
 
     // MARK: 7, a missing sample
 
+    /// The pedal leaves out a zero, so a left-out sample may be one; it is said, and never used as a value.
     func testAMissingGateSampleIsNotZero() async throws {
         let b = try await Bench.ready(); defer { b.clean() }
-        let link = TestLink(b.pedal), person = Script(b.pedal), turned = Lines()
-        person.also = { if $0.contains("all the way DOWN") { turned.add("") } else if $0.contains("all the way UP") { turned.add("") } }
-        link.change = { if $0 == 2, turned.all.count == 1 { turned.add(""); return without(53, $1) }; return $1 }   // once
-        let r = try await b.run("gate", link, person)
-        XCTAssertNotNil(r.stopped); XCTAssertFalse(r.findings.contains { $0.text.contains("raw 0") }, "\(r.findings.map(\.text))"); XCTAssertTrue(r.restored)
+        let link = TestLink(b.pedal), person = Script(b.pedal), r = try await b.run("gate", link, person), text = r.findings.map(\.text).joined(separator: "\n")
+        XCTAssertNil(r.stopped); XCTAssertTrue(r.restored, person.said.text)
+        XCTAssertTrue(text.contains("app 0.0 % = left out"), text); XCTAssertFalse(text.contains("raw 0.0"), text)
+        XCTAssertTrue(text.contains("raw = -1.00 + 2.560 × percent"), "the line goes through the four that are there:\n" + text)
+        // An answer that ends before the gate tells nothing at all.
+        let cut = try await Bench.ready(); defer { cut.clean() }
+        let l = TestLink(cut.pedal), p = Script(cut.pedal), turned = Lines()
+        p.also = { if $0.contains("all the way DOWN") { turned.add("") } }
+        l.change = { if $0 == 2, turned.all.count == 1 { turned.add(""); return without(56, without(53, $1)) }; return $1 }   // once
+        let s = try await cut.run("gate", l, p); XCTAssertNotNil(s.stopped); XCTAssertTrue(s.restored)
     }
 
     // MARK: 8, two identical answers that say too little
@@ -198,6 +205,38 @@ final class SecondReviewTests: XCTestCase {
 
 /// And what only the new code can say.
 extension SecondReviewTests {
+    /// The first real session counted no empty preset, because an empty name was taken for a name.
+    func testEmptyPresetsAreCounted() async throws {
+        let b = await Bench(); defer { b.clean() }
+        let r = try await b.look(TestLink(b.pedal)), s = try Run(folder: r.folder).snapshot()
+        XCTAssertTrue(b.lines.text.contains("24 presets have a name; the 40 without one all have the same list entry"), b.lines.text); XCTAssertEqual(s.freePresets.count, 40)
+    }
+    /// A used preset as the real lists have it (made-up names): from slots, from the library (-1), and with a name only.
+    func testAUsedEntryInTheRealFormIsNeverEmpty() {
+        let author = ProtoWriter().string(1, "somebody").string(2, "Somebody"), library = UInt64(bitPattern: -1), hash = String(repeating: "ab", count: 32)
+        func entry(_ capture: UInt64, _ cab: UInt64) -> [UInt8] {
+            ProtoWriter().string(1, "Made up").message(4, author).int(5, capture).int(6, cab).string(7, "A capture").string(8, hash).string(9, "A cab").string(10, "A cab/Dynamic 57/0").build()
+        }
+        for e in [entry(0, 5), entry(24, 1), entry(library, 5), entry(11, library), entry(library, library), ProtoWriter().string(1, "Made up").message(4, author).build()] {
+            XCTAssertFalse(Snapshot.isEmpty(e)); XCTAssertEqual(Snapshot.name(in: e), "Made up")
+        }
+        let nameless = without(1, entry(0, 5)); XCTAssertFalse(Snapshot.isEmpty([0x0A, 0x00] + nameless), "no name, but a sound"); XCTAssertNil(Snapshot.name(in: [0x0A, 0x00] + nameless))
+    }
+    /// A gate amount of zero is left out by the pedal: the session is complete, but the review has to look at it.
+    func testAGateAmountThatIsLeftOutIsOpen() async throws {
+        var s = Bench.state(); s.gateFraction = 0
+        let b = await Bench(s); defer { b.clean() }
+        let r = try await b.look(TestLink(b.pedal)); XCTAssertTrue(r.collected, b.lines.text); XCTAssertEqual(r.open.count, 1); XCTAssertTrue(r.open.first?.contains("gate amount") == true)
+    }
+    /// The original preset comes back the way it was chosen: from no footswitch although it is on one, or from that one.
+    func testTheFootswitchInUseIsPutBack() async throws {
+        for was in [4, 1] {
+            var s = Bench.state(); s.currentFootswitch = was; s.footswitch[.ib] = s.presetIndex
+            let b = try await Bench.ready(s); defer { b.clean() }
+            let r = try await b.run("empty", TestLink(b.pedal), Script(b.pedal)); XCTAssertEqual(r.differences, [], "\(was)")
+            let now = await b.pedal.state.currentFootswitch; XCTAssertEqual(now, was)
+        }
+    }
     func testCollectedIsNotVerified() async throws {
         let b = await Bench(); defer { b.clean() }
         let link = TestLink(b.pedal); link.change = { $0 == 66 ? without(13, $1) : $1 }

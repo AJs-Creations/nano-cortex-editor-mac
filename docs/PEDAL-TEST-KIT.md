@@ -3,7 +3,9 @@
 `nano-pedal-kit` is a developer command-line tool that finds out how a real Nano Cortex answers. It is not part of the app
 and no release contains it. It uses the app's Bluetooth transport and NanoCore's protocol code.
 
-**State:** tested only against the fake pedal so far. There are two kinds of session, in this order:
+**State:** one read-only session was made on a real pedal (2026-12-18, firmware 2.3.0, the kit of commit 4b03be6): 12 messages, all reads,
+both readings the same, and everything that was compared matched the pedal and the official app (Mute Input was not). The fake pedal now answers in the form
+that session showed. The kit has never written to a real pedal. There are two kinds of session, in this order:
 1. The **read-only session** (`look`). It can't change anything.
 2. The **writing tests** (`run`), and `restore`, which puts back one that was cut off. Both are locked: the kit writes only on a firmware whose real answers have been compared
    with what the fake pedal assumes, and no firmware is on that list yet (`Reviewed.builds` in `Trial.swift`). Adding one
@@ -31,12 +33,29 @@ At the end it says two things:
 - **Collected:** every answer came in full and was the same the second time, the preset has no unsaved edits, the serial
   number was the same at the end, and the packet log is complete.
 - **Verified:** nothing in the answers is open. The lines under "Verified: NO" are what the review has to settle: an
-  expected field that was left out (the pedal leaves out zeros, so it may be one, or missing), no capture hash to compare
+  expected field that was left out (the pedal leaves out zeros, so it may be one, or missing; the gate amount too), no capture hash to compare
   with, an entry without a name that is not the known empty one. Mute Guitar Output is left out when it is off, as in both
   recordings, so compare that one with the app yourself.
 
 A writing test needs a session with both. One made by the first version of the kit (commit 4b03be6) is kept, but doesn't
 count: that version checked less.
+
+### What the first one showed
+| Assumed by the writing tests | On the pedal |
+|---|---|
+| An empty preset's list entry has no name field | **Wrong:** the field is there, with an empty text. The kit would have found no empty preset and stopped before any change. Corrected |
+| The gate amount is a whole step of 255 | **Wrong:** it can be a fraction |
+| Field 25 is an id of the pedal | **Wrong:** it changes with the firmware. The kit goes by the serial number and never used it |
+| Field 41 tells of unsaved edits; a mute that is off is left out; the footswitch presets, the gate and the effects read as assumed | Yes |
+| Every answer comes fast enough for the 2 and 5 second limits | Yes, the slowest took 1.4 s |
+| The state holds the whole hash of the capture (test 7) | Yes |
+
+Still open, because only a writing session can show it:
+- what a loaded empty preset holds: its effects, amp and the capture details in field 34
+- whether fields 28 and 29 change by loading a preset; `restore` would list them as a difference
+- what the pedal answers to a save and a delete on this firmware, and whether a delete resets every hidden value
+- whether Save keeps expression assignments, and what expression and cab reads for a preset that is not loaded return
+- the official gate scale
 
 ### Why it can't change anything
 - The messages the kit can send are a closed list (`KitMessage.swift`), each marked as a read or not.
@@ -113,7 +132,8 @@ same and play nothing. If they differ, the run stops before any edit.
 - What a run is about to save or assign is on disk before it is sent.
 - The pedal names the preset it saved or emptied. If that is another one than asked for, nothing more is saved or emptied,
   only the mute goes back. Look at the pedal before you run `restore`.
-- In a test, something left out of an answer ends the test; it is never read as a zero.
+- In a test, something left out of an answer ends the test; it is never read as a zero. One exception: a gate amount left out of
+  an otherwise complete answer. The gate test says so and leaves that point out of its result.
 - A preset change or a knob turned on the pedal, a lost link, a late answer or Ctrl-C ends the test. The pedal is put back.
 
 ### Putting it back

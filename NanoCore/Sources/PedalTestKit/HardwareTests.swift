@@ -51,16 +51,15 @@ extension Trial {
         let t = tests[0]
         try await load(t)
         try await change(.gateOn(true))
-        func raw() async throws -> Float {
-            guard let v = ProtoFields.parse(Hex.bytes(try await readWhole().state)).first(53)?.float32 else { throw KitError.unexpected("the state has no gate amount") }
-            return v * 255
-        }
+        /// nil: left out of the answer. The pedal leaves out zeros, so it may be one, but it is never taken for one.
+        func raw() async throws -> Float? { ProtoFields.parse(Hex.bytes(try await readWhole().state)).first(53)?.float32.map { $0 * 255 } }
+        func shown(_ v: Float?) -> String { v.map { "raw \($0)" } ?? "left out (a zero, or missing)" }
         await wire.setHandsOn(true)
         await person.wait("On the pedal: hold CAPTURE for 2 seconds, then turn AMOUNT all the way DOWN (0 %). Don't touch anything else.")
         let low = try await raw()
         await person.wait("Now turn AMOUNT all the way UP (100 %).")
         let high = try await raw()
-        find(nil, "knob on the pedal: 0 % = raw \(low), 100 % = raw \(high)")
+        find(nil, "knob on the pedal: 0 % = \(shown(low)), 100 % = \(shown(high))")
         await person.wait("Press EXIT on the pedal once, to leave that mode.")
         try await state()
         await wire.setHandsOn(false)
@@ -70,10 +69,10 @@ extension Trial {
             try await handOver("In the official app: preset \(t + 1) should be open. Set the Input Gate to \(wanted) %. Do NOT press Save.\nThen close the app completely. On the pedal, hold EXIT + CAPTURE if the kit doesn't find it.")
             guard try await state().presetIndex == t else { throw KitError.unexpected("another preset than \(t + 1) is loaded") }
             let value = try await raw()
-            let shown = await person.ask("Which percentage did the app show? (a number, or Return if it didn't work)")
-            guard let pct = Double(shown.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { find(nil, "app setting \(wanted) %: skipped"); continue }
-            points.append((pct, Double(value)))
-            find(nil, "app \(pct) % = raw \(value)")
+            let answer = await person.ask("Which percentage did the app show? (a number, or Return if it didn't work)")
+            guard let pct = Double(answer.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { find(nil, "app setting \(wanted) %: skipped"); continue }
+            find(nil, "app \(pct) % = \(shown(value))" + (value == nil ? ", not used for the line below" : ""))
+            if let value { points.append((pct, Double(value))) }
         }
         if points.count >= 3, Set(points.map(\.1)).count == 1 { find(false, "every app setting read the same raw value: the app's unsaved edit did not survive closing it"); return }
         let n = Double(points.count), mx = points.map(\.0).reduce(0, +) / max(n, 1), my = points.map(\.1).reduce(0, +) / max(n, 1)

@@ -24,8 +24,12 @@ public struct DemoState: Sendable {
     public var tunerOn = false
     public var libraryUser: [(name: String, hash: String)] = []
     public var firmware = "2.3.0"
-    /// State field 25, an id of the pedal itself; left out unless set.
+    /// State field 25, eight hex characters. Not the pedal's id: it was another one on each of two firmware versions.
     public var deviceId: String?
+    /// The stored gate amount when it is no whole 0–255 step (the pedal holds 0.1 and 0.3, for example); a turn of the knob replaces it.
+    public var gateFraction: Float?
+    /// The footswitch the loaded preset was chosen with (state field 40; 4 = none).
+    public var currentFootswitch = 4
     // Device page (PROTOCOL-NOTES §13): the values Anup's pedal reported at the start of the 2026-10-09 trace.
     public var deviceName = "Neural DSP Nano Cortex"
     public var serial = "NP00XXXXXX"
@@ -77,8 +81,9 @@ public struct DemoState: Sendable {
         var s = self
         s.amp = [.gain: 127, .level: 127, .bass: 127, .mid: 127, .treble: 127]; s.captureVolumeRaw = 127
         s.captureSlot = 0; s.cabSlot = 0; s.cabLevelDb = 0; s.cabHighPassHz = 20; s.cabLowPassHz = 20000
-        s.gateOn = false; s.gateReduction = 0
-        s.fxModel = [.pre1: nil, .pre2: nil, .post1: nil, .post2: nil, .post3: nil]; s.fxOn = [:]; s.fxParams = [:]
+        s.gateOn = false; s.gateReduction = 0; s.gateFraction = 0.3   // as a real one loaded (TRACE-2026-10-09 §2.5)
+        // Every slot names an effect, the ones that are off too; which ones an empty preset names is not known.
+        s.fxModel = [.pre1: [0x1B], .pre2: [0x1B], .post1: Varint.encode(7027), .post2: Varint.encode(6010), .post3: Varint.encode(8011)]; s.fxOn = [:]; s.fxParams = [:]
         s.tempo = Tempo.defaultBPM; s.dirty = false
         return s
     }
@@ -96,7 +101,20 @@ public struct DemoState: Sendable {
 
 /// Encodes the pedal's replies from a `DemoState` (also handy for tests).
 public enum StateEncoder {
-    public static func dump(_ s: DemoState, withLists: Bool) -> [UInt8] {
+    /// The entry of one preset in the list (field 18), as two real lists have it (firmware 2.2.1 and 2.3.0): an empty one has
+    /// an empty name and an empty author; a used one also its capture (5 slot from 0, 7 name, 8 whole hash) and its cab
+    /// (6 slot from 1, 9 name, 10 name/mic/position), -1 for a slot when they play from the library. Without both, 5–10 are left out.
+    static func presetEntry(_ name: String, _ s: DemoState) -> ProtoWriter {
+        let author = name.isEmpty ? "" : "demo"
+        var w = ProtoWriter().string(1, name).message(4, ProtoWriter().string(1, author).string(2, author))
+        if name.isEmpty || (s.captureSlot == 0 && s.cabSlot == 0) { return w }
+        let capture = s.captureSlot > 0, cab = s.cabSlot > 0, none = UInt64(bitPattern: -1)
+        w = w.int(5, capture ? UInt64(s.captureSlot - 1) : none).int(6, cab ? UInt64(s.cabSlot) : none)
+        let cabName = cab ? s.irNames[s.cabSlot - 1] : ""
+        return w.string(7, capture ? s.captureNames[s.captureSlot - 1] : "").string(8, capture ? demoHash(s.captureSlot - 1) : "").string(9, cabName).string(10, cab ? cabName + "/" + s.cabMic + "/\(s.cabPosition - 1)" : "")
+    }
+    /// `sounds`: what each preset holds, for its list entry; without them all have the live sound (the demo).
+    public static func dump(_ s: DemoState, withLists: Bool, sounds: [DemoState] = []) -> [UInt8] {
         var w = ProtoWriter().int(1, 1)
             .int(3, UInt64(s.amp[.gain]!)).int(4, UInt64(s.amp[.level]!)).int(5, UInt64(s.amp[.bass]!)).int(6, UInt64(s.amp[.mid]!)).int(7, UInt64(s.amp[.treble]!))
         if s.captureSlot > 0 { w = w.int(9, UInt64((s.captureSlot - 1) / 5 + 1)).int(11, UInt64((s.captureSlot - 1) % 5 + 1)) }
@@ -105,21 +123,25 @@ public enum StateEncoder {
         // Fields 14/15/38/39; zeros are elided like on the pedal.
         for slot in FootswitchSlot.allCases where s.footswitch[slot] != 0 { w = w.int(slot.stateField, UInt64(s.footswitch[slot])) }
         if withLists {
-            for c in s.captureNames { w = w.message(17, ProtoWriter().string(2, c)) }
-            for p in s.presetNames { w = w.message(18, p.isEmpty ? ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, "")) : ProtoWriter().string(1, p)) }   // an empty preset as the pedal lists it: no name, an empty author
-            for i in s.irNames { w = w.message(19, ProtoWriter().string(1, i).string(3, i + "/" + s.cabMic + "/\(s.cabPosition - 1)")) }
+            for i in s.captureNames.indices { w = w.bytes(17, s.captureNames[i].isEmpty ? ProtoWriter().string(2, "").build() : captureRecord(s, i)) }
+            for (i, p) in s.presetNames.enumerated() { w = w.message(18, presetEntry(p, sounds.indices.contains(i) ? sounds[i] : s)) }
+            for i in s.irNames { w = w.message(19, ProtoWriter().string(1, i).string(2, "").string(3, i + "/" + s.cabMic + "/\(s.cabPosition - 1)")) }
         }
         w = w.string(24, s.firmware)
-        if let id = s.deviceId { w = w.string(25, id) }
+        w = w.string(25, s.deviceId ?? "00d0d0d0").int(26, 25).int(27, 10).int(28, 7).int(29, 1)   // 26: the number of capture slots; 27–29 unknown
         w = w.bytes(31, Slot.allCases.map { s.fxOn[$0] == true ? 0 : 1 })
         let capName = s.previewCapture ?? (s.captureSlot > 0 ? s.captureNames[s.captureSlot - 1] : "")
-        w = w.message(32, ProtoWriter().int(1, 1).string(2, capName).string(3, "demo-id"))
+        w = w.message(32, capName.isEmpty ? ProtoWriter().int(1, 0).string(2, "").string(3, "") : ProtoWriter().int(1, 1).string(2, capName).string(3, demoHash(max(0, s.captureSlot - 1))))
         let irName = s.cabSlot > 0 ? s.irNames[s.cabSlot - 1] : ""
-        w = w.message(33, ProtoWriter().int(1, 1).string(2, irName).string(3, irName + "/" + s.cabMic + "/\(s.cabPosition - 1)"))
+        w = w.message(33, irName.isEmpty ? ProtoWriter().int(1, 0).string(2, "").string(3, "") : ProtoWriter().int(1, 1).string(2, irName).string(3, irName + "/" + s.cabMic + "/\(s.cabPosition - 1)"))
+        if s.captureNames.indices.contains(max(0, s.captureSlot - 1)) { w = w.bytes(34, captureRecord(s, max(0, s.captureSlot - 1))) }   // there without a capture too
+        w = w.message(35, ProtoWriter().string(1, "").string(2, "").string(3, ""))
+        if s.currentFootswitch != 0 { w = w.int(40, UInt64(s.currentFootswitch)) }
         if s.dirty { w = w.int(41, 1) }
-        w = w.int(44, UInt64(s.captureVolumeRaw)).float32(46, 440)
+        w = w.int(42, 128).int(44, UInt64(s.captureVolumeRaw)).float32(46, 440)
         for slot in Slot.allCases { if let id = s.fxModel[slot] ?? nil, let v = Varint.read(id, at: 0)?.0 { w = w.int(slot.stateField, v) } }
-        w = w.float32(53, Float(s.gateReduction + 108) / 255)
+        let gate = s.gateFraction ?? Float(s.gateReduction + 108) / 255
+        if gate != 0 { w = w.float32(53, gate) }
         if !s.gateOn { w = w.int(54, 1) }
         // 2.3+: 55 Global mode, 56 the tempo it plays (global or the preset's), 60 the tempo screen open, 61 an external
         // MIDI clock; zeros left out.
@@ -130,7 +152,7 @@ public enum StateEncoder {
         return w.build()
     }
     public static func settings(_ s: DemoState) -> [UInt8] {
-        var w = ProtoWriter().int(1, 1).int(3, 1).string(5, s.deviceName).int(6, UInt64(s.ledBrightness)).int(7, 1).int(8, 1).int(11, 0).int(12, 1).int(13, 129).int(14, 1)
+        var w = ProtoWriter().int(1, 1).int(3, 1).string(5, s.deviceName).int(6, UInt64(s.ledBrightness)).int(7, 1).int(8, 1).int(11, 0).int(13, 128).int(14, 1)   // 12 was there once, on firmware 2.2.1
         if s.muteInput { w = w.int(15, 1) }     // left out when off, like any protobuf zero
         if s.muteOutputs { w = w.int(16, 1) }
         return w.float32(17, s.usbVolumeDb).build()
@@ -141,6 +163,12 @@ public enum StateEncoder {
         let type = i == 7 ? "combo" : i == 8 ? "amp_combo" : i >= s.captureNames.count - 2 ? "pedal" : i == 9 ? "default" : "amp_head"
         let instrument = [5, 23].contains(i) ? "bass" : i == 9 ? "instrument_not_set" : "guitar"
         return (type, instrument)
+    }
+    /// The details of the capture in slot `i` (from 0), as the slot list (17) and the state (34) carry them.
+    static func captureRecord(_ s: DemoState, _ i: Int) -> [UInt8] {
+        let k = kind(s, i), word = s.captureNames[i].split(separator: " ").first.map(String.init) ?? "Demo"
+        return ProtoWriter().string(1, demoHash(i)).string(2, s.captureNames[i]).message(4, ProtoWriter().string(1, "NeuralDSP").string(2, "NeuralDSP"))
+            .string(6, k.type).string(7, word).string(7, "Demo").int(8, UInt64(4 + i % 5)).string(10, k.instrument).int(11, 1).string(12, "1").int(13, 0).build()
     }
     static func demoHash(_ i: Int) -> String { String(repeating: "0", count: 62) + String(format: "%02x", i) }
     /// Type 18 for a capture slot (1-based): `{1:6 3:1 7:{author} 8:"" 9:hash 10:name 11:record}`, like the trace. Slot 2
@@ -204,7 +232,7 @@ public actor FakePedal: NanoTransport {
     public func storedPresets() -> [[UInt8]] {
         stored.enumerated().map { i, sound in
             var s = sound
-            s.presetIndex = i; s.dirty = false; s.footswitch = Footswitches(); s.tempoScreenOpen = false; s.auditioning = nil
+            s.presetIndex = i; s.dirty = false; s.footswitch = Footswitches(); s.tempoScreenOpen = false; s.auditioning = nil; s.currentFootswitch = 4
             let params = Slot.allCases.flatMap { slot in Self.params(s, slot).flatMap { LE.bytes($0.bitPattern) } }
             return StateEncoder.dump(s, withLists: false) + params + (saved.expression[i] ?? ExpressionAssignments()).replyBody() + Array(state.presetNames[i].utf8)
         }
@@ -217,7 +245,7 @@ public actor FakePedal: NanoTransport {
 
     /// Somebody loads another preset on the pedal. `report`: the pedal says so (29), as it does.
     public func pressFootswitch(to index: Int, report: Bool = true) {
-        state.presetIndex = index; state.dirty = false
+        state.presetIndex = index; state.dirty = false; state.currentFootswitch = state.footswitch.slot(holding: index)?.rawValue ?? 4
         if stored.indices.contains(index) { let e = saved.expression; saved = stored[index]; saved.expression = e }
         restoreSavedSound()
         state.tempo = state.presetTempos[index] ?? Tempo.defaultBPM; state.liveTempo = state.tempo
@@ -297,7 +325,7 @@ public actor FakePedal: NanoTransport {
         var same = state.amp == saved.amp && state.captureVolumeRaw == saved.captureVolumeRaw && state.captureSlot == saved.captureSlot
         same = same && state.cabSlot == saved.cabSlot && state.cabMic == saved.cabMic && state.cabPosition == saved.cabPosition
         same = same && Self.close(state.cabLevelDb, saved.cabLevelDb) && Self.close(state.cabHighPassHz, saved.cabHighPassHz) && Self.close(state.cabLowPassHz, saved.cabLowPassHz)
-        same = same && state.gateOn == saved.gateOn && state.gateReduction == saved.gateReduction && state.fxModel == saved.fxModel && state.fxOn == saved.fxOn
+        same = same && state.gateOn == saved.gateOn && state.gateReduction == saved.gateReduction && state.gateFraction == saved.gateFraction && state.fxModel == saved.fxModel && state.fxOn == saved.fxOn
         for slot in Slot.allCases where same { same = Self.params(state, slot) == Self.params(saved, slot) }
         return same && state.expression == saved.expression && Self.close(state.tempo, saved.tempo)
     }
@@ -333,6 +361,7 @@ public actor FakePedal: NanoTransport {
     public func turnOnPedal(_ control: LiveControl, raw: Int) {
         let v = max(0, min(255, raw))
         let id: Int
+        if case .gateReduction = control { state.gateFraction = nil }
         switch control {
         case .amp(let k): state.amp[k] = v; id = Int(k.writeId)
         case .captureVolume: state.captureVolumeRaw = v; id = 10
@@ -396,7 +425,7 @@ public actor FakePedal: NanoTransport {
     private func restoreSavedSound() {
         state.amp = saved.amp; state.captureVolumeRaw = saved.captureVolumeRaw; state.captureSlot = saved.captureSlot
         state.cabSlot = saved.cabSlot; state.cabLevelDb = saved.cabLevelDb; state.cabHighPassHz = saved.cabHighPassHz; state.cabLowPassHz = saved.cabLowPassHz
-        state.cabMic = saved.cabMic; state.cabPosition = saved.cabPosition; state.gateOn = saved.gateOn; state.gateReduction = saved.gateReduction
+        state.cabMic = saved.cabMic; state.cabPosition = saved.cabPosition; state.gateOn = saved.gateOn; state.gateReduction = saved.gateReduction; state.gateFraction = saved.gateFraction
         state.fxModel = saved.fxModel; state.fxOn = saved.fxOn; state.fxParams = saved.fxParams
         state.expression = saved.expression
     }
@@ -436,7 +465,7 @@ public actor FakePedal: NanoTransport {
         switch type {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }
-            reply(body: StateEncoder.dump(state, withLists: f.int(3) == nil), type: 2)
+            reply(body: StateEncoder.dump(state, withLists: f.int(3) == nil, sounds: stored), type: 2)
         case 3 where !stored.isEmpty:   // save into the slot it names; the current preset stays loaded
             let i = Int(f.int(3) ?? 0), ok = stored.indices.contains(i)
             if ok {
@@ -457,7 +486,7 @@ public actor FakePedal: NanoTransport {
         case 26:  // knobs
             let id = f.int(3) ?? 0, v = Int(f.int(4) ?? 0)
             if let knob = AmpKnob.allCases.first(where: { $0.writeId == id }) { state.amp[knob] = v }
-            else if id == 10 { state.captureVolumeRaw = v } else if id == 11 { state.gateReduction = v - 108 }
+            else if id == 10 { state.captureVolumeRaw = v } else if id == 11 { state.gateReduction = v - 108; state.gateFraction = nil }
             edited()
         case 28:  // slot select
             let what = f.int(3) ?? 0, v = Int(f.int(4) ?? 0)
@@ -493,8 +522,11 @@ public actor FakePedal: NanoTransport {
         case 95:  // cab refresh → type 96
             let name = state.cabSlot > 0 ? state.irNames[state.cabSlot - 1] : ""
             let rec = ProtoWriter().int(1, UInt64(max(0, state.cabSlot - 1))).string(2, name).int(3, UInt64(state.cabPosition - 1)).string(4, state.cabMic).string(5, name + "/" + state.cabMic + "/\(state.cabPosition - 1)")   // 0-based in the name, as on the pedal
-            let p = ProtoWriter().float32(1, Float(Cab.levelDbToNormalized(state.cabLevelDb))).float32(2, Float(Cab.highPassToNormalized(state.cabHighPassHz))).float32(3, Float(Cab.lowPassToNormalized(state.cabLowPassHz)))
-            reply(body: ProtoWriter().int(1, 6).int(3, 1).message(5, rec).message(8, p).build(), type: 96)
+            var p = ProtoWriter()   // zeros left out: the lowest high pass, in both recordings
+            for (n, v) in [(1, Cab.levelDbToNormalized(state.cabLevelDb)), (2, Cab.highPassToNormalized(state.cabHighPassHz)), (3, Cab.lowPassToNormalized(state.cabLowPassHz))] where Float(v) != 0 { p = p.float32(n, Float(v)) }
+            var w = ProtoWriter().int(1, 6).int(3, 1).message(5, rec)
+            for mic in ["Condenser 184", "Dynamic 421", "Dynamic 57", "Ribbon 121", "Ribbon 160"] { w = w.string(7, mic) }
+            reply(body: w.message(8, p).build(), type: 96)
         case 50:  // delete preset → empty slot, notice 31, ack 51
             let i = Int(f.int(3) ?? 0)
             if i < state.presetNames.count { state.presetNames[i] = "" }
@@ -514,7 +546,7 @@ public actor FakePedal: NanoTransport {
             reply(body: ProtoWriter().int(1, 1).build(), type: 31)
             reply(body: ProtoWriter().int(1, 1).int(4, 1).build(), type: 30)
         case 29:  // preset change (the footswitch slots stay as they are)
-            state.presetIndex = Int(f.int(4) ?? 0); state.dirty = false
+            state.presetIndex = Int(f.int(4) ?? 0); state.dirty = false; state.currentFootswitch = Int(min(f.int(9) ?? 0, 4))
             if stored.indices.contains(state.presetIndex) { let e = saved.expression; saved = stored[state.presetIndex]; saved.expression = e }
             restoreSavedSound()
             state.tempo = state.presetTempos[state.presetIndex] ?? Tempo.defaultBPM; state.liveTempo = state.tempo

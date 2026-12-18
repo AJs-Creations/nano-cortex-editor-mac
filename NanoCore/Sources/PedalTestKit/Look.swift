@@ -79,7 +79,7 @@ public actor Look {
         if d.dirty { find(false, "the loaded preset has unsaved edits: save or discard them and run this again") }
         if !first.muted { find(nil, "Mute Guitar Output is off") } else { find(nil, "Mute Guitar Output is ON") }
 
-        let empty = first.records(18).filter { ProtoFields.parse($0).string(1) == nil }
+        let empty = first.records(18).filter { Snapshot.name(in: $0) == nil }
         let known = empty.filter(Snapshot.isEmpty).count
         if known != empty.count { open.append("\(empty.count - known) of \(empty.count) list entries without a name are not the empty one the kit knows") }
         find(nil, "\(first.presetNames.count - empty.count) presets have a name; the \(empty.count) without one " + (Set(empty).count <= 1 ? "all have the same list entry" : "have \(Set(empty).count) different list entries"))

@@ -22,7 +22,7 @@ final class LastCheckTests: XCTestCase {
             if feet != nil { body = without(14, body) }
             body += ProtoWriter().int(13, UInt64(preset)).bytes(31, on).int(41, dirty ? 1 : 0).build()
             if let feet { body += ProtoWriter().int(14, UInt64(feet)).build() }
-            if let names { for i in 0..<64 { body += ProtoWriter().message(18, names[i].map { ProtoWriter().string(1, $0) } ?? ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, ""))).build() } }
+            if let names { for i in 0..<64 { body += ProtoWriter().message(18, names[i].map { ProtoWriter().string(1, $0) } ?? ProtoWriter().string(1, "").message(4, ProtoWriter().string(1, "").string(2, ""))).build() } }
             check.heard(2, body)
         }
         func goes(_ m: KitMessage) -> Bool { check.refusal(m.bytes) == nil }

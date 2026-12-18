@@ -162,15 +162,23 @@ Implementation: `pro/transfer.js` (`NanoTransfer.uploadCapture`), the "Send to N
   (`0C C0 08 03 18 01 20 01 28 01 01 00 00 00`) is the same layout without the lists (~380–530 B).
 - Fields: 3–7 amp (gain, level, bass, mid, treble, 0–255), 9 capture bank 1–5, 11 capture position 1–5 (0 = bypass;
   absolute slot = (bank−1)·5 + position), 12 cab slot (0 = bypass), 13 preset index, 14/15/38/39 footswitch presets,
-  24 firmware string, 25 eight hex characters (called a device id, but never compared between two pedals; the serial is in
-  92.6 and 47.6), 31 FX bypass bytes [pre1, pre2, post1, post2, post3] (0 = on),
+  24 firmware string, 25 eight hex characters (not an id of the pedal: one pedal gave another value on 2.2.1 than on 2.3.0; the serial is in
+  92.6 and 47.6), 26 the number of capture slots, 27–29 unknown, 31 FX bypass bytes [pre1, pre2, post1, post2, post3] (0 = on),
   32 { 1 enabled, 2 name, 3 id } current capture, 33 { 1, 2 short name, 3 "name/mic/position" } current IR,
   34/35 capture/IR details, 41 dirty, 44 capture volume raw (−24…0 dB over 0–128, 0…+12 dB over 128–255),
   46 tuner reference (f32), **48–52 FX model ids as varints** (catalogued by their raw varint bytes in hex, e.g. 18001 =
-  `D1 8C 01` = Transpose, 27 = `1B` = Green 808), 53 gate reduction f32 = (percent + 108)/255, 54 present = gate bypassed,
+  `D1 8C 01` = Transpose, 27 = `1B` = Green 808), 53 gate reduction f32 = (percent + 108)/255 as the editors write it (stored values can be
+  any fraction, 0.1 = raw 25.5 for example, so that is not the official scale), 54 present = gate bypassed,
   56 f32 (120.0, likely tempo), 63 tuner muted.
-- Preset records (field 18): always 64; 1 name (left out for empty slots, whose record is just `{4: {1: "", 2: ""}}`), 4 author, 7 capture name, 8 capture hash prefix, 9 IR short
-  name, 10 IR full name.
+- **Preset records (field 18)**, always 64, the same form on 2.2.1 and 2.3.0 (read-only session with the test kit, 2026-12-18):
+  - Never saved to: exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text.
+  - Used: 1 name, 4 author, 5 capture slot from 0, 6 cab slot from 1 (both −1 = straight from the library), 7 capture name,
+    8 its whole 64-character hash, 9 cab name, 10 `name/mic/position − 1`. Without a capture and a cab, 5–10 are left out.
+  - 7 and 8 are as saved: a preset can name a capture that is no longer in that slot. 9 and 10 often differ from the cab that is in that slot
+    now, so they are probably as saved too. Which one plays after a slot was changed is open.
+- The capture hash in the state (32.3) is the whole hash, the same as in the preset list and the library.
+- With no capture and no cab, 32 and 33 are `{1: 0, 2: "", 3: ""}`; 34 is there all the same. 48–52 name an effect in every
+  slot, also the ones that are off. 40 is the footswitch the preset was chosen with (4 = none, left out = IA).
 
 ## 8. Captures and cabs referenced straight from the library (hardware, 2026-10-08)
 
@@ -188,7 +196,7 @@ like any other edit. The Electron app computes slot = (bank − 1)·5 + position
 ### Cab settings reply (type 96) and mic position, verified 2026-10-08
 
 Record (field 5): `{1: library index, 2: short name, 3: position − 1, 4: mic, 5: short name}`; field 7 repeats
-`{10: mic name}` for every mic the pedal offers for this cab; field 8 holds the level/HPF/LPF floats.
+`{10: mic name}` for every mic the pedal offers for this cab; field 8 holds the level/HPF/LPF floats (one that is 0 is left out).
 Protobuf elides defaults, so **no field 1 means index 0 and no field 3 means position 1**. The state dump's
 field 33.3 `"name/mic/n"` carries the same `n = position − 1`. Writing `{1: index, 2: name, 3: pos − 1, 4: mic}`
 (type 94) moved the position 3 → 4 and the mic Ribbon 160 → Dynamic 57 on "110 US PRN C10R" (index 0), and both
@@ -404,7 +412,7 @@ rx 68  { 1: 1, 3: 1 }                                  3 = ok, one per 67
 | 7, 8, 18 | ? | Booleans | **unverified** |
 | 15 | ? | 3-way choice (MIDI clock source?) | **unverified** |
 | 16 | ? | 4-way choice | **unverified** |
-| — | 7, 8, 11, 13, 14 | 13 read 129, and 172 during capture mode | **unverified** |
+| — | 7, 8, 11, 13, 14 | 13 read 129 (128 on 2.3.0), and 172 during capture mode; 12 was left out on 2.3.0 | **unverified** |
 
 The phone app sends 4 and 14 together in every write while either slider moves (≈85 ms apart), and nothing dirties
 the preset (no 115). Both editors do the same: only after a successful 65 read (so the other value is the pedal's

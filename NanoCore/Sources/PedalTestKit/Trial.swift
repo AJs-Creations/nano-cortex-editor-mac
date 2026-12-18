@@ -216,7 +216,10 @@ public actor Trial {
         try await proceed()
         let f = before.footswitches
         var footswitch = f.slot(holding: preset)?.rawValue ?? 4
-        if preset == before.activePreset, let was = ProtoFields.parse(Hex.bytes(before.preset.state)).int(40).flatMap({ FootswitchSlot(rawValue: Int(min($0, 4))) }), f[was] == preset { footswitch = was.rawValue }
+        if preset == before.activePreset {   // as it was chosen before the run: state field 40, left out for the first footswitch
+            let was = Int(min(ProtoFields.parse(Hex.bytes(before.preset.state)).int(40) ?? 0, 4))
+            if was == 4 || FootswitchSlot(rawValue: was).map({ f[$0] == preset }) == true { footswitch = was }
+        }
         try await stillMuted()
         try await confirmed(.load(preset: preset, footswitch: footswitch))
         loaded = preset

@@ -97,7 +97,12 @@ final class Lines: @unchecked Sendable {
 }
 struct Bench {
     let pedal: FakePedal, root = FileManager.default.temporaryDirectory.appendingPathComponent("kit-tests-\(UUID().uuidString)"), lines = Lines()
-    static func state() -> DemoState { var s = DemoState.demo(); s.deviceId = "0123abcd"; return s }
+    /// In the form a real pedal has it: every slot names an effect, also the ones that are off, and the gate is a fraction.
+    static func state() -> DemoState {
+        var s = DemoState.demo(); s.deviceId = "0123abcd"; s.gateFraction = 0.1
+        for (slot, id) in [(Slot.pre2, UInt64(27)), (.post1, 7027)] { s.fxModel[slot] = .some(Varint.encode(id)); s.fxOn[slot] = false }
+        return s
+    }
     /// `sounds`: every preset keeps a sound of its own, as a writing test needs it.
     init(_ s: DemoState = Bench.state(), sounds: Bool = false) async { pedal = FakePedal(state: s, remembersPresets: sounds); await pedal.setReplyDelay(0) }
     func clean() { try? FileManager.default.removeItem(at: root) }
@@ -128,7 +133,7 @@ final class Script: KitOperator, @unchecked Sendable {
         if let r = text.range(of: "Set the Input Gate to ") {
             let p = Int(text[r.upperBound...].prefix { $0.isNumber }) ?? 0
             lock.withLock { percent = p }
-            await pedal.mutate { $0.gateReduction = p * 255 / 100 - 108; $0.dirty = true }   // an imaginary app scale: raw = 2.55 × percent
+            await pedal.mutate { $0.gateReduction = p * 255 / 100 - 108; $0.gateFraction = nil; $0.dirty = true }   // an imaginary app scale: raw = 2.55 × percent
         }
     }
 }

@@ -98,7 +98,7 @@ final class LookTests: XCTestCase {
     func testWhatReadsDifferentlyTheSecondTimeDoesNotPass() async throws {
         let b = await Bench(); defer { b.clean() }
         let link = TestLink(b.pedal), pedal = b.pedal
-        link.before = { _, p in if Frame.type(of: p) == 76 { await pedal.mutate { $0.presetNames[4] = "Other"; $0.gateReduction = 3 } } }
+        link.before = { _, p in if Frame.type(of: p) == 76 { await pedal.mutate { $0.presetNames[4] = "Other"; $0.gateReduction = 3; $0.gateFraction = nil } } }
         let r = try await b.look(link)
         XCTAssertFalse(r.passed); XCTAssertTrue(b.lines.text.contains("preset 5") && b.lines.text.contains("gate amount"), b.lines.text)
     }
@@ -186,10 +186,11 @@ final class LookTests: XCTestCase {
     func testTheShapesHoldNoPersonalData() async throws {
         let b = await Bench(); defer { b.clean() }
         await b.pedal.mutate { $0.serial = "SERIAL77"; $0.presetNames[0] = "My secret name"; $0.deviceName = "Somebody's pedal" }
-        let r = try await b.look(TestLink(b.pedal))
+        let link = TestLink(b.pedal); link.change = { $0 == 2 ? $1 + ProtoWriter().string(99, "SECRET99").build() : $1 }
+        let r = try await b.look(link)
         let text = try String(contentsOf: r.folder.appendingPathComponent("shapes.txt"), encoding: .utf8), s = try Run(folder: r.folder).snapshot()
-        for secret in ["SERIAL77", "secret", "Somebody", "0123abcd"] + s.presetNames.filter({ !$0.isEmpty }) { XCTAssertFalse(text.contains(secret), secret) }
+        for secret in ["SERIAL77", "SECRET99", "secret", "Somebody", "0123abcd"] + s.presetNames.filter({ !$0.isEmpty }) { XCTAssertFalse(text.contains(secret), secret) }
         XCTAssertTrue(text.contains("18: pedal 64 × message, fake 64 × message"), text)
-        XCTAssertTrue(text.contains("+ 25: pedal 1 × text, fake -"), "a field only the real one has:\n\(text)")
+        XCTAssertTrue(text.contains("+ 99: pedal 1 × text, fake -"), "a field only the real one has:\n\(text)")
     }
 }

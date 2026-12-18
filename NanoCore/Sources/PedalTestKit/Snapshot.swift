@@ -22,11 +22,14 @@ public struct PresetState: Codable, Equatable, Sendable {
     /// What an empty preset plays: no capture, no cab, no effect that is on.
     var isSilent: Bool { let d = dump; return !d.captureOn && !d.cabOn && !d.fx.values.contains { $0.on && ($0.modelIdHex ?? "00") != "00" } }
 
+    /// The gate amount is a zero, or missing: the answer alone doesn't tell.
+    var gateLeftOut: Bool { ProtoFields.parse(Hex.bytes(state)).first(53) == nil }
     /// What is missing or can't be read in full.
     var gaps: [String] {
         guard let f = ProtoFields.whole(Hex.bytes(state)) else { return ["the state can't be read to its end"] }
         var out: [String] = []
-        for (field, what) in [(24, "firmware"), (32, "capture"), (33, "cab"), (53, "gate amount")] where f.first(field) == nil { out.append("the state has no \(what) (field \(field))") }
+        for (field, what) in [(24, "firmware"), (32, "capture"), (33, "cab")] where f.first(field) == nil { out.append("the state has no \(what) (field \(field))") }
+        if f.first(53) == nil, f.first(56) == nil { out.append("the state ends before the gate amount (field 53)") }   // in a whole one a zero is left out: `gateLeftOut`
         if f.first(53) != nil, f.first(53)?.float32 == nil { out.append("the gate amount is not a number (field 53)") }
         if f.first(31)?.bytes?.count != Slot.allCases.count { out.append("the state has no on/off list of the 5 effects (field 31)") }
         let d = dump
@@ -66,13 +69,15 @@ public struct Snapshot: Codable, Equatable, Sendable {
     public var leftOut: [String] {
         let s = ProtoFields.parse(Hex.bytes(settings))
         return Self.settingsFields.filter { s.first($0) == nil }.map { "the settings have no field \($0)" + (Compare.settingNames[$0].map { " (\($0))" } ?? "") }
+            + (preset.gateLeftOut ? ["the state has no gate amount (field 53)"] : [])
     }
     /// What both recorded answers to 65 hold besides their status and name. Not the two mutes and field 12: those are left
     /// out when off (PROTOCOL-NOTES, "Global settings").
     static let settingsFields = [6, 7, 8, 13, 14, 17]
     public var footswitches: Footswitches { preset.dump.footswitch }
-    /// The list entry of a preset nobody has saved to, as recorded from a pedal: no name, an empty author, nothing else.
-    static let emptyRecord: [UInt8] = ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, "")).build()
+    /// The list entry of a preset nobody has saved to, byte for byte as in two real lists (38 of them on firmware 2.2.1, 35 on
+    /// 2.3.0): an empty name, an empty author, nothing else.
+    static let emptyRecord: [UInt8] = [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00]
     static func isEmpty(_ entry: [UInt8]) -> Bool { entry == emptyRecord }
     /// The name in a list entry that can be read to its end; nil for a damaged one and one without a name.
     static func name(in entry: [UInt8]) -> String? { ProtoFields.whole(entry)?.string(1).flatMap { $0.isEmpty ? nil : $0 } }
@@ -112,7 +117,7 @@ public struct Difference: Equatable, Sendable, CustomStringConvertible {
 public enum Compare {
     static let stateNames: [Int: String] = [
         3: "amp gain", 4: "amp level", 5: "amp bass", 6: "amp mid", 7: "amp treble", 9: "capture bank", 10: "field 10 (capture bank)", 11: "capture position", 12: "cab slot",
-        13: "active preset", 14: "footswitch IA", 15: "footswitch IB", 17: "capture slots", 18: "presets", 19: "cab slots", 24: "firmware", 25: "field 25 (id)", 31: "effects on/off", 32: "capture", 33: "cab/IR",
+        13: "active preset", 14: "footswitch IA", 15: "footswitch IB", 17: "capture slots", 18: "presets", 19: "cab slots", 24: "firmware", 25: "field 25 (unknown, changes with the firmware)", 31: "effects on/off", 32: "capture", 33: "cab/IR",
         34: "capture details", 35: "cab/IR details", 38: "footswitch IIA", 39: "footswitch IIB", 40: "current footswitch", 41: "unsaved edits", 44: "capture volume", 46: "tuner reference",
         48: "Pre FX 1 effect", 49: "Pre FX 2 effect", 50: "Post FX 1 effect", 51: "Post FX 2 effect", 52: "Post FX 3 effect", 53: "gate amount", 54: "gate off", 55: "global tempo", 56: "tempo", 60: "tempo screen",
         61: "MIDI clock", 63: "tuner mute",
