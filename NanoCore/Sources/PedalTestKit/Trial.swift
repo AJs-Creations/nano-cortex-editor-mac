@@ -4,9 +4,18 @@
 import Foundation
 import NanoCore
 
-/// Firmware builds whose real answers (a passed read-only session, its shapes.txt) have been compared with what the fake
-/// pedal assumes, and the differences settled. A writing test runs on no other. Adding one is a reviewed change.
-public enum Reviewed { public static let builds: Set<String> = [] }
+/// One writing test on one firmware build.
+public struct Approval: Hashable, Sendable {
+    /// The full build, like "2.3.0+1a2b3c4d".
+    public var build: String
+    /// The test's key (`HardwareTest`).
+    public var test: String
+    public init(build: String, test: String) { self.build = build; self.test = test }
+}
+/// What may write: a test whose assumptions have been compared with the real answers of that build (a passed read-only
+/// session, its shapes.txt, the results of the tests before it), and the differences settled. It covers putting that test's
+/// runs back too. Nothing else writes. Adding one is a reviewed change.
+public enum Reviewed { public static let tests: Set<Approval> = [] }
 
 /// The person at the pedal (a script in the tests).
 public protocol KitOperator: Sendable {
@@ -39,6 +48,8 @@ public struct TrialResult: Sendable {
     public var differences: [Difference]?
     /// The differences are the operator's own changes; they said so.
     public var accepted = false
+    /// No preset was loaded or edited: whatever else is different on the pedal now was not the kit.
+    public var loadedNothing = false
     /// What the test itself found, whatever became of the pedal: it ran to its end and every observation was as hoped.
     public var passed: Bool { stopped == nil && !findings.contains { $0.ok == false } }
     public var restored: Bool { differences?.isEmpty == true }
@@ -46,7 +57,7 @@ public struct TrialResult: Sendable {
 
 public actor Trial {
     let connector: any KitConnector, folder: RunFolder, person: any KitOperator, interrupt: Interrupt
-    let reviewed: Set<String>, wanted: [Int]?, pace: Double, scan: Int
+    let reviewed: Set<Approval>, wanted: [Int]?, pace: Double, scan: Int
     private let echo: (@Sendable (String) -> Void)?
     private let check = LastCheck(mayWrite: true)
     private var run: Run!, record: RunRecord!, log: PacketLog!
@@ -61,12 +72,16 @@ public actor Trial {
     private var seen: Set<Int> = []
     /// The operator's answers for the others, on this connection.
     private var mayEmpty: [Int: Bool] = [:]
+    /// The operator agreed to lose the unsaved edits on the pedal, on this connection; or wants to keep them.
+    private var mayDrop = false, keeps = false
+    /// Something was changed on the pedal by hand since the kit last loaded a preset.
+    private var byOthers = false
     private var accepted = false
     private var findings: [Finding] = [], report: [String] = []
 
     /// `presets`: 0-based, instead of the last free ones. `pace` scales the pauses after edits (0 in the tests), `scan` is
     /// how many presets the timing test loads.
-    public init(_ connector: any KitConnector, _ folder: RunFolder, _ person: any KitOperator, _ interrupt: Interrupt = Interrupt(), reviewed: Set<String> = Reviewed.builds,
+    public init(_ connector: any KitConnector, _ folder: RunFolder, _ person: any KitOperator, _ interrupt: Interrupt = Interrupt(), reviewed: Set<Approval> = Reviewed.tests,
                 presets: [Int]? = nil, pace: Double = 1, scan: Int = Snapshot.presetCount, echo: (@Sendable (String) -> Void)? = nil) {
         self.connector = connector; self.folder = folder; self.person = person; self.interrupt = interrupt; self.reviewed = reviewed
         wanted = presets; self.pace = pace; self.scan = scan; self.echo = echo
@@ -80,12 +95,14 @@ public actor Trial {
     private func store(_ change: (inout Changes) -> Void) throws { change(&record.changes!); try run.save(record) }
     private func close() throws { try run.save(report, as: "report.txt"); record.phase = .closed; try run.save(record) }
     private func connect(_ who: PedalIdentity?) async throws {
+        await noteHands()
         await wire?.close()
-        loaded = nil; seen = []; mayEmpty = [:]   // what was proven or answered holds for one connection
+        loaded = nil; seen = []; mayEmpty = [:]; mayDrop = false   // what was proven or answered holds for one connection
         wire = try await Wire.open(connector, expecting: who, check: check, log: log)
     }
-    private func requireReviewed(_ build: String) throws {
-        guard reviewed.contains(build) else { throw KitError.stopped("The answers of firmware \(build) have not been compared with what the kit assumes. Until they are, the kit writes nothing on it.") }
+    private func noteHands() async { if await wire?.touched == true { byOthers = true } }
+    private func requireReviewed(_ build: String, _ test: HardwareTest) throws {
+        guard reviewed.contains(Approval(build: build, test: test.key)) else { throw KitError.stopped("Test \(test.number) (\(test.key)) is not approved on firmware \(build): what it assumes has not been compared with that firmware's answers. Until then it writes nothing there.") }
     }
     private func label(_ i: Int) -> String { "preset \(i + 1) \"\(record.changes?.names[i] ?? "")\"" }
     /// What is left to do without the kit.
@@ -103,7 +120,7 @@ public actor Trial {
         guard let look = try runs.first(where: { try $0.record().what == "look" }), let seen = try look.record().pedal, try look.record().passed else {
             throw KitError.stopped("A writing test needs a read-only session of this pedal that passed, and the last one did not or there is none. Run \"look\" first.")
         }
-        try requireReviewed(seen.build)
+        try requireReviewed(seen.build, test)
         run = try folder.create(test.key); record = try run.record(); log = try folder.log(of: run, echo: echo)
         defer { try? run.save(report, as: "report.txt") }
         say("Test \(test.number): \(test.title)"); say("Folder: \(run.folder.path)")
@@ -111,9 +128,9 @@ public actor Trial {
         do { try await prepare(test, seen); try await body(test); try await proceed() } catch { stopped = Self.kit(error); say("Stopped. \(stopped!)") }
         if record.changes == nil {   // nothing was changed
             await wire?.close(); try close()
-            return TrialResult(folder: run.folder, findings: findings, stopped: stopped, differences: [])
+            return TrialResult(folder: run.folder, findings: findings, stopped: stopped, differences: [], loadedNothing: true)
         }
-        return TrialResult(folder: run.folder, findings: findings, stopped: stopped, differences: await putBack(asking: false, after: stopped))
+        return TrialResult(folder: run.folder, findings: findings, stopped: stopped, differences: await putBack(asking: false, after: stopped), loadedNothing: !record.changes!.loaded)
     }
 
     /// Puts back a run that was cut off.
@@ -122,11 +139,11 @@ public actor Trial {
         run = open; record = try open.record(); before = try open.snapshot()
         states = record.changes!.presets == nil ? [:] : try open.presets()
         tests = record.changes!.names.keys.sorted(); log = try folder.log(of: open, echo: echo)
-        do { try requireReviewed(record.pedal!.build) } catch { throw KitError.stopped("\(error) The run stays open. \(byHand)") }
+        do { try requireReviewed(record.pedal!.build, record.test!) } catch { throw KitError.stopped("\(error) The run stays open. \(byHand)") }
         defer { try? open.save(report, as: "report-restore.txt") }
         say("Putting back the run \(open.folder.lastPathComponent).")
         let differences = await putBack(asking: true, after: nil)
-        return TrialResult(folder: open.folder, findings: [], stopped: nil, differences: differences, accepted: accepted)
+        return TrialResult(folder: open.folder, findings: [], stopped: nil, differences: differences, accepted: accepted, loadedNothing: !record.changes!.loaded)
     }
 
     // MARK: before the test
@@ -152,13 +169,18 @@ public actor Trial {
             """) else { throw KitError.stopped("No backup, no test.") }
         guard await person.confirm("Mute Guitar Output covers Outputs 1L/2R only; headphones and USB may still play. Turn HP OUT all the way down, or unplug the headphones. Done?") else { throw KitError.stopped("Stopped before any change.") }
         guard await person.confirm("The test will use preset \(chosen.map { "\($0 + 1)" }.joined(separator: ", ")), empty now, and empty \(chosen.count == 1 ? "it" : "them") again afterwards. May it?") else { throw KitError.stopped("The test presets were not released.") }
-        if interrupt.stopsTheTest { throw KitError.stopped("Stopped by the operator.") }
+        // The questions were open as long as they were. Nothing counts as changed before the pedal has said once more, on a
+        // connection that is still good, that everything is as it was read; else the run ends here and sends nothing.
+        try await proceed()
+        let again = try await Look.read(wire)
+        if let d = Compare.all(before, again).first { throw KitError.stopped("Something was changed on the pedal while the kit was asking (\(d)). It stays as it is now: the kit has changed nothing.") }
+        try await proceed()
 
         try run.save(before)
         record.phase = .changing
         record.changes = Changes(before: try run.digest("snapshot.json"), names: Dictionary(uniqueKeysWithValues: chosen.map { ($0, RunRecord.name(record.id, $0)) }))
         try run.save(record)
-        check.begin(before)
+        check.begin(before, loaded: false)
         try await mute()
         // An entry without a name is not proof: every free preset that is looked at must hold the same, and play nothing.
         let compared = chosen + free.filter { !chosen.contains($0) }.suffix(max(1, 3 - chosen.count))
@@ -221,15 +243,21 @@ public actor Trial {
             if was == 4 || FootswitchSlot(rawValue: was).map({ f[$0] == preset }) == true { footswitch = was }
         }
         try await stillMuted()
+        let now = try await state()
+        guard !now.dirty || mayDrop || isOurs(now) else { throw KitError.unexpected("there are unsaved edits on the pedal that the kit did not make") }
+        if !record.changes!.loaded { try store { $0.loaded = true } }
         try await confirmed(.load(preset: preset, footswitch: footswitch))
-        loaded = preset
+        loaded = preset; byOthers = false; mayDrop = false
         let d = try await state()
         guard !d.dirty else { throw KitError.unexpected("preset \(preset + 1) has unsaved edits right after loading") }
         return d
     }
+    /// Unsaved edits that this run made, as far as the kit can tell.
+    private func isOurs(_ d: StateDump) -> Bool { record.changes!.edited.contains(d.presetIndex) && !byOthers }
     /// A live edit of the loaded test preset.
     func change(_ m: KitMessage, pause ms: Double = 20) async throws {
         try await proceed()
+        if let loaded, !record.changes!.edited.contains(loaded) { try store { $0.edited.insert(loaded) } }
         try await stillMuted(); try await state()
         try await wire.ask(m)
         await pause(ms)
@@ -248,7 +276,7 @@ public actor Trial {
         // looks for them.
         guard let loaded, record.changes!.saved.contains(loaded) else { throw KitError.refused("expression assignments for a preset this run has not saved") }
         try await proceed()
-        try store { $0.assigned.insert(loaded) }
+        try store { $0.assigned.insert(loaded); $0.edited.insert(loaded) }
         try await stillMuted(); try await state()
         try await confirmed(.setExpression(preset: loaded, set), status: 3)
     }
@@ -299,7 +327,7 @@ public actor Trial {
         interrupt.setRestoring(true)
         defer { interrupt.setRestoring(false) }
         say("Putting the pedal back.")
-        check.begin(before); check.release(record.changes!.presets == nil ? [:] : record.changes!.names, saved: record.changes!.saved)
+        check.begin(before, loaded: record.changes!.loaded); check.release(record.changes!.presets == nil ? [:] : record.changes!.names, saved: record.changes!.saved)
         var last = "", asked = !asking, attempt = 0
         // After an answer for another preset nothing is saved or emptied until somebody has looked: only the mute goes back.
         if case .wrongPreset? = stopped { last = "\(stopped!) " ; attempt = 5 }
@@ -308,7 +336,12 @@ public actor Trial {
             do {
                 let good = wire == nil ? false : await wire.broken == nil
                 if !good || attempt > 1 { try await connect(record.pedal) }
-                loaded = nil
+                loaded = nil; await noteHands()
+                if !record.changes!.loaded {
+                    try await putBackTheMute(&asked); await wire.close(); try close()
+                    say("The kit had loaded and edited nothing yet. Mute Guitar Output is \(before.muted ? "on" : "off") as before (read back). Anything else that was changed on the pedal meanwhile stays.")
+                    return []
+                }
                 let differences = try await putBackOnce(&asked)
                 await wire.close()
                 if differences.isEmpty { try close() }
@@ -318,13 +351,13 @@ public actor Trial {
                 return differences
             } catch {
                 last = "\(error)"; say("Putting back, attempt \(attempt): \(error)")
-                if !asked { break }
+                if !asked || keeps { break }
                 if case .anotherPedal? = error as? KitError { break }
                 if case .wrongPreset? = error as? KitError { break }
             }
         }
         // The sound comes back on even when the rest could not be put back, once the original preset is loaded.
-        let audible = asked ? await muteAsBefore() : false
+        let audible = asked && !keeps ? await muteAsBefore() : false
         await wire?.close()
         say("The pedal is NOT confirmed as it was: \(last) " + (audible ? "Mute Guitar Output is \(before.muted ? "on" : "off") again, as before (read back). " : asked ? "Mute Guitar Output may not be as before. " : "") + "Run \"restore\" when the pedal is reachable. " + byHand)
         return nil
@@ -334,9 +367,32 @@ public actor Trial {
             try await connect(record.pedal)
             if DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs == before.muted { return true }
             if before.muted { try await mute(); return true }
+            try await askBeforeDropping(try await state())
             try await load(before.activePreset); try await state(); try await confirmed(.mute(false), status: 3)
             return !DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs
         } catch { return false }
+    }
+
+    /// No preset was loaded or edited, so none is loaded now: a load would drop what somebody has edited since.
+    private func putBackTheMute(_ asked: inout Bool) async throws {
+        if !asked {
+            guard await person.confirm("The run was cut off before it loaded anything; only Mute Guitar Output may have changed. Turn your amp and headphones down. Set it as it was before?") else { throw KitError.stopped("Nothing was changed.") }
+            asked = true
+        }
+        func muted() async throws -> Bool { DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs }
+        if try await muted() != before.muted { try await confirmed(.mute(before.muted), status: 3) }
+        guard try await muted() == before.muted else { throw KitError.unexpected("Mute Guitar Output is not as it was") }
+    }
+    /// Loading a preset drops unsaved edits. This run's own may go; about any others the person at the pedal decides.
+    /// `always`: time has passed since the run, so nobody but them can tell whose they are.
+    private func askBeforeDropping(_ d: StateDump, always: Bool = false) async throws {
+        guard d.dirty, !mayDrop, always || !isOurs(d) else { return }
+        guard await person.confirm("""
+            Preset \(d.presetIndex + 1) is loaded and has unsaved edits\(isOurs(d) ? ", from this run or made since" : " that the kit did not make").
+            Putting the pedal back loads preset \(before.activePreset + 1), and they are lost. To keep them answer no, save them, then run "restore".
+            Drop them?
+            """) else { keeps = true; throw KitError.stopped("The unsaved edits stay, so no preset was loaded.") }
+        mayDrop = true; check.allowDrop()
     }
 
     private func putBackOnce(_ asked: inout Bool) async throws -> [Difference] {
@@ -346,12 +402,13 @@ public actor Trial {
         let now = Snapshot(takenAt: "", pedal: record.pedal!, lists: lists, settings: settings, preset: before.preset)
         guard now.listGaps.isEmpty else { throw KitError.stopped("The pedal's lists are not complete, so nothing was changed: " + now.listGaps.joined(separator: "; ")) }
         if !asked {
-            say("Unsaved edits on the pedal will be dropped.")
             let changed = Compare.lists(before, now, except: c.saved)
             if !changed.isEmpty { say("Changed on the pedal since the run, not by the kit. It stays as it is:"); changed.forEach { say("  " + $0.description) } }
             guard await person.confirm("Turn your amp and headphones down. Put the pedal back now?") else { throw KitError.stopped("Nothing was changed.") }
             asked = true
+            try await askBeforeDropping(StateDump.parse(Hex.bytes(lists)), always: true)
         }
+        try await askBeforeDropping(StateDump.parse(Hex.bytes(lists)))
         // Only what carries this run's own name is this run's to empty.
         let entries = now.records(18), feet = StateDump.parse(Hex.bytes(lists)).footswitch
         var ours = c.saved.sorted().filter { i in Snapshot.name(in: entries[i]) == c.names[i] && !FootswitchSlot.allCases.contains { feet[$0] == i } }

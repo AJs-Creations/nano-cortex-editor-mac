@@ -60,6 +60,10 @@ public struct Changes: Codable, Equatable, Sendable {
     public var saved: Set<Int> = []
     /// Set before expression assignments are written while that preset is loaded.
     public var assigned: Set<Int> = []
+    /// Set before the first preset is loaded. Until then at most the mute is not as it was.
+    public var loaded = false
+    /// Set before the first edit of a test preset: unsaved edits there may be this run's.
+    public var edited: Set<Int> = []
 }
 
 /// The folder that holds the runs, locked for as long as this object lives.
@@ -134,7 +138,8 @@ public struct Run: Sendable {
         let before = try snapshot()
         try need(try digest("snapshot.json") == c.before && before.gaps.isEmpty && before.pedal == r.pedal)
         try need(Set(c.names.keys).isSubset(of: before.freePresets) && c.names.allSatisfy { $0.value == RunRecord.name(r.id, $0.key) })
-        guard let d = c.presets else { try need(c.saved.isEmpty && c.assigned.isEmpty); return }
+        try need(c.loaded || c.presets == nil); try need(c.edited.isSubset(of: c.names.keys))
+        guard let d = c.presets else { try need(c.edited.isEmpty && c.saved.isEmpty && c.assigned.isEmpty); return }
         let states = try presets()
         try need(try digest("presets.json") == d && Set(states.keys).isSuperset(of: c.names.keys) && c.saved.isSubset(of: c.names.keys) && c.assigned.isSubset(of: c.saved))
         for (i, s) in states { try need(s.gaps.isEmpty && s.isSilent && s.dump.presetIndex == i) }

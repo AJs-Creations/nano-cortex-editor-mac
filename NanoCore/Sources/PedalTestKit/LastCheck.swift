@@ -22,19 +22,25 @@ public final class LastCheck: @unchecked Sendable {
     /// Something was switched off after that state.
     private var switchedOff = false
     private var muted: (on: Bool, at: ContinuousClock.Instant)?
+    /// A preset has been loaded, or may have been, since the run began.
+    private var hasLoaded = false
+    /// The person at the pedal agreed to lose the unsaved edits there are.
+    private var mayDrop = false
     private var listed: (entries: [[UInt8]], at: ContinuousClock.Instant)?
 
     /// `mayWrite` false: a read-only session, for as long as this object lives.
     public init(mayWrite: Bool, now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }) { self.mayWrite = mayWrite; self.now = now }
 
     /// The pedal's state before the run is on disk: muting and loading presets may begin.
-    func begin(_ s: Snapshot) { lock.withLock { if mayWrite { before = s } } }
+    func begin(_ s: Snapshot, loaded: Bool) { lock.withLock { if mayWrite { before = s; hasLoaded = loaded } } }
+    /// They said yes to losing the unsaved edits. Good for one load.
+    func allowDrop() { lock.withLock { mayDrop = true } }
     /// The state of the test presets is on disk too: they may be edited, saved and emptied.
     func release(_ n: [Int: String], saved s: Set<Int>) { lock.withLock { if before != nil { names = n; saved = s } } }
     /// The run has begun to change things, so the pedal reports changes of its own accord.
     var changing: Bool { lock.withLock { before != nil } }
     /// A new connection: the pedal has said nothing yet.
-    func forget() { lock.withLock { state = nil; muted = nil; listed = nil } }
+    func forget() { lock.withLock { state = nil; muted = nil; listed = nil; mayDrop = false } }
 
     /// nil: the packet may go. Otherwise why it may not.
     func refusal(_ packet: [UInt8]) -> String? {
@@ -43,6 +49,7 @@ public final class LastCheck: @unchecked Sendable {
             let why = refusal(message)
             if message.isRead { if case .effect = message { state = nil } } else { state = nil; muted = nil; listed = nil }   // used up
             if why == nil, case .save(let preset, _) = message { saved.insert(preset) }
+            if why == nil, case .load = message { hasLoaded = true; mayDrop = false }
             return why
         }
     }
@@ -58,9 +65,11 @@ public final class LastCheck: @unchecked Sendable {
         case .mute(true): return nil
         case .mute(false):
             if before.muted { return "the output was muted before the run" }
+            if !hasLoaded { return nil }   // nothing but the mute was touched
             return current.map { $0.presetIndex == before.activePreset && !$0.dirty } == true ? nil : "the mute only goes off with the original preset loaded again"
         case .load(let preset, let footswitch):
             if let why = notMuted { return why }
+            guard let now = current, !now.dirty || names[now.presetIndex] != nil || mayDrop else { return "the pedal has not just said that there are no unsaved edits to lose" }
             return footswitch == 4 || before.preset.dump.footswitch[FootswitchSlot(rawValue: footswitch)!] == preset ? nil : "preset \(preset + 1) is not on that footswitch"
         case .knob, .gateOn, .effectOn, .useCapture, .useCab, .effectModel, .effectValue: return notMuted ?? notOnTestPreset
         case .setExpression(let preset, _): return notMuted ?? notOnTestPreset ?? (current?.presetIndex == preset ? nil : "expression is only set for the loaded preset")

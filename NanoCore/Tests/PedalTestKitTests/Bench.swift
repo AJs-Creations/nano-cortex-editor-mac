@@ -145,14 +145,16 @@ extension Bench {
         if !r.passed { throw KitError.stopped(b.lines.text) }
         return b
     }
+    /// A review that allows one test on this build, or all of them.
+    static func approved(_ build: String, _ test: String? = nil) -> Set<Approval> { Set((test.map { [$0] } ?? HardwareTest.all.map(\.key)).map { Approval(build: build, test: $0) }) }
     func build() throws -> String { try RunFolder(root).runs().compactMap { try $0.record().pedal?.build }.first ?? "" }
     func run(_ test: String, _ link: TestLink, _ person: Script, _ interrupt: Interrupt = Interrupt(), presets: [Int]? = nil) async throws -> TrialResult {
-        let build = try build()
-        return try await Trial(link, RunFolder(root), person, interrupt, reviewed: [build], presets: presets, pace: 0, scan: 4).run(HardwareTest.find(test)!)
+        let approved = Bench.approved(try build(), test)
+        return try await Trial(link, RunFolder(root), person, interrupt, reviewed: approved, presets: presets, pace: 0, scan: 4).run(HardwareTest.find(test)!)
     }
     func restore(_ link: TestLink, _ person: Script) async throws -> TrialResult? {
-        let build = await pedal.state.firmware + "+demo"
-        return try await Trial(link, RunFolder(root), person, reviewed: [build], pace: 0).restore()
+        let approved = Bench.approved(await pedal.state.firmware + "+demo")
+        return try await Trial(link, RunFolder(root), person, reviewed: approved, pace: 0).restore()
     }
     /// A run cut off after its first save, the pedal out of reach: what `restore` is for.
     static func cutOff(_ test: String = "empty") async throws -> (Bench, TestLink) {

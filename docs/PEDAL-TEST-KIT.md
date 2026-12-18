@@ -7,9 +7,10 @@ and no release contains it. It uses the app's Bluetooth transport and NanoCore's
 both readings the same, and everything that was compared matched the pedal and the official app (Mute Input was not). The fake pedal now answers in the form
 that session showed. The kit has never written to a real pedal. There are two kinds of session, in this order:
 1. The **read-only session** (`look`). It can't change anything.
-2. The **writing tests** (`run`), and `restore`, which puts back one that was cut off. Both are locked: the kit writes only on a firmware whose real answers have been compared
-   with what the fake pedal assumes, and no firmware is on that list yet (`Reviewed.builds` in `Trial.swift`). Adding one
-   is a reviewed change to the code, made after a read-only session.
+2. The **writing tests** (`run`), and `restore`, which puts back one that was cut off. Both are locked: a test writes only
+   where a review allows that test on that firmware build, after comparing what it assumes with the real answers. The list is empty
+   (`Reviewed.tests` in `Trial.swift`). Adding to it is a reviewed change to the code, made after a read-only session. The first one is meant
+   to allow test 4 (`empty`) alone; putting back a run needs the same approval as the test it came from.
 
 ## Build and try without a pedal
 ```bash
@@ -26,15 +27,16 @@ build/Build/Products/Debug/nano-pedal-kit run empty --dry-run   # the same for a
 - the 64 presets, 25 capture slots and 5 cab slots as the pedal lists them
 - the global settings with both mutes, the four footswitch presets
 - the loaded preset with its cab settings and expression assignments
+- the details of the capture slot it plays, and the whole capture and cab library
 
 It also answers test 7 of the preset-format analysis: is the capture's id in the state (field 32.3) its whole hash?
 
 At the end it says two things:
-- **Collected:** every answer came in full and was the same the second time, the preset has no unsaved edits, the serial
+- **Collected:** every answer came in full, each judged by itself, and was the same the second time, the preset has no unsaved edits, the serial
   number was the same at the end, and the packet log is complete.
 - **Verified:** nothing in the answers is open. The lines under "Verified: NO" are what the review has to settle: an
-  expected field that was left out (the pedal leaves out zeros, so it may be one, or missing; the gate amount too), no capture hash to compare
-  with, an entry without a name that is not the known empty one. Mute Guitar Output is left out when it is off, as in both
+  expected field that was left out (the pedal leaves out zeros, so it may be one, or missing; the gate amount too), a capture hash missing from one of the
+  answers that should have it, a loaded preset without a capture and a cab from a slot (two of the answers are never asked for then), an entry without a name that is not the known empty one. Mute Guitar Output is left out when it is off, as in both
   recordings, so compare that one with the app yourself.
 
 A writing test needs a session with both. One made by the first version of the kit (commit 4b03be6) is kept, but doesn't
@@ -45,16 +47,30 @@ count: that version checked less.
 |---|---|
 | An empty preset's list entry has no name field | **Wrong:** the field is there, with an empty text. The kit would have found no empty preset and stopped before any change. Corrected |
 | The gate amount is a whole step of 255 | **Wrong:** it can be a fraction |
-| Field 25 is an id of the pedal | **Wrong:** it changes with the firmware. The kit goes by the serial number and never used it |
-| Field 41 tells of unsaved edits; a mute that is off is left out; the footswitch presets, the gate and the effects read as assumed | Yes |
-| Every answer comes fast enough for the 2 and 5 second limits | Yes, the slowest took 1.4 s |
-| The state holds the whole hash of the capture (test 7) | Yes |
+| Field 25 is an id of the pedal | **Wrong:** it was another value in the recording from firmware 2.2.1; why is not known. The kit goes by the serial number and never used it |
+| Field 41 tells of unsaved edits; Mute Guitar Output is left out when it is off; the footswitch presets, the gate and the effects read as assumed | Yes, in this session |
+| Every answer comes fast enough for the 2 and 5 second limits | In this session, the slowest took 1.4 s. Not known for saves, loads and putting back |
+| The state holds the whole hash of the capture (test 7) | Yes, for one capture from the library. Not seen yet for one from a slot |
 
-Still open, because only a writing session can show it:
+Still open. The fake pedal answers all of these in the kit's favour, so passing its tests proves nothing about them.
+
+About the mute:
+- what the pedal answers when Mute Guitar Output is on, and how Mute Guitar Input reads in either position
+- whether the mute stays on while another preset loads
+- whether the outputs are really silent when the pedal says so
+
+About presets and slots:
 - what a loaded empty preset holds: its effects, amp and the capture details in field 34
+- whether a delete resets every hidden value, and what was in a slot before it became empty
+- which capture and cab play when a preset names others than its slots hold now, and whether loading such a preset changes anything
+- whether saving to another slot changes which preset is loaded
 - whether fields 28 and 29 change by loading a preset; `restore` would list them as a difference
-- what the pedal answers to a save and a delete on this firmware, and whether a delete resets every hidden value
 - whether Save keeps expression assignments, and what expression and cab reads for a preset that is not loaded return
+
+About the answers:
+- what the pedal answers to a save and a delete on this firmware
+- answers that come late, or that nobody asked for
+- whether reading the values of an effect that is on is safe and right
 - the official gate scale
 
 ### Why it can't change anything
@@ -68,8 +84,9 @@ Still open, because only a writing session can show it:
 
 ### Run sheet: the read-only session
 1. Note the loaded preset, the footswitch that is lit and whether Mute Guitar Output is on.
-2. Save or discard unsaved edits **before** you change presets or unplug anything. Best stay on the preset that is loaded,
-   if it has a capture and a cab from a slot. Otherwise load one that has both.
+2. The session needs a **saved preset without unsaved edits, whose capture and cab both play from a slot** (not straight from
+   the library). If the loaded preset has unsaved edits, decide first: loading another one loses them for good, and nothing
+   here brings them back. Save them if you want them, or do the session another day. Then load a preset of that kind.
 3. Make a backup in the official app: menu, Backups, Create new Cloud backup. Wait until it is in the list. The session
    doesn't need it, but nothing should touch the pedal without one.
 4. Stop any preview that plays. Then quit the official app and the editor completely. Unplug the expression pedal. Keep other Nano
@@ -80,8 +97,9 @@ Still open, because only a writing session can show it:
    the kit looks for the pedal for up to 3 minutes.
 7. Check for yourself that the serial number it shows is your pedal's.
 8. Compare the last lines with the pedal and the official app: the loaded preset, the four footswitches, capture and cab, the
-   effects, the gate, and the mute. Play a note: the preset sounds as before.
-9. Plug the expression pedal back in, and undo whatever else you changed in steps 2 and 4.
+   effects, the gate, and both mutes (input and output, Settings, Monitoring Options). Play a note: the preset sounds as before.
+9. In the official app, check that the last few presets are really empty and on no footswitch: a writing test would use those.
+   Then plug the expression pedal back in, load the preset you had, and undo what you changed in step 4.
 10. Read `shapes.txt` through, then send it together with a description of any difference you saw, without names or numbers of yours.
     Everything else in the folder, and what the terminal showed, stays private.
 
@@ -103,12 +121,14 @@ slots) and the power cycle of test 2 (it resets metronome settings nobody can re
 or filters either: whether they belong to the preset or to a cab slot that other presets share is not known.
 
 ### What has to hold before the first change
-- The newest read-only session passed (collected and verified), and its firmware is on the reviewed list.
+- The newest read-only session passed (collected and verified), and a review allows this very test on its firmware.
 - The pedal has that session's serial number and firmware, and it is the same Bluetooth device. This is checked on every
   connection before anything else is asked.
 - No earlier run is waiting to be put back, and no other run is going on.
 - The pedal's state was read in full just now, has no unsaved edits, and is on disk.
 - The operator typed yes to the backup, the headphones and the numbers of the test presets.
+- **After** the last of these questions the kit reads everything once more, on a connection that is still good. If anything is
+  different, or the pedal reported a change, the run ends without sending or putting back anything: your edit stays.
 
 ### Which presets it uses
 Only presets whose list entry is, byte for byte, that of a preset nobody has saved to; not the loaded one and none that
@@ -121,11 +141,11 @@ same and play nothing. If they differ, the run stops before any edit.
 
 | Change | The pedal has just said |
 |---|---|
-| load a preset | the output is muted |
+| load a preset | muted, and no unsaved edits, or a test preset is loaded, or the operator said yes to losing them (good for one load) |
 | an edit, expression assignments | muted, and a test preset of this run is loaded |
 | save | the same, and the target's entry is exactly the empty one, or whole and with this run's own name after it saved there; and it is on no footswitch |
 | empty a preset | muted, another preset is loaded, the target's entry is whole, has this run's own name after it saved there, and is on no footswitch |
-| mute off | the original preset is loaded again, without edits |
+| mute off | the original preset is loaded again, without edits; or the run has loaded none yet |
 | read an effect's values | that effect is on |
 
 - A preset is saved under a name no other run uses (`KIT`, the run's id, the number).
@@ -137,7 +157,15 @@ same and play nothing. If they differ, the run stops before any edit.
 - A preset change or a knob turned on the pedal, a lost link, a late answer or Ctrl-C ends the test. The pedal is put back.
 
 ### Putting it back
-After every test, and with `nano-pedal-kit restore` after one that was cut off:
+A run that stopped before it loaded any preset has changed the mute at most. Then only the mute goes back and no preset is
+loaded, so an edit you made meanwhile stays.
+
+Unsaved edits that the kit did not make are never dropped unasked. If the pedal has some, for example because you used it
+while the connection was gone, the kit asks. After a "no" it loads nothing and the run stays open: save your edits, then run `restore`. `restore`
+itself asks about any unsaved edits, because time has passed. **What the kit can't see:** a change that is made in the moment a load is
+already on its way, and one on a test preset the kit was editing when the connection broke.
+
+Otherwise, after every test, and with `nano-pedal-kit restore` after one that was cut off:
 1. Read the lists and the settings. If they are not complete, stop.
 2. With `restore`: show what else has changed since, and ask whether to go on.
 3. For each preset this run saved before a connection was lost: ask by its number and name whether it may be emptied. You may
@@ -162,7 +190,8 @@ didn't use, IR phase, USB MIDI Out and the metronome settings. The kit has no me
 it doesn't use. That emptying a preset resets every hidden value is an assumption.
 
 ### Run sheet: the writing session
-Only after the read-only session, its review, and a build of the kit with that firmware on the list.
+Only after the read-only session, its review, and a build of the kit that allows the test on that firmware. The first time
+that is test 4 alone; the others follow after a look at its results.
 1. Make a **new** backup in the official app: menu, Backups, Create new Cloud backup. Wait until it is in the list. Then
    close the app completely.
    - It is the way back if the kit fails. Restoring it **overwrites everything on the pedal**: all presets, captures,
@@ -175,7 +204,7 @@ Only after the read-only session, its review, and a build of the kit with that f
 4. Run `nano-pedal-kit look` again. It has to pass.
 5. Run `nano-pedal-kit run empty`. Read each question before you type yes. Don't touch the pedal unless the kit asks for it.
 6. At the end it says two things. "Test" is what the test found; "NOT passed" there is a result, not damage. "Pedal" must say
-   "as it was before". If it doesn't, stop here: run `nano-pedal-kit restore`, and report it before any other test.
+   "as it was before", or that no preset was loaded. If it doesn't, stop here: run `nano-pedal-kit restore`, and report it before any other test.
 7. Look at the pedal yourself: the loaded preset, a few of your own presets, the footswitches, the mute. Only then go on
    with the next test of the table, in that order, one at a time.
 
@@ -207,6 +236,8 @@ before, 2 the pedal is not confirmed as before, 64 not started.
   every kind of missing answer, another pedal, a lost link and a stuck send, the folder's lock and damaged runs.
 - `LastCheckTests`: each rule of the table above, message by message.
 - `SecondReviewTests`: what the second safety review found, each as it could have happened.
+- `ThirdReviewTests`: what the third one found: the owner's edits during a question, at every packet of a run and after a lost
+  connection; each answer of the read-only session by itself; an approval for one test.
 - `TrialTests`: every writing test leaves the fake pedal as it was. So does a link cut at any packet (with and without the
   pedal having got it, and with a later `restore`), Ctrl-C, a footswitch press, a mute turned off while the kit waits and
   another pedal on reconnecting. `KIT_EVERY_CUT=1` cuts at every packet instead of about 40 places per test; run it

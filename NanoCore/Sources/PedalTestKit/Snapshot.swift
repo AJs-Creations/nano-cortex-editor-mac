@@ -117,7 +117,7 @@ public struct Difference: Equatable, Sendable, CustomStringConvertible {
 public enum Compare {
     static let stateNames: [Int: String] = [
         3: "amp gain", 4: "amp level", 5: "amp bass", 6: "amp mid", 7: "amp treble", 9: "capture bank", 10: "field 10 (capture bank)", 11: "capture position", 12: "cab slot",
-        13: "active preset", 14: "footswitch IA", 15: "footswitch IB", 17: "capture slots", 18: "presets", 19: "cab slots", 24: "firmware", 25: "field 25 (unknown, changes with the firmware)", 31: "effects on/off", 32: "capture", 33: "cab/IR",
+        13: "active preset", 14: "footswitch IA", 15: "footswitch IB", 17: "capture slots", 18: "presets", 19: "cab slots", 24: "firmware", 25: "field 25 (unknown)", 31: "effects on/off", 32: "capture", 33: "cab/IR",
         34: "capture details", 35: "cab/IR details", 38: "footswitch IIA", 39: "footswitch IIB", 40: "current footswitch", 41: "unsaved edits", 44: "capture volume", 46: "tuner reference",
         48: "Pre FX 1 effect", 49: "Pre FX 2 effect", 50: "Post FX 1 effect", 51: "Post FX 2 effect", 52: "Post FX 3 effect", 53: "gate amount", 54: "gate off", 55: "global tempo", 56: "tempo", 60: "tempo screen",
         61: "MIDI clock", 63: "tuner mute",

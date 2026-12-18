@@ -65,17 +65,20 @@ public actor Look {
 
         let first = try await Self.read(wire)
         try run.save(first)
-        try await captureHash(first, wire)
-        let second = try await Self.read(wire)
+        let more = try await Self.readMore(first, wire)
+        let second = try await Self.read(wire), moreAgain = try await Self.readMore(first, wire)
         let who = PedalIdentity(try await wire.ask(.identity), link: pedal.link)
         find(who == pedal, who == pedal ? "the serial number and the firmware were the same at the end" : "the pedal gave another serial number, firmware or name at the end")
 
-        let again = Compare.all(first, second)
+        let again = Compare.all(first, second) + (more.details == moreAgain.details ? [] : [Difference(what: "the details of the capture slot", before: "one answer", after: "another")])
+            + (more.library == moreAgain.library ? [] : [Difference(what: "the library", before: "one answer", after: "another")])
         if again.isEmpty { find(true, "read twice, the same both times") } else { again.forEach { find(false, "differs when read again: " + $0.description) } }
-        let gaps = Array(Set(first.gaps + second.gaps)).sorted()
-        if gaps.isEmpty { find(true, "64 presets, 25 capture slots, 5 cab slots, the settings and the loaded preset were read in full") } else { gaps.forEach { find(false, $0) } }
+        let gaps = Array(Set(first.gaps + second.gaps + more.gaps + moreAgain.gaps)).sorted()
+        if gaps.isEmpty { find(true, "64 presets, 25 capture slots, 5 cab slots, the settings, the loaded preset\(more.details == nil ? "" : ", its capture's details") and the library were read in full") } else { gaps.forEach { find(false, $0) } }
         open += first.leftOut.map { $0 + ": a zero, or missing" }
+        captureHash(first, more)
         let d = first.preset.dump
+        if first.preset.cab == nil { open.append("the cab's answer was not asked for, because the loaded preset has no cab from a slot: " + Self.wanted) }
         if d.dirty { find(false, "the loaded preset has unsaved edits: save or discard them and run this again") }
         if !first.muted { find(nil, "Mute Guitar Output is off") } else { find(nil, "Mute Guitar Output is ON") }
 
@@ -110,29 +113,55 @@ public actor Look {
                         preset: PresetState(state: Hex.text(state), cab: cab.map(Hex.text), expression: Hex.text(expression)))
     }
 
-    /// Test 7: is field 32.3 of the state the whole hash of the capture?
-    private func captureHash(_ s: Snapshot, _ wire: Wire) async throws {
+    /// What only this session asks for. Every answer has to be whole by itself: one that says nothing is not made good by another.
+    struct More {
+        /// Type 18; nil when the capture is not in a slot.
+        var details: [UInt8]?, slot = 0
+        /// Type 77.
+        var library: [UInt8]
+
+        var gaps: [String] {
+            var out: [String] = []
+            func text(_ f: ProtoFields?, _ n: Int) -> Bool { !(f?.string(n) ?? "").isEmpty }
+            if let details {
+                let f = ProtoFields.whole(details), record = f?.first(11)?.bytes.flatMap(ProtoFields.whole)
+                if f?.int(3) != 1 || !text(f, 9) || !text(f, 10) || !text(record, 1) || !text(record, 2) { out.append("the details of capture slot \(slot) are missing or not complete") }
+            }
+            guard let l = ProtoFields.whole(library), !l[3].isEmpty, !l[4].isEmpty else { return out + ["the library is missing or not complete"] }
+            let captures = (l[3] + l[5]).filter { let r = $0.bytes.flatMap(ProtoFields.whole); return !text(r, 1) || !text(r, 2) }.count, cabs = (l[4] + l[6]).filter { ($0.string ?? "").isEmpty }.count
+            if captures > 0 { out.append("\(captures) captures in the library have no name or no hash") }
+            if cabs > 0 { out.append("\(cabs) cabs in the library have no name") }
+            return out
+        }
+    }
+    private static func readMore(_ s: Snapshot, _ wire: Wire) async throws -> More {
+        let slot = s.preset.dump.captureSlot.flatMap { (1...Snapshot.captureCount).contains($0) ? $0 : nil }
+        var details: [UInt8]?
+        if let slot { details = try await wire.ask(.captureDetails(slot: slot)) }
+        return More(details: details, slot: slot ?? 0, library: try await wire.ask(.library))
+    }
+    private static let wanted = "load a saved preset whose capture and cab both play from a slot, and run this again"
+
+    /// Test 7: is field 32.3 of the state the whole hash of the capture? Hashes that differ are an answer; one that is missing is open.
+    private func captureHash(_ s: Snapshot, _ more: More) {
         let d = s.preset.dump
-        guard !d.captureName.isEmpty, !d.captureId.isEmpty else { open.append("the capture hash: the loaded preset has no capture; load one that has and run this again"); return }
-        var compared = 0
+        guard !d.captureName.isEmpty, !d.captureId.isEmpty else { open.append("the capture hash: the loaded preset has no capture; " + Self.wanted); return }
         find(nil, "capture hash: field 32.3 is \(d.captureId.count) characters long")
         func judge(_ hash: String, _ what: String) {
-            if hash.isEmpty { find(nil, "capture hash: nothing in \(what)"); return }
-            compared += 1
-            let how: String? = d.captureId == hash ? "the whole of" : !hash.isEmpty && hash.hasPrefix(d.captureId) ? "the first \(d.captureId.count) characters of" : !hash.isEmpty && d.captureId.hasPrefix(hash) ? "longer than, but starts with," : nil
+            if hash.isEmpty { open.append("the capture hash: nothing in \(what)"); return }
+            let how: String? = d.captureId == hash ? "the whole of" : hash.hasPrefix(d.captureId) ? "the first \(d.captureId.count) characters of" : d.captureId.hasPrefix(hash) ? "longer than, but starts with," : nil
             find(nil, "capture hash: \(how ?? "NOT") \(what)")
         }
-        if let slot = d.captureSlot, (1...Snapshot.captureCount).contains(slot) {
-            judge(CaptureDetails.parse(try await wire.ask(.captureDetails(slot: slot)), slot: slot).hash, "the hash in the details of capture slot \(slot)")
+        if let details = more.details {
+            judge(CaptureDetails.parse(details, slot: more.slot).hash, "the hash in the details of capture slot \(more.slot)")
             let listed = s.records(17)
-            if listed.indices.contains(slot - 1) { judge(ProtoFields.parse(listed[slot - 1]).string(1) ?? "", "the hash in the slot list") }
-        } else { find(nil, "capture hash: the capture is not in a slot, so there is no slot to compare with") }
+            judge(listed.indices.contains(more.slot - 1) ? ProtoFields.parse(listed[more.slot - 1]).string(1) ?? "" : "", "the hash in the slot list")
+        } else { open.append("the details of a capture slot were not asked for, because the capture is not in one: " + Self.wanted) }
         let presets = s.records(18)
-        if presets.indices.contains(s.activePreset) { judge(ProtoFields.parse(presets[s.activePreset]).string(8) ?? "", "the hash in the preset list") }
-        let library = Library.parse(try await wire.ask(.library)), hits = (library.factoryCaptures + library.userCaptures).filter { $0.name == d.captureName }
-        if hits.isEmpty { find(nil, "capture hash: no capture in the library has this name") }
+        judge(presets.indices.contains(s.activePreset) ? ProtoFields.parse(presets[s.activePreset]).string(8) ?? "" : "", "the hash in the preset list")
+        let library = Library.parse(more.library), hits = (library.factoryCaptures + library.userCaptures).filter { $0.name == d.captureName }
+        if hits.isEmpty { open.append("the capture hash: no capture in the library has this name") }
         for h in hits { judge(h.hash, "the library's hash") }
-        if compared == 0 { open.append("the capture hash: no other answer had one to compare with") }
     }
 
     // MARK: against the fake pedal

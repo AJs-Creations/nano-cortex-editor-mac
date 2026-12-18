@@ -132,6 +132,8 @@ actor Wire {
     func setHandsOn(_ on: Bool) { handsOn = on }
     /// nil while the connection is good.
     var broken: KitError? { fault }
+    /// The pedal reported a change the kit did not make.
+    private(set) var touched = false
 
     /// Asks and returns the body of the answer (empty for a message the pedal doesn't answer: it has been sent then). The
     /// time limit covers the sending too.
@@ -175,7 +177,7 @@ actor Wire {
         else if handsOn, type != 29 { notices[type, default: 0] += 1 }
         else if check.changing, Incoming.follows.contains(type), type != 31 || ProtoFields.parse(body).int(3) == nil { notices[type, default: 0] += 1 }   // follows the kit's own loads and edits
         else if check.changing, sent.contains(Self.control(type, body)) { notices[type, default: 0] += 1 }
-        else if Incoming.changes.contains(type) { end(.unexpected("something was changed on the pedal (\(Incoming.name(type)))")) }
+        else if Incoming.changes.contains(type) { touched = true; end(.unexpected("something was changed on the pedal (\(Incoming.name(type)))")) }
         else { notices[type, default: 0] += 1 }
     }
     /// Ends the connection: whoever waits hears why, and so does everyone who asks later.

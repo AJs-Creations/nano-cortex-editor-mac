@@ -13,7 +13,7 @@ final class LastCheckTests: XCTestCase {
             let b = await Bench(sounds: true), log = try PacketLog(url: nil), clock = clock
             before = try await Look.read(Wire.open(TestLink(b.pedal), expecting: nil, check: LastCheck(mayWrite: false), log: log))
             check = LastCheck(mayWrite: mayWrite, now: { clock.now })
-            if begun { check.begin(before) }
+            if begun { check.begin(before, loaded: false) }
             if released { check.release([62: "KIT A 63", 63: "KIT A 64"], saved: saved) }
         }
         func mute(_ on: Bool = true) { check.heard(66, ProtoWriter().int(1, 1).int(16, on ? 1 : 0).build()) }
@@ -83,10 +83,17 @@ final class LastCheckTests: XCTestCase {
     }
     func testLoadingAndTheMute() async throws {
         let k = try await Desk(), active = k.before.activePreset
-        XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)), "not muted"); k.mute(false); XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)))
-        k.mute(); XCTAssertTrue(k.goes(.load(preset: 3, footswitch: 4))); k.mute(); XCTAssertTrue(k.goes(.load(preset: k.d.footswitch[.ia], footswitch: 0)))
+        k.state(active, dirty: true); XCTAssertTrue(k.goes(.mute(false)), "nothing but the mute was touched, and the edits stay")
+        k.state(active); XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)), "not muted"); k.mute(false); k.state(active); XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)))
+        k.mute(); XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)), "nothing said about unsaved edits")
+        k.mute(); k.state(active, dirty: true); XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)), "somebody's unsaved edits")
+        k.mute(); k.state(active, dirty: true); k.check.allowDrop(); XCTAssertTrue(k.goes(.load(preset: 3, footswitch: 4)), "they may go")
+        k.mute(); k.state(active, dirty: true); XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)), "for that one load")
+        k.check.allowDrop(); k.check.forget(); k.mute(); k.state(active, dirty: true); XCTAssertFalse(k.goes(.load(preset: 3, footswitch: 4)), "and that connection")
+        k.mute(); k.state(62, dirty: true); XCTAssertTrue(k.goes(.load(preset: 3, footswitch: 4)), "the kit's own edits of a test preset")
+        k.mute(); k.state(active); XCTAssertTrue(k.goes(.load(preset: 3, footswitch: 4))); k.mute(); k.state(active); XCTAssertTrue(k.goes(.load(preset: k.d.footswitch[.ia], footswitch: 0)))
         let other = (0..<64).first { $0 != k.d.footswitch[.ia] }!
-        k.mute(); XCTAssertFalse(k.goes(.load(preset: other, footswitch: 0)), "would not be that footswitch's preset")
+        k.mute(); k.state(active); XCTAssertFalse(k.goes(.load(preset: other, footswitch: 0)), "would not be that footswitch's preset")
         k.state(active); XCTAssertTrue(k.goes(.mute(false))); XCTAssertFalse(k.goes(.mute(false)))
         k.state(active, dirty: true); XCTAssertFalse(k.goes(.mute(false))); k.state(62); XCTAssertFalse(k.goes(.mute(false)))
     }

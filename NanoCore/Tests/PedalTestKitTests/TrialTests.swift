@@ -47,7 +47,7 @@ final class TrialTests: XCTestCase {
             let b = what == "none" || what == "failed" ? await Bench(sounds: true) : try await Bench.ready(); defer { b.clean() }
             if what.hasPrefix("failed") { let l = TestLink(b.pedal); l.change = { $0 == 61 ? [] : $1 }; _ = try await b.look(l) }
             let link = TestLink(b.pedal), all = try b.build()
-            let t = what == "shipped list" ? try Trial(link, RunFolder(b.root), Script(b.pedal), pace: 0) : try Trial(link, RunFolder(b.root), Script(b.pedal), reviewed: what == "build" ? ["9.9.9"] : [all], pace: 0)
+            let t = what == "shipped list" ? try Trial(link, RunFolder(b.root), Script(b.pedal), pace: 0) : try Trial(link, RunFolder(b.root), Script(b.pedal), reviewed: Bench.approved(what == "build" ? "9.9.9" : all), pace: 0)
             do { _ = try await t.run(HardwareTest.find("empty")!); XCTFail(what) } catch {}
             XCTAssertEqual(link.connections, 0, what)
         }

@@ -16,7 +16,7 @@ nano-pedal-kit: finds out how a Nano Cortex answers.
   nano-pedal-kit restore             put back a run that was cut off
 
 With --dry-run, look and run use a made-up pedal and show every message; no Bluetooth.
-A writing test needs a read-only session that passed, and a firmware whose answers have been reviewed.
+A writing test needs a read-only session that passed, and a review that allows this test on this firmware.
 Read docs/PEDAL-TEST-KIT.md before the first run on a pedal.
 """
 
@@ -120,7 +120,7 @@ func summary(_ r: TrialResult) -> Int32 {
         let no = r.findings.filter { $0.ok == false }.count
         print("\nTest: " + (r.stopped.map { "stopped early. \($0)" } ?? (no == 0 ? "passed, every observation was as hoped." : "NOT passed, \(no) observation\(no == 1 ? " was" : "s were") not as hoped (the lines with NO).")))
     }
-    print(r.restored ? "Pedal: as it was before." : r.accepted ? "Pedal: as it was before, apart from your own changes. The run is closed." : "Pedal: NOT confirmed as it was before. See above, then run: nano-pedal-kit restore")
+    print(r.restored ? (r.loadedNothing ? "Pedal: the kit loaded and edited no preset, and the mute is as it was before." : "Pedal: as it was before.") : r.accepted ? "Pedal: as it was before, apart from your own changes. The run is closed." : "Pedal: NOT confirmed as it was before. See above, then run: nano-pedal-kit restore")
     print("The folder is private: it holds your preset names and the pedal's serial number.")
     return r.restored || r.accepted ? (r.passed ? 0 : 1) : 2
 }
@@ -136,7 +136,7 @@ do {
         var ok = look.passed
         if let test {
             let build = try folder.runs().first?.record().pedal?.build ?? ""
-            let r = try await Trial(pedal, folder, DryPerson(), reviewed: [build], presets: presets, pace: 0, echo: echo).run(test)
+            let r = try await Trial(pedal, folder, DryPerson(), reviewed: [Approval(build: build, test: test.key)], presets: presets, pace: 0, echo: echo).run(test)
             _ = summary(r)
             ok = ok && r.restored && r.stopped == nil   // about the kit: what the made-up pedal "answers" is no result
         }

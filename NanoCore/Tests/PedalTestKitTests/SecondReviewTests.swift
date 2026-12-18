@@ -16,7 +16,7 @@ final class SecondReviewTests: XCTestCase {
     func testRestoreWritesOnlyOnAReviewedFirmware() async throws {
         let (b, _) = try await Bench.cutOff(); defer { b.clean() }
         let before = await b.image()
-        for reviewed in [[], ["9.9.9"]] as [Set<String>] {
+        for reviewed in [[], Bench.approved("9.9.9")] {
             let link = TestLink(b.pedal)
             do { _ = try await Trial(link, RunFolder(b.root), Script(b.pedal), reviewed: reviewed, pace: 0).restore(); XCTFail("restored") } catch {}
             XCTAssertEqual(link.connections, 0)
@@ -28,7 +28,7 @@ final class SecondReviewTests: XCTestCase {
         let b = try await Bench.ready(); defer { b.clean() }
         let run = try RunFolder(b.root).runs()[0], digest = try run.digest("snapshot.json")
         for what in ["look", "something"] {
-            try json(run) { $0["finished"] = false; $0["phase"] = "changing"; $0["what"] = what; $0["changes"] = ["before": digest, "names": [String: String](), "saved": [], "assigned": []] as [String: Any] }
+            try json(run) { $0["finished"] = false; $0["phase"] = "changing"; $0["what"] = what; $0["changes"] = ["before": digest, "names": [String: String](), "saved": [], "assigned": [], "loaded": false, "edited": []] as [String: Any] }
             let link = TestLink(b.pedal)
             do { _ = try await b.restore(link, Script(b.pedal)); XCTFail(what) } catch {}
             XCTAssertTrue(link.types.isDisjoint(with: Self.changing), "\(what): \(link.types)")
@@ -252,7 +252,7 @@ extension SecondReviewTests {
         let b = try await Bench.ready(); defer { b.clean() }
         let n = Lines(), build = try b.build(), before = await b.image(), link = TestLink(b.pedal), folder = try RunFolder(b.root)
         folder.logWrite = { h, d in if !n.all.isEmpty || String(decoding: d, as: UTF8.self).contains("amp gain") { n.add(""); throw Full() }; try h.write(contentsOf: d) }
-        let t = try await Trial(link, folder, Script(b.pedal), reviewed: [build], pace: 0).run(HardwareTest.find("empty")!)
+        let t = try await Trial(link, folder, Script(b.pedal), reviewed: Bench.approved(build), pace: 0).run(HardwareTest.find("empty")!)
         XCTAssertNotNil(t.stopped); XCTAssertTrue(t.restored); let after = await b.image(); XCTAssertEqual(after, before)
         XCTAssertFalse(link.types.contains(3), "it stopped before the first save")
     }
@@ -275,7 +275,7 @@ extension SecondReviewTests {
         o["phase"] = nil; o["finished"] = true; try JSONSerialization.data(withJSONObject: o).write(to: url)
         XCTAssertFalse(try RunFolder(b.root).runs()[0].record().passed)
         let link = TestLink(b.pedal)
-        do { _ = try await Trial(link, RunFolder(b.root), Script(b.pedal), reviewed: [build], pace: 0).run(HardwareTest.find("empty")!); XCTFail() } catch {}
+        do { _ = try await Trial(link, RunFolder(b.root), Script(b.pedal), reviewed: Bench.approved(build), pace: 0).run(HardwareTest.find("empty")!); XCTFail() } catch {}
         XCTAssertEqual(link.connections, 0)
     }
     /// After a refusal the operator has the exact presets to look after.
