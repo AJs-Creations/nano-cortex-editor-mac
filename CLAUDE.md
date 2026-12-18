@@ -142,11 +142,10 @@ A second instance shares the owner's UserDefaults (same bundle id): put back any
 A hidden instance has no window (SwiftUI waits for activation); the dev remote starts with the app all the same.
 
 ## Pedal test kit
-`docs/PEDAL-TEST-KIT.md`: `nano-pedal-kit` (target of its own, `PedalKit/main.swift`, logic and guard in
-`NanoCore/Sources/PedalTestKit/`) runs hardware tests and puts the pedal back. Never shipped, never linked by the app.
-- **Never run it against a pedal without Anup's go-ahead**; `--dry-run` is free. Its run folders are private (never commit).
-- A new message needs a rule in `SafetyGuard.swift` and a test in `SafetyTests`; a new test must pass the cut-at-every-write
-  sweep (`KIT_EVERY_CUT=1 swift test --package-path NanoCore --filter testACut`).
+`docs/PEDAL-TEST-KIT.md`: `nano-pedal-kit` (target of its own, `PedalKit/main.swift`, logic in
+`NanoCore/Sources/PedalTestKit/`) reads a pedal and checks its answers. Never shipped, never linked by the app.
+- **Never run it against a pedal without Anup's go-ahead**; `look --dry-run` is free. Its run folders are private (never commit).
+- It can send only what `KitMessage.swift` lists, and all of that reads. A new message needs a case there and a test.
 - `FakePedal(remembersPresets: true)` keeps a sound per preset; the demo leaves it off.
 
 ## AI assistants (MCP)

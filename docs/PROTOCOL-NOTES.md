@@ -162,13 +162,14 @@ Implementation: `pro/transfer.js` (`NanoTransfer.uploadCapture`), the "Send to N
   (`0C C0 08 03 18 01 20 01 28 01 01 00 00 00`) is the same layout without the lists (~380–530 B).
 - Fields: 3–7 amp (gain, level, bass, mid, treble, 0–255), 9 capture bank 1–5, 11 capture position 1–5 (0 = bypass;
   absolute slot = (bank−1)·5 + position), 12 cab slot (0 = bypass), 13 preset index, 14/15/38/39 footswitch presets,
-  24 firmware string, 25 device id string, 31 FX bypass bytes [pre1, pre2, post1, post2, post3] (0 = on),
+  24 firmware string, 25 eight hex characters (called a device id, but never compared between two pedals; the serial is in
+  92.6 and 47.6), 31 FX bypass bytes [pre1, pre2, post1, post2, post3] (0 = on),
   32 { 1 enabled, 2 name, 3 id } current capture, 33 { 1, 2 short name, 3 "name/mic/position" } current IR,
   34/35 capture/IR details, 41 dirty, 44 capture volume raw (−24…0 dB over 0–128, 0…+12 dB over 128–255),
   46 tuner reference (f32), **48–52 FX model ids as varints** (catalogued by their raw varint bytes in hex, e.g. 18001 =
   `D1 8C 01` = Transpose, 27 = `1B` = Green 808), 53 gate reduction f32 = (percent + 108)/255, 54 present = gate bypassed,
   56 f32 (120.0, likely tempo), 63 tuner muted.
-- Preset records (field 18): 1 name ("" for empty slots), 4 author, 7 capture name, 8 capture hash prefix, 9 IR short
+- Preset records (field 18): always 64; 1 name (left out for empty slots, whose record is just `{4: {1: "", 2: ""}}`), 4 author, 7 capture name, 8 capture hash prefix, 9 IR short
   name, 10 IR full name.
 
 ## 8. Captures and cabs referenced straight from the library (hardware, 2026-10-08)
@@ -422,7 +423,7 @@ and, 100 ms after that write, on again, unless the mute was changed meanwhile.
 
 What Mute Outputs covers: the official manual (Monitoring Options, "Mute Guitar Output") says it mutes the analog audio
 from the signal chain to Outputs 1L/2R and that USB playback still passes. It doesn't name the headphone output, so treat
-that as not muted. Whether the mute survives a power cycle is not known; `docs/PEDAL-TEST-KIT.md` has tests for both.
+that as not muted. Whether the mute survives a power cycle is not known.
 
 ### Capture details: 17 → 18
 

@@ -1,0 +1,175 @@
+// The read-only session: what the pedal says about itself, read twice, saved and checked. It answers test 7 of the
+// preset-format analysis (the capture hash) and shows where a real pedal's answers differ from what the fake pedal, and
+// so every test of this kit, assumes. Nothing it sends changes anything (KitMessage.swift).
+
+import Foundation
+import NanoCore
+
+public struct Finding: Equatable, Sendable {
+    /// nil: something to know, neither good nor bad.
+    public var ok: Bool?
+    public var text: String
+    public var line: String { (ok == nil ? "  NOTE  " : ok! ? "  OK    " : "  NO    ") + text }
+}
+
+public struct LookResult: Sendable {
+    public var folder: URL
+    public var findings: [Finding]
+    /// Why it ended early, if it did.
+    public var stopped: KitError?
+    public var passed: Bool
+}
+
+public actor Look {
+    private let connector: any KitConnector, folder: RunFolder, show: @Sendable (String) -> Void, echo: (@Sendable (String) -> Void)?
+    private var findings: [Finding] = [], report: [String] = []
+
+    /// `show` prints a line for the person at the keyboard, `echo` every packet (the dry run).
+    public init(_ connector: any KitConnector, _ folder: RunFolder, show: @escaping @Sendable (String) -> Void, echo: (@Sendable (String) -> Void)? = nil) {
+        self.connector = connector; self.folder = folder; self.show = show; self.echo = echo
+    }
+    private func say(_ text: String) { show(text); report.append(text) }
+    private func find(_ ok: Bool?, _ text: String) { let f = Finding(ok: ok, text: text); findings.append(f); say(f.line) }
+
+    public func run() async throws -> LookResult {
+        let run = try folder.create("look"), log = try PacketLog(url: run.url("packets.log"), echo: echo)
+        var record = try run.record()
+        say("Read-only session. Nothing is changed on the pedal.")
+        say("Folder: \(run.folder.path)")
+        var stopped: KitError?
+        do {
+            let wire = try await Wire.open(connector, expecting: nil, log: log)
+            do { try await look(wire, run, &record) } catch { stopped = error as? KitError ?? .stopped("\(error)") }
+            await wire.close()
+        } catch { stopped = error as? KitError ?? .stopped("\(error)") }
+        if let stopped { say("Stopped. \(stopped)") }
+        record.finished = true
+        record.passed = stopped == nil && !findings.contains { $0.ok == false }
+        say(record.passed ? "Everything the kit relies on was there. The snapshot is complete." : "Not complete: see the lines with NO\(stopped == nil ? "" : " and the reason it stopped").")
+        try run.save(report, as: "report.txt")
+        try run.save(record)
+        return LookResult(folder: run.folder, findings: findings, stopped: stopped, passed: record.passed)
+    }
+
+    private func look(_ wire: Wire, _ run: Run, _ record: inout RunRecord) async throws {
+        let pedal = await wire.pedal!
+        record.pedal = pedal; try run.save(record)
+        say("Pedal \"\(pedal.name)\", serial number \(pedal.serial), firmware \(pedal.build)")
+
+        let first = try await Self.read(wire)
+        try run.save(first)
+        try await captureHash(first, wire)
+        let second = try await Self.read(wire)
+
+        let again = Compare.all(first, second)
+        if again.isEmpty { find(true, "read twice, the same both times") } else { again.forEach { find(false, "differs when read again: " + $0.description) } }
+        let gaps = Array(Set(first.gaps + second.gaps)).sorted()
+        if gaps.isEmpty { find(true, "64 presets, 25 capture slots, 5 cab slots, the settings and the loaded preset were read in full") } else { gaps.forEach { find(false, $0) } }
+        let d = first.preset.dump
+        if d.dirty { find(false, "the loaded preset has unsaved edits: save or discard them and run this again") }
+        if !first.muted { find(nil, "Mute Guitar Output is off") } else { find(nil, "Mute Guitar Output is ON") }
+
+        let empty = first.records(18).filter { ProtoFields.parse($0).string(1) == nil }
+        find(nil, "\(first.presetNames.count - empty.count) presets have a name; the \(empty.count) without one " + (Set(empty).count <= 1 ? "all have the same list entry" : "have \(Set(empty).count) different list entries"))
+        for (type, n) in await wire.notices.sorted(by: { $0.key < $1.key }) { find(nil, "sent by the pedal without being asked: \(Incoming.name(type)), \(n) times") }
+        let slowest = await wire.slowest
+        find(nil, String(format: "slowest answer: %.0f ms (%@)", slowest.ms, slowest.text))
+        try await shapes(first, run)
+
+        say("\nCompare this with the pedal and the official app:")
+        say("  Loaded: preset \(d.presetIndex + 1) \"\(first.presetNames.indices.contains(d.presetIndex) ? first.presetNames[d.presetIndex] : "")\"")
+        for slot in FootswitchSlot.allCases { say("  Footswitch \(slot.label): preset \(d.footswitch[slot] + 1)") }
+        say("  Capture \"\(d.captureName)\"" + (d.captureOn ? "" : " (off)") + ", cab \"\(d.irShortName)\"" + (d.cabOn ? "" : " (off)"))
+        say("  Input gate " + (d.gateOn ? "on" : "off") + ", raw value \(ProtoFields.parse(Hex.bytes(first.preset.state)).first(53)?.float32.map { "\($0 * 255)" } ?? "missing") of 255")
+        for slot in Slot.allCases {
+            let fx = d.fx[slot.rawValue], id = fx?.modelIdHex ?? "00"
+            say("  \(slot.title): \(Models.byId(id, in: slot.rawValue)?.name ?? "id \(id)"), \(fx?.on == true ? "on" : "off")")
+        }
+    }
+
+    /// Everything, once.
+    static func read(_ wire: Wire) async throws -> Snapshot {
+        let lists = try await wire.ask(.lists), settings = try await wire.ask(.settings), state = try await wire.ask(.state)
+        let d = StateDump.parse(state)
+        guard (0..<Snapshot.presetCount).contains(d.presetIndex) else { throw KitError.unexpected("the pedal says preset \(d.presetIndex + 1) is loaded") }
+        let expression = try await wire.ask(.expression(preset: d.presetIndex))
+        let cab = d.cabOn && (1...Snapshot.cabCount).contains(d.cabSlot) ? try await wire.ask(.cab(preset: d.presetIndex, slot: d.cabSlot)) : nil
+        return Snapshot(takenAt: Date().formatted(.iso8601), pedal: await wire.pedal, lists: Hex.text(lists), settings: Hex.text(settings),
+                        preset: PresetState(state: Hex.text(state), cab: cab.map(Hex.text), expression: Hex.text(expression)))
+    }
+
+    /// Test 7: is field 32.3 of the state the whole hash of the capture?
+    private func captureHash(_ s: Snapshot, _ wire: Wire) async throws {
+        let d = s.preset.dump
+        guard !d.captureName.isEmpty, !d.captureId.isEmpty else { find(false, "capture hash: the loaded preset has no capture; load one that has and run this again"); return }
+        find(nil, "capture hash: field 32.3 is \(d.captureId.count) characters long")
+        func judge(_ hash: String, _ what: String) {
+            let how: String? = d.captureId == hash ? "the whole of" : !hash.isEmpty && hash.hasPrefix(d.captureId) ? "the first \(d.captureId.count) characters of" : !hash.isEmpty && d.captureId.hasPrefix(hash) ? "longer than, but starts with," : nil
+            find(nil, "capture hash: \(how ?? "NOT") \(what)")
+        }
+        if let slot = d.captureSlot, (1...Snapshot.captureCount).contains(slot) {
+            judge(CaptureDetails.parse(try await wire.ask(.captureDetails(slot: slot)), slot: slot).hash, "the hash in the details of capture slot \(slot)")
+            let listed = s.records(17)
+            if listed.indices.contains(slot - 1) { judge(ProtoFields.parse(listed[slot - 1]).string(1) ?? "", "the hash in the slot list") }
+        } else { find(nil, "capture hash: the capture is not in a slot, so there is no slot to compare with") }
+        let presets = s.records(18)
+        if presets.indices.contains(s.activePreset) { judge(ProtoFields.parse(presets[s.activePreset]).string(8) ?? "", "the hash in the preset list") }
+        let library = Library.parse(try await wire.ask(.library)), hits = (library.factoryCaptures + library.userCaptures).filter { $0.name == d.captureName }
+        if hits.isEmpty { find(nil, "capture hash: no capture in the library has this name") }
+        for h in hits { judge(h.hash, "the library's hash") }
+    }
+
+    // MARK: against the fake pedal
+
+    /// Writes the form of every answer (which fields, of what kind, how many; no names, ids or values) next to the form
+    /// the fake pedal gives it, for the review that has to come before any writing test. Free of personal data.
+    private func shapes(_ s: Snapshot, _ run: Run) async throws {
+        let fake = try await Self.read(Wire.open(FakeConnector(), expecting: nil, log: PacketLog(url: nil)))
+        var lines = ["The form of the pedal's answers against the fake pedal's. Field numbers, kinds and counts only: no names, ids or values.", "Firmware \(s.pedal.build)"]
+        for (what, real, made) in [("lists", s.lists, fake.lists), ("settings", s.settings, fake.settings), ("state", s.preset.state, fake.preset.state),
+                                   ("cab", s.preset.cab, fake.preset.cab), ("expression", s.preset.expression, fake.preset.expression)] {
+            let a = Shape.of(real), b = Shape.of(made)
+            lines.append("\n\(what)\(real == nil ? " (not read: no cab from a slot)" : "")")
+            for path in Set(a.keys).union(b.keys).sorted(by: { $0.compare($1, options: .numeric) == .orderedAscending }) {
+                let mark = real == nil || a[path] == b[path] ? "  " : a[path] == nil ? "- " : b[path] == nil ? "+ " : "* "
+                lines.append("\(mark)\(path): pedal \(a[path] ?? "-"), fake \(b[path] ?? "-")")
+            }
+        }
+        try run.save(lines, as: "shapes.txt")
+        let off = lines.filter { $0.hasPrefix("+ ") || $0.hasPrefix("- ") || $0.hasPrefix("* ") }.count
+        find(nil, "\(off) fields have another form than the fake pedal gives them: shapes.txt (no personal data)")
+    }
+}
+
+enum Shape {
+    /// Path of a field ("18.4.1") → kind and how many of them.
+    static func of(_ hex: String?) -> [String: String] {
+        var seen: [String: (kinds: Set<String>, count: Int)] = [:]
+        func walk(_ bytes: [UInt8], _ path: String, _ depth: Int) {
+            for (n, values) in ProtoFields.parse(bytes).fields {
+                for v in values {
+                    let p = path + "\(n)"
+                    let kind: String
+                    switch v {
+                    case .varint: kind = "number"
+                    case .fixed32: kind = "float"
+                    case .fixed64: kind = "8 bytes"
+                    case .bytes(let b):
+                        let text = String(bytes: b, encoding: .utf8).map { $0.unicodeScalars.allSatisfy { $0.value >= 32 } } ?? false
+                        if b.isEmpty { kind = "empty" } else if text { kind = "text" } else if depth < 3, let inner = ProtoFields.whole(b), !inner.fields.isEmpty { kind = "message"; walk(b, p + ".", depth + 1) } else { kind = "bytes" }
+                    }
+                    seen[p, default: ([], 0)].kinds.insert(kind); seen[p]!.count += 1
+                }
+            }
+        }
+        walk(Hex.bytes(hex ?? ""), "", 0)
+        return seen.mapValues { "\($0.count) × " + $0.kinds.sorted().joined(separator: "/") }
+    }
+}
+
+/// The made-up pedal of the dry run.
+public struct FakeConnector: KitConnector {
+    let pedal: FakePedal
+    public init(_ pedal: FakePedal = FakePedal()) { self.pedal = pedal }
+    public func connect(only: String?) async throws -> (transport: any NanoTransport, link: String) { (OneLink(pedal), "FAKE") }
+}

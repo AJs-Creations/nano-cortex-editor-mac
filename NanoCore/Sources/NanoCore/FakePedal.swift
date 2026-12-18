@@ -106,7 +106,7 @@ public enum StateEncoder {
         for slot in FootswitchSlot.allCases where s.footswitch[slot] != 0 { w = w.int(slot.stateField, UInt64(s.footswitch[slot])) }
         if withLists {
             for c in s.captureNames { w = w.message(17, ProtoWriter().string(2, c)) }
-            for p in s.presetNames { w = w.message(18, ProtoWriter().string(1, p)) }
+            for p in s.presetNames { w = w.message(18, p.isEmpty ? ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, "")) : ProtoWriter().string(1, p)) }   // an empty preset as the pedal lists it: no name, an empty author
             for i in s.irNames { w = w.message(19, ProtoWriter().string(1, i).string(3, i + "/" + s.cabMic + "/\(s.cabPosition - 1)")) }
         }
         w = w.string(24, s.firmware)

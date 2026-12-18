@@ -24,12 +24,12 @@ jobs:
         run: |
           BUILT="$(xcodebuild -project NanoCortexEditor.xcodeproj -scheme NanoCortexEditor -configuration Debug -destination 'platform=macOS' -showBuildSettings 2>/dev/null | awk -F' = ' '/ BUILT_PRODUCTS_DIR = / {print $2; exit}')"
           node mcp/conformance.js -- "$BUILT/Nano Cortex Editor.app/Contents/Helpers/nano-cortex-mcp"
-      # The hardware test kit (docs/PEDAL-TEST-KIT.md): builds, dry-runs every test on the fake pedal, and is not in the app.
+      # The hardware test kit (docs/PEDAL-TEST-KIT.md): builds, dry-runs on the fake pedal, and is not in the app.
       - name: Pedal test kit (dry run)
         run: |
           xcodebuild -project NanoCortexEditor.xcodeproj -scheme nano-pedal-kit -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build | tail -3
           BUILT="$(xcodebuild -project NanoCortexEditor.xcodeproj -scheme nano-pedal-kit -configuration Debug -destination 'platform=macOS' -showBuildSettings 2>/dev/null | awk -F' = ' '/ BUILT_PRODUCTS_DIR = / {print $2; exit}')"
-          for t in 1 2 3 4 5 6 7 8 10; do "$BUILT/nano-pedal-kit" run $t --dry-run > "$RUNNER_TEMP/dry-$t.txt" || { tail -30 "$RUNNER_TEMP/dry-$t.txt"; exit 1; }; done
+          "$BUILT/nano-pedal-kit" look --dry-run
           test -z "$(find "$BUILT/Nano Cortex Editor.app" -name '*pedal-kit*')"
       - name: App unit tests (metronome pattern)
         run: |

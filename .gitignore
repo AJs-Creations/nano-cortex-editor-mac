@@ -15,7 +15,6 @@ dist/
 build-*/
 # Session recordings and traces are private (pedal serials, device ids, users' presets). Never commit them.
 recordings/
-pedal-kit-runs/
 NanoCore/Tests/NanoCoreTests/Fixtures/*session*
 NanoCore/Tests/NanoCoreTests/Fixtures/*phone-app*
 *session*.json

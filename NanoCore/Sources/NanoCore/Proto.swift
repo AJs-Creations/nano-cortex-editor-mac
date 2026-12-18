@@ -30,31 +30,35 @@ public struct ProtoFields: Sendable {
     public func message(_ number: Int) -> ProtoFields? { first(number)?.bytes.map { ProtoFields.parse($0) } }
 
     /// Lenient like upstream: stops at the first malformed tag instead of throwing.
-    public static func parse(_ bytes: [UInt8]) -> ProtoFields {
+    public static func parse(_ bytes: [UInt8]) -> ProtoFields { read(bytes).fields }
+    /// nil unless every byte was read: a cut or damaged message is not a shorter one.
+    public static func whole(_ bytes: [UInt8]) -> ProtoFields? { let r = read(bytes); return r.whole ? r.fields : nil }
+
+    private static func read(_ bytes: [UInt8]) -> (fields: ProtoFields, whole: Bool) {
         var out = ProtoFields()
         var i = 0
         while i < bytes.count {
-            guard let (tag, next) = Varint.read(bytes, at: i) else { break }
+            guard let (tag, next) = Varint.read(bytes, at: i), tag >> 3 <= 0x1FFF_FFFF else { return (out, false) }
             let field = Int(tag >> 3), wire = tag & 0x7
             i = next
             switch wire {
             case 0:
-                guard let (v, n) = Varint.read(bytes, at: i) else { return out }
+                guard let (v, n) = Varint.read(bytes, at: i) else { return (out, false) }
                 out.fields[field, default: []].append(.varint(v)); i = n
             case 1:
-                guard i + 8 <= bytes.count else { return out }
+                guard i + 8 <= bytes.count else { return (out, false) }
                 out.fields[field, default: []].append(.fixed64(Array(bytes[i..<i + 8]))); i += 8
             case 2:
-                guard let (len, start) = Varint.read(bytes, at: i), start + Int(len) <= bytes.count else { return out }
+                guard let (len, start) = Varint.read(bytes, at: i), len <= UInt64(bytes.count - start) else { return (out, false) }
                 out.fields[field, default: []].append(.bytes(Array(bytes[start..<start + Int(len)]))); i = start + Int(len)
             case 5:
-                guard i + 4 <= bytes.count else { return out }
+                guard i + 4 <= bytes.count else { return (out, false) }
                 out.fields[field, default: []].append(.fixed32(Array(bytes[i..<i + 4]))); i += 4
             default:
-                return out
+                return (out, false)
             }
         }
-        return out
+        return (out, true)
     }
 }
 

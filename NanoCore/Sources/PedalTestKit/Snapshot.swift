@@ -1,120 +1,112 @@
-// What the pedal held before the run, as the raw replies it gave, and the comparison with what it holds afterwards.
-// Raw bytes, so nothing the kit can't decode is lost and every changed field shows up.
+// What the pedal holds, as the answers it gave: raw bytes, so nothing the kit can't decode is lost. A snapshot counts
+// only when everything the kit relies on is in it (`gaps`); a left-out field is never taken for a zero.
 
 import Foundation
 import NanoCore
 
-/// One preset, read while it was loaded.
+/// The loaded preset.
 public struct PresetState: Codable, Equatable, Sendable {
-    public var index: Int
-    public var state: String                 // type 2 body
-    /// Slot → type 138 body, only for effects that were on.
-    public var effects: [String: String] = [:]
-    /// Effects that are off: the pedal isn't asked for their values.
-    public var unread: [String] = []
-    public var cab: String?                  // type 96 body, when a cab is on
-    public var expression: String            // type 61 body
+    /// Type 2.
+    public var state: String
+    /// Type 96, when a cab slot plays.
+    public var cab: String?
+    /// Type 61.
+    public var expression: String
 
-    var dump: StateDump { StateDump.parse(Hex.bytes(state)) }
-    var fields: ProtoFields { ProtoFields.parse(Hex.bytes(state)) }
-    func floats(_ slot: Slot) -> [Float]? { effects[slot.rawValue].map { FXParams.parse(body: Hex.bytes($0)) } }
-    /// No capture, no cab and no effects: what an empty preset loads as.
-    var isEmptySound: Bool {
+    public var dump: StateDump { StateDump.parse(Hex.bytes(state)) }
+
+    /// What is missing or can't be read in full.
+    var gaps: [String] {
+        guard let f = ProtoFields.whole(Hex.bytes(state)) else { return ["the state can't be read to its end"] }
+        var out: [String] = []
+        for (field, what) in [(24, "firmware"), (32, "capture"), (33, "cab"), (53, "gate amount")] where f.first(field) == nil { out.append("the state has no \(what) (field \(field))") }
+        if f.first(53) != nil, f.first(53)?.float32 == nil { out.append("the gate amount is not a number (field 53)") }
+        if f.first(31)?.bytes?.count != Slot.allCases.count { out.append("the state has no on/off list of the 5 effects (field 31)") }
         let d = dump
-        return !d.captureOn && !d.cabOn && d.fx.values.allSatisfy { ($0.modelIdHex ?? "00") == "00" }
+        if d.cabOn, !d.cabFromLibrary {
+            let tone = cab.flatMap { ProtoFields.whole(Hex.bytes($0)) }?.message(8)
+            if tone == nil { out.append("the cab's settings are missing") }
+        }
+        if ProtoFields.whole(Hex.bytes(expression))?.int(1) != 1 { out.append("the expression assignments are missing") }
+        return out
     }
 }
 
 public struct Snapshot: Codable, Equatable, Sendable {
+    public static let presetCount = 64, captureCount = 25, cabCount = 5
+
     public var takenAt: String
-    public var firmware: String
-    /// State field 25: an id of the pedal, so a restore never runs on another one.
-    public var pedalId: String?
-    public var activePreset: Int
-    /// State field 40: which footswitch the active preset was on (4 = none).
-    public var activeFootswitch: Int
-    public var settings: String              // type 66 body: both mutes and the rest
-    public var captureSlots: [String]        // records of fields 17, 18, 19: raw
-    public var presets: [String]
-    public var cabSlots: [String]
-    /// Index → the preset as it was: the active one and every one a test uses.
-    public var states: [Int: PresetState] = [:]
+    public var pedal: PedalIdentity
+    /// Type 2 with the lists: fields 17 captures, 18 presets, 19 cabs.
+    public var lists: String
+    /// Type 66: both mutes and the rest.
+    public var settings: String
+    public var preset: PresetState
 
-    var muted: Bool { DeviceSettings.parse(Hex.bytes(settings)).muteOutputs }
-    var footswitch: Footswitches? { states[activePreset]?.dump.footswitch }
-    func presetName(_ i: Int) -> String { presets.indices.contains(i) ? ProtoFields.parse(Hex.bytes(presets[i])).string(1) ?? "" : "" }
-    var emptyPresets: [Int] { presets.indices.filter { presetName($0).isEmpty } }
+    public var activePreset: Int { preset.dump.presetIndex }
+    public var muted: Bool { DeviceSettings.parse(Hex.bytes(settings)).muteOutputs }
+    func records(_ field: Int) -> [[UInt8]] { ProtoFields.parse(Hex.bytes(lists))[field].compactMap(\.bytes) }
+    public var presetNames: [String] { records(18).map { ProtoFields.parse($0).string(1) ?? "" } }
 
-    static func records(_ lists: ProtoFields, _ field: Int) -> [String] { lists[field].compactMap(\.bytes).map(Hex.text) }
+    /// Why this snapshot can't be relied on; empty = complete.
+    public var gaps: [String] {
+        guard let l = ProtoFields.whole(Hex.bytes(lists)) else { return ["the lists can't be read to their end"] }
+        var out: [String] = []
+        for (field, count, what) in [(18, Self.presetCount, "presets"), (17, Self.captureCount, "capture slots"), (19, Self.cabCount, "cab slots")] {
+            if l[field].count != count { out.append("the lists have \(l[field].count) \(what) instead of \(count)") }
+            for (i, r) in l[field].enumerated() where (r.bytes.flatMap(ProtoFields.whole)?.fields.isEmpty ?? true) { out.append("entry \(i + 1) of the \(what) is empty or damaged") }
+        }
+        let s = ProtoFields.whole(Hex.bytes(settings))
+        if s?.int(1) != 1 || s?.string(5) == nil { out.append("the settings are missing") }
+        if StateDump.parse(Hex.bytes(lists)).presetIndex != activePreset { out.append("the lists and the state name different loaded presets") }
+        if pedal.serial.isEmpty || !pedal.build.hasPrefix(preset.dump.firmware ?? "?") { out.append("the firmware in the state is not the one the pedal gave with its serial number") }
+        return out + preset.gaps
+    }
 }
 
 public struct Difference: Equatable, Sendable, CustomStringConvertible {
     public var what: String, before: String, after: String
-    public var description: String { "\(what): was \(before), is now \(after)" }
+    public var description: String { "\(what): \(before), then \(after)" }
 }
 
 public enum Compare {
     static let stateNames: [Int: String] = [
         3: "amp gain", 4: "amp level", 5: "amp bass", 6: "amp mid", 7: "amp treble", 9: "capture bank", 10: "field 10 (capture bank)", 11: "capture position", 12: "cab slot",
-        13: "active preset", 14: "footswitch IA", 15: "footswitch IB", 24: "firmware", 25: "pedal id", 31: "effects on/off", 32: "capture", 33: "cab/IR", 34: "capture details",
-        35: "cab/IR details", 38: "footswitch IIA", 39: "footswitch IIB", 40: "current footswitch", 41: "unsaved edits", 44: "capture volume", 46: "tuner reference", 48: "Pre FX 1 effect", 49: "Pre FX 2 effect",
-        50: "Post FX 1 effect", 51: "Post FX 2 effect", 52: "Post FX 3 effect", 53: "gate reduction", 54: "gate off", 55: "global tempo", 56: "tempo", 60: "tempo screen", 61: "MIDI clock", 63: "tuner mute",
+        13: "active preset", 14: "footswitch IA", 15: "footswitch IB", 17: "capture slots", 18: "presets", 19: "cab slots", 24: "firmware", 25: "field 25 (id)", 31: "effects on/off", 32: "capture", 33: "cab/IR",
+        34: "capture details", 35: "cab/IR details", 38: "footswitch IIA", 39: "footswitch IIB", 40: "current footswitch", 41: "unsaved edits", 44: "capture volume", 46: "tuner reference",
+        48: "Pre FX 1 effect", 49: "Pre FX 2 effect", 50: "Post FX 1 effect", 51: "Post FX 2 effect", 52: "Post FX 3 effect", 53: "gate amount", 54: "gate off", 55: "global tempo", 56: "tempo", 60: "tempo screen",
+        61: "MIDI clock", 63: "tuner mute",
     ]
     static let settingNames: [Int: String] = [5: "device name", 6: "LED brightness", 15: "Mute Guitar Input", 16: "Mute Guitar Output", 17: "USB volume"]
+    static let lists: [Int: String] = [17: "capture slot", 18: "preset", 19: "cab slot"]
 
-    static func text(_ v: [ProtoValue]) -> String {
-        v.isEmpty ? "not set" : v.map { value in
-            switch value {
-            case .varint(let x): return "\(x)"
-            case .fixed32: return "\(value.float32 ?? 0)"
-            case .fixed64(let b): return Hex.text(b)
-            case .bytes(let b):
-                if let s = String(bytes: b, encoding: .utf8), !s.isEmpty, s.unicodeScalars.allSatisfy({ $0.value >= 32 }) { return "\"\(s)\"" }
-                return "[" + Hex.text(b) + "]"
-            }
-        }.joined(separator: ", ")
-    }
-    /// Every field of two messages that differs; `ignoring` are field numbers.
-    static func messages(_ a: [UInt8], _ b: [UInt8], _ what: String, names: [Int: String] = [:], ignoring: Set<Int> = []) -> [Difference] {
-        let x = ProtoFields.parse(a), y = ProtoFields.parse(b)
-        return Set(x.fields.keys).union(y.fields.keys).subtracting(ignoring).sorted().compactMap { n in
-            x[n] == y[n] ? nil : Difference(what: "\(what), \(names[n] ?? "field \(n)")", before: text(x[n]), after: text(y[n]))
+    static func text(_ v: ProtoValue?) -> String {
+        switch v {
+        case nil: "not set"
+        case .varint(let x)?: "\(x)"
+        case .fixed32?: "\(v?.float32 ?? 0)"
+        case .fixed64(let b)?: Hex.text(b)
+        case .bytes(let b)?:
+            if let s = String(bytes: b, encoding: .utf8), !s.isEmpty, s.unicodeScalars.allSatisfy({ $0.value >= 32 }) { "\"\(s)\"" } else { "[" + Hex.text(b) + "]" }
         }
     }
-    static func presets(_ a: PresetState, _ b: PresetState, _ what: String, ignoring: Set<Int> = []) -> [Difference] {
-        var out = messages(Hex.bytes(a.state), Hex.bytes(b.state), what, names: stateNames, ignoring: ignoring)
-        for slot in Slot.allCases {
-            let x = a.floats(slot), y = b.floats(slot)
-            if x == y { continue }
-            let id = b.dump.fx[slot.rawValue]?.modelIdHex ?? "", model = Models.byId(id, in: slot.rawValue)
-            for i in 0..<max(x?.count ?? 0, y?.count ?? 0) {
-                let p = x.flatMap { i < $0.count ? $0[i] : nil }, q = y.flatMap { i < $0.count ? $0[i] : nil }
-                if p != q { out.append(Difference(what: "\(what), \(slot.title) \(model?.param(wire: i)?.def.name ?? "parameter \(i)")", before: p.map { "\($0)" } ?? "not read", after: q.map { "\($0)" } ?? "not read")) }
+    /// Every field of two answers that differs; repeated fields are compared place by place.
+    static func messages(_ a: String?, _ b: String?, _ what: String, names: [Int: String] = [:]) -> [Difference] {
+        if a == b { return [] }
+        let x = ProtoFields.parse(Hex.bytes(a ?? "")), y = ProtoFields.parse(Hex.bytes(b ?? ""))
+        let out = Set(x.fields.keys).union(y.fields.keys).sorted().flatMap { n in
+            (0..<max(x[n].count, y[n].count)).compactMap { i -> Difference? in
+                let p = i < x[n].count ? x[n][i] : nil, q = i < y[n].count ? y[n][i] : nil
+                if p == q { return nil }
+                return Difference(what: "\(what), \(lists[n].map { "\($0) \(i + 1)" } ?? names[n] ?? "field \(n)")", before: text(p), after: text(q))
             }
         }
-        out += messages(Hex.bytes(a.cab ?? ""), Hex.bytes(b.cab ?? ""), what + ", cab settings")
-        out += messages(Hex.bytes(a.expression), Hex.bytes(b.expression), what + ", expression")
-        return out
+        return out.isEmpty ? [Difference(what: what, before: a ?? "not read", after: b ?? "not read")] : out   // the same fields in another form
     }
-    /// `ours`: presets the kit used; their list entries are compared too.
-    static func lists(_ a: Snapshot, _ b: Snapshot, except ours: Set<Int> = []) -> [Difference] {
-        func list(_ x: [String], _ y: [String], _ what: String, skip: Set<Int> = []) -> [Difference] {
-            (0..<max(x.count, y.count)).filter { !skip.contains($0) }.flatMap { i in
-                messages(i < x.count ? Hex.bytes(x[i]) : [], i < y.count ? Hex.bytes(y[i]) : [], "\(what) \(i + 1) (list)")
-            }
-        }
-        return list(a.presets, b.presets, "preset", skip: ours) + list(a.captureSlots, b.captureSlots, "capture slot") + list(a.cabSlots, b.cabSlots, "cab slot")
-            + messages(Hex.bytes(a.settings), Hex.bytes(b.settings), "global settings", names: settingNames)
-    }
-    static func all(_ a: Snapshot, _ b: Snapshot) -> [Difference] {
-        var out = lists(a, b)
-        if a.activePreset != b.activePreset { out.append(Difference(what: "active preset", before: "\(a.activePreset + 1)", after: "\(b.activePreset + 1)")) }
-        for i in a.states.keys.sorted() {
-            guard let x = a.states[i] else { continue }
-            guard let y = b.states[i] else { out.append(Difference(what: "preset \(i + 1)", before: "read", after: "not read")); continue }
-            // Fields 14, 15, 38–40 follow the loaded preset's footswitch; they count on the active preset only.
-            out += presets(x, y, "preset \(i + 1)", ignoring: i == a.activePreset ? [] : [40])
-        }
-        return out
+    public static func all(_ a: Snapshot, _ b: Snapshot) -> [Difference] {
+        var out = a.pedal == b.pedal ? [] : [Difference(what: "the pedal", before: "\(a.pedal.serial) on \(a.pedal.build)", after: "\(b.pedal.serial) on \(b.pedal.build)")]
+        out += messages(a.lists, b.lists, "lists", names: stateNames) + messages(a.settings, b.settings, "settings", names: settingNames)
+        out += messages(a.preset.state, b.preset.state, "loaded preset", names: stateNames)
+        return out + messages(a.preset.cab, b.preset.cab, "cab settings") + messages(a.preset.expression, b.preset.expression, "expression assignments")
     }
 }

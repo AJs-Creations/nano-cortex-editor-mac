@@ -128,6 +128,19 @@ final class LinkPolicyTests: XCTestCase {
         XCTAssertTrue(policy.accepts(identifier: pedal, name: "Nano Cortex"))
     }
 
+    /// The pedal test kit: one device, whatever is remembered, fails or advertises nearby.
+    func testAPolicyForOneDeviceNeverTakesAnother() {
+        var policy = LinkPolicy(memory: FakeMemory(headset), only: pedal)
+        policy.begin()
+        XCTAssertEqual(policy.target, pedal)
+        XCTAssertFalse(policy.accepts(identifier: headset, name: "Nano Cortex"))
+        XCTAssertTrue(policy.accepts(identifier: pedal, name: "Nano Cortex"))
+        XCTAssertEqual(policy.connectFailed(identifier: pedal), .retry)
+        XCTAssertEqual(policy.connectFailed(identifier: pedal), .retry)
+        XCTAssertEqual(policy.connectFailed(identifier: pedal), .giveUp, "no scan for another one")
+        XCTAssertEqual(policy.target, pedal)
+    }
+
     func testFailedConnectsRetryThenScanThenGiveUp() {
         let memory = FakeMemory(pedal, name: "Nano Cortex")
         var policy = LinkPolicy(memory: memory)
