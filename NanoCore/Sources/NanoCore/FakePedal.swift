@@ -181,7 +181,13 @@ public actor FakePedal: NanoTransport {
     /// `failEdits` makes the write of a live edit fail, as a link in trouble does. `stallCabReads`: the write of a cab read
     /// (95) doesn't come back until the hook is off again, and everything behind it waits.
     /// `dropFXReads` leaves parameter reads (137) unanswered, like a reply lost or late (the session's drain).
-    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0; public init() {} }
+    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0
+        /// The write of a state question fails: `.refused`, it never reaches the pedal; `.delivered`, it did all the same.
+        public enum StateWrites: Sendable { case normal, refused, delivered }
+        public var stateWrites = StateWrites.normal
+        /// A footswitch assignment is done without a word about it.
+        public var silentAssignment = false
+        public init() {} }
     public private(set) var hooks = Hooks()
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
@@ -360,6 +366,12 @@ public actor FakePedal: NanoTransport {
         if hooks.writeDelayMs > 0 { try? await Task.sleep(for: .milliseconds(hooks.writeDelayMs)) }
         if hooks.failEdits, let type = Frame.type(of: bytes), [26, 28, 31, 94, 99, 136].contains(type) { throw TransportError.notConnected }
         while hooks.stallCabReads, Frame.type(of: bytes) == 95 { try? await Task.sleep(for: .milliseconds(20)) }
+        let failsState = hooks.stateWrites != .normal && bytes == Writes.stateRequest
+        if failsState, hooks.stateWrites == .refused { throw TransportError.notConnected }
+        try await take(bytes)
+        if failsState { throw TransportError.notConnected }
+    }
+    private func take(_ bytes: [UInt8]) async throws {
         defer { flush() }
         writes.append(bytes)
         // Streamed messages: capture uploads here; Cloud IRs (15) and capture previews (150) in DemoTransfers.swift.
@@ -438,6 +450,7 @@ public actor FakePedal: NanoTransport {
             }
             // The pedal reloads the current preset as stored: unsaved edits are gone (phone trace, PROTOCOL-NOTES §10).
             restoreSavedSound(); state.dirty = false
+            if hooks.silentAssignment { break }
             reply(body: ProtoWriter().int(1, 1).build(), type: 115)
             reply(body: ProtoWriter().int(1, 1).build(), type: 31)
             reply(body: ProtoWriter().int(1, 1).int(4, 1).build(), type: 30)

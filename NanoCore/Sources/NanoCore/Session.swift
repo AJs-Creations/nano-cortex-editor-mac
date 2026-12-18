@@ -81,7 +81,7 @@ public actor Session {
     /// come in order: once one is overdue, or a second one goes out while one is awaited, an answer could be anybody's
     /// (`.doubtful`). None of those counts. When all have come the state is asked for once more (`.checking`), and only that
     /// answer, or a new link, allows reads again.
-    private var statesAsked: [Int] = []
+    private var statesAsked: [(number: Int, clock: Int)] = [], stateNumber = 0
     private enum StateAnswers { case certain, doubtful, checking }
     private var stateAnswers = StateAnswers.certain
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
@@ -150,7 +150,7 @@ public actor Session {
         let lists = type == 2 && Metadata.hasLists(body)
         let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
-            let at = statesAsked.removeFirst()
+            let at = statesAsked.removeFirst().clock
             if stateAnswers != .doubtful { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
             else if statesAsked.isEmpty { stateAnswers = .checking; askForState() }
         }
@@ -220,6 +220,17 @@ public actor Session {
         enqueue(Writes.stateRequest, key: "state", label: label, request: id)
         Task { try? await Task.sleep(for: .seconds(5)); self.timedOut(id, type: 2, label: label) }
     }
+    /// The link refused a state question: no answer to it is awaited, or effect values would stay unread until the next
+    /// connection. Should it have gone out all the same, its answer must not pass for the next one's: the state counts again
+    /// after a question that came through. The session asks one itself a little later, once (`own`: that was it); after that
+    /// the next one asked by anybody will do.
+    private func stateNotAsked(_ number: Int, own: Bool) {
+        statesAsked.removeAll { $0.number == number }
+        stateAnswers = .doubtful
+        guard !own else { return }
+        Task { try? await Task.sleep(for: Self.stateRetry); if connected, stateAnswers == .doubtful, statesAsked.isEmpty { askForState() } }
+    }
+    static let stateRetry: Duration = .milliseconds(500)
     private func takeWaiter(_ type: UInt32, _ i: Int) -> Waiter {
         let w = waiters[type]!.remove(at: i)
         if waiters[type]!.isEmpty { waiters[type] = nil }
@@ -274,12 +285,16 @@ public actor Session {
                 emit.yield(.log("TX " + job.label))
                 tap?(.tx, job.bytes, job.label)
                 if let r = job.request { markSent(r) }
-                if Frame.type(of: job.bytes) == 1 {
+                let asksState = Frame.type(of: job.bytes) == 1
+                if asksState {
                     if !statesAsked.isEmpty { stateAnswers = .doubtful }
-                    statesAsked.append(clock)
+                    stateNumber += 1; statesAsked.append((stateNumber, clock))
                 }
                 do { try await transport.write(job.bytes); ok = true }
-                catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
+                catch {
+                    emit.yield(.log("ERROR: write failed for \(job.label): \(error)"))
+                    if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
+                }
             }
             // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
             if let effect, !effect.on || (ok && switchedAt[effect.slot] == begun) { switched(effect.slot, effect.on) }
@@ -318,7 +333,7 @@ public actor Session {
     private func fail(waiter id: UInt64, type: UInt32, with error: Error) {
         guard let i = waiters[type]?.firstIndex(where: { $0.id == id }) else { return }
         let w = takeWaiter(type, i)
-        if type == 2, w.sent { stateAnswers = .doubtful }   // its answer may still come
+        if type == 2, w.sent, !statesAsked.isEmpty { stateAnswers = .doubtful }   // its answer may still come
         w.c?.resume(throwing: error)
     }
 
@@ -457,7 +472,8 @@ public actor Session {
     /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state.
     public func assignFootswitch(slot: FootswitchSlot, presetIndex: Int) async throws -> StateDump {
         cancelFXParamReads()   // the pedal reloads the preset
-        _ = try await request(Writes.assignFootswitch(slot: slot, presetIndex: presetIndex), label: "Assign preset \(presetIndex + 1) to footswitch \(slot.label)", expecting: 30)
+        do { _ = try await request(Writes.assignFootswitch(slot: slot, presetIndex: presetIndex), label: "Assign preset \(presetIndex + 1) to footswitch \(slot.label)", expecting: 30) }
+        catch { if connected { askForState() }; throw error }   // it may have reloaded the preset without saying so
         return try await requestState()
     }
     public func save(index: Int, name: String) async throws -> Bool {
