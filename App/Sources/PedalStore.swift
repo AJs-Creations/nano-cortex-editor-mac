@@ -357,13 +357,18 @@ final class PedalStore {
     // MARK: state
 
     /// `keepModels`: a refresh after a bypass report; the effects can't have changed, and the pedal may report stale ids.
-    func applyState(_ st: StateDump, presetLoad: Bool, keepModels: Bool = false) async {
+    /// False: an older answer, for another preset than the one that is loading. Nothing of it is used (review).
+    @discardableResult
+    func applyState(_ st: StateDump, presetLoad: Bool, keepModels: Bool = false) async -> Bool {
         let previous = state
         var st = st
         if keepModels, !presetLoad, let p = previous { for (k, v) in p.fx { st.fx[k]?.modelIdHex = v.modelIdHex } }
         let scope = loads.scope
         if presetLoad, !loads.loading { loads.began(expecting: nil) }
-        loads.stateApplied(preset: st.presetIndex)
+        guard loads.stateApplied(preset: st.presetIndex) else {
+            append("Ignored an older answer: preset \(st.presetIndex + 1), while another one loads")
+            return false
+        }
         if loads.scope != scope { live.gestures.reset() }   // a knob held for the old preset must not be put on this one
         let held = heldValues()
         state = st
@@ -424,11 +429,12 @@ final class PedalStore {
         }
         restoreHeld(held)
         reapplyExpression()
-        guard let session else { return }
+        guard let session else { return true }
         if presetLoad || st.presetIndex != expressionPreset { Task { await readExpression() } }
         // Parameters only come from the refresh replies; ask for them on a preset load and whenever a block's model changed.
         if st.cabOn, st.cabSlot > 0, !st.cabFromLibrary, cabChanged { cab.loaded = false; await session.refreshCab(slot: st.cabSlot) }
         if !toRead.isEmpty { await session.readFXParams(toRead, replacing: presetChanged) }
+        return true
     }
 
     private func handle(_ e: SessionEvent) async {
@@ -481,7 +487,7 @@ final class PedalStore {
         return Task {
             guard await stopAnyAudition("the preset switch") else { return false }
             let load = loads.began(expecting: index); defer { finishLoad(load) }
-            do { let st = try await session.selectPreset(index: index); await applyState(st, presetLoad: true); return true }
+            do { return await applyState(try await session.selectPreset(index: index), presetLoad: true) }
             catch { append("Preset change failed: \(error)"); return false }
         }
     }
@@ -533,7 +539,7 @@ final class PedalStore {
         let load = loads.began(expecting: nil); defer { finishLoad(load) }
         do {
             let st = try await session.assignFootswitch(slot: slot, presetIndex: index)
-            await applyState(st, presetLoad: true)
+            guard await applyState(st, presetLoad: true) else { return false }
             append("Assigned preset \(index + 1) to footswitch \(slot.label)")
             toast("Preset \(index + 1) on footswitch \(slot.label)")
             return st.footswitch[slot] == index
@@ -555,7 +561,7 @@ final class PedalStore {
         let load = loads.began(expecting: index); defer { finishLoad(load) }
         do {
             let st = try await session.selectPreset(index: index)
-            await applyState(st, presetLoad: true)
+            guard await applyState(st, presetLoad: true) else { return false }
             append("Discarded the edits to preset \(index + 1)")
             toast("Edits discarded; preset \(index + 1) reloaded")
             return true
@@ -644,8 +650,13 @@ final class PedalStore {
     func stepPreset(_ delta: Int) { guard state != nil else { return }; selectPreset(max(0, min(max(64, presetNames.count) - 1, presetIndex + delta))) }
 
     func requestState() { guard session != nil else { return }; Task { await refreshState() } }
-    /// Reads the current state and applies it (no preset load); returns when it has.
-    func refreshState() async { if let session, let s = try? await session.requestState() { await applyState(s, presetLoad: false) } }
+    /// Reads the current state and applies it (no preset load); returns when it has, false when no answer came or it
+    /// could not be used.
+    @discardableResult
+    func refreshState(timeout: TimeInterval = 5) async -> Bool {
+        guard let session, let s = try? await session.requestState(timeout: timeout) else { return false }
+        return await applyState(s, presetLoad: false)
+    }
 
     // MARK: firmware compatibility
 
@@ -674,6 +685,7 @@ final class PedalStore {
     /// closed later; not live: written and closed at once).
     func setTempo(_ bpm: Double, live: Bool) {
         if tempo23 { runTempo(live ? tempoScreen.live(bpm, now: Date()) : tempoScreen.commit(bpm, now: Date())); return }
+        guard live || mayEdit() else { return }
         let v = Double(max(30, min(300, Int(bpm.rounded()))))
         presetTempo = v
         onPresetTempo?(Int(v))
@@ -832,30 +844,33 @@ final class PedalStore {
     // Knob writes go out while dragging (the session coalesces same-key writes while the link is busy), so the
     // pedal follows the knob instead of jumping on release. `commit` only marks the end of a gesture.
 
-    // Every edit write goes through `editWrite` (the in-flight guard for the prompts) and knobs through `noteGesture`
+    // Every edit asks `mayEdit` before it changes anything on screen. Its write goes through `editWrite` (the in-flight guard for the prompts) and knobs through `noteGesture`
     // (reports for a control being dragged wait): PedalStore+Live.swift.
     func setAmp(_ knob: AmpKnob, _ value: Int, commit: Bool) {
+        guard mayEdit() else { return }
         amp[knob] = value
         guard session != nil else { return }
         noteGesture("amp:\(knob.rawValue)", commit: commit); editWrite { await $0.setAmp(knob, value) }
     }
     func setCaptureVolume(_ db: Double, commit: Bool) {
+        guard mayEdit() else { return }
         captureVolumeDb = db
         guard session != nil else { return }
         noteGesture("capture-volume", commit: commit); editWrite { await $0.setCaptureVolume(db: db) }
     }
     func setCapture(slot: Int) {
-        guard session != nil else { return }
+        guard session != nil, mayEdit() else { return }
         captureOn = true; captureSlot = slot; captureName = metadata?.captureNames[slot - 1] ?? ""
         editWrite { await $0.selectCapture(slot: slot) }
         Task { try? await Task.sleep(for: .milliseconds(300)); requestState() }
     }
     func toggleCapture() {
-        guard session != nil else { return }
+        guard session != nil, mayEdit() else { return }
         if captureOn { captureOn = false; editWrite { await $0.bypassCapture() } } else { setCapture(slot: captureSlot ?? 1) }
     }
-    func setGate(on: Bool) { guard session != nil else { return }; gateOn = on; editWrite { await $0.setGate(on: on) } }
+    func setGate(on: Bool) { guard session != nil, mayEdit() else { return }; gateOn = on; editWrite { await $0.setGate(on: on) } }
     func setGateReduction(_ pct: Int, commit: Bool) {
+        guard mayEdit() else { return }
         gate = GateReduction(percent: pct)
         guard session != nil else { return }
         noteGesture("gate-reduction", commit: commit); editWrite { await $0.setGateReduction(percent: pct) }
@@ -864,7 +879,7 @@ final class PedalStore {
     /// On/off works for an unknown effect too (the enable write doesn't depend on the model); only known models get
     /// their parameters re-read.
     func setFX(_ slot: Slot, on: Bool) {
-        guard let session, !loads.loading, var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
+        guard let session, mayEdit(), var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
         b.on = on; blocks[slot] = b
         noteBypassClick(slot, on: on)
         let known = b.model != nil
@@ -878,7 +893,7 @@ final class PedalStore {
     /// `readBack`: read its values once it is in (when the slot is on); an assistant's apply_tone reads them itself
     /// after its parameter and on/off writes (review #3).
     func setFXModel(_ slot: Slot, _ model: ModelDef?, readBack: Bool = true) {
-        guard let session, !loads.loading, var b = blocks[slot] else { return }
+        guard let session, mayEdit(), var b = blocks[slot] else { return }
         if let model {
             b.choose(model, preset: presetIndex); blocks[slot] = b
             live.edits.began()
@@ -890,7 +905,7 @@ final class PedalStore {
     }
     /// `index` is the parameter's place in the UI; the write carries its wire index (Graphic 9's HPF is wire 0).
     func setFXParam(_ slot: Slot, index: Int, value: Double, commit: Bool) {
-        guard var b = blocks[slot], let m = b.model, index < m.params.count else { return }
+        guard mayEdit(), var b = blocks[slot], let m = b.model, index < m.params.count else { return }
         b.set(value, at: index, preset: presetIndex); blocks[slot] = b
         saveCurrentValues(slot)   // one value is now known; a saved set stays marked as saved
         guard session != nil else { return }
@@ -954,21 +969,21 @@ final class PedalStore {
     }
 
     func selectCab(slot: Int) {   // 0 = bypass
-        guard session != nil else { return }
+        guard session != nil, mayEdit() else { return }
         cab.on = slot > 0; cab.slot = slot; cab.name = slot > 0 ? (metadata?.irNames[slot - 1] ?? "") : cab.name
         editWrite { await $0.selectCab(slot: slot) }
         Task { try? await Task.sleep(for: .milliseconds(300)); requestState() }
     }
     func refreshCab() { guard let session, cab.slot > 0 else { return }; Task { await session.refreshCab(slot: cab.slot) } }
-    func setCabLevel(_ db: Double, commit: Bool) { cab.levelDb = db; editWrite { await $0.setCabLevel(db: db) } }
-    func setCabHighPass(_ hz: Double, commit: Bool) { cab.highPassHz = hz; editWrite { await $0.setCabHighPass(hz: hz) } }
-    func setCabLowPass(_ hz: Double, commit: Bool) { cab.lowPassHz = hz; editWrite { await $0.setCabLowPass(hz: hz) } }
+    func setCabLevel(_ db: Double, commit: Bool) { guard mayEdit() else { return }; cab.levelDb = db; editWrite { await $0.setCabLevel(db: db) } }
+    func setCabHighPass(_ hz: Double, commit: Bool) { guard mayEdit() else { return }; cab.highPassHz = hz; editWrite { await $0.setCabHighPass(hz: hz) } }
+    func setCabLowPass(_ hz: Double, commit: Bool) { guard mayEdit() else { return }; cab.lowPassHz = hz; editWrite { await $0.setCabLowPass(hz: hz) } }
     func setCabMic(_ mic: String, position: Int) { Task { await changeCabMic(mic, position: position) } }
     /// True once the write went out; false (and the old mic and position back on screen) when the cab's library index
     /// can't be found, so nothing was sent.
     @discardableResult
     func changeCabMic(_ mic: String, position: Int) async -> Bool {
-        guard let session else { return false }
+        guard let session, mayEdit() else { return false }
         let old = (cab.mic, cab.position)
         cab.mic = mic; cab.position = position
         live.edits.began()

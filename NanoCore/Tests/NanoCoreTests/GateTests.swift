@@ -82,6 +82,31 @@ final class GateTests: XCTestCase {
 
 /// Edits still waiting in the queue when the preset changes on the pedal belong to the old preset (review G2).
 final class PresetChangeQueueTests: XCTestCase {
+    /// A write that never comes back (no completion, no disconnect) doesn't hang whoever asked, and what was still waiting
+    /// behind it isn't sent after its asker has been told that it failed.
+    func testARequestsTimeLimitCoversTheWaitingAndTheSending() async throws {
+        let pedal = FakePedal(); await pedal.setReplyDelay(1)
+        let session = Session(transport: pedal); _ = try await session.connect()
+        var stuck = FakePedal.Hooks(); stuck.writeDelayMs = 1500; await pedal.setHooks(stuck)
+        let start = Date(), before = await pedal.writes.count
+        async let first = session.request(Writes.stateRequest, label: "stuck", expecting: 2, timeout: 0.3)
+        async let second = session.request(Writes.save(index: 5, name: "Late"), label: "behind it", expecting: 4, timeout: 0.3)
+        do { _ = try await first; XCTFail("answered") } catch {}
+        do { _ = try await second; XCTFail("answered") } catch {}
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+        await pedal.setHooks(.init())
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(20)) }
+        let sent = await pedal.writes.dropFirst(before).compactMap { Frame.type(of: $0) }
+        XCTAssertEqual(sent, [1], "the save was reported as failed, so it doesn't go out later")
+    }
+    func testAnEditWhoseWriteFailsIsCounted() async throws {
+        let pedal = FakePedal(); await pedal.setReplyDelay(1)
+        let session = Session(transport: pedal); _ = try await session.connect()
+        var h = FakePedal.Hooks(); h.failEdits = true; await pedal.setHooks(h)
+        await session.setGateReduction(percent: 40)
+        let unsent = await session.unsentEdits; XCTAssertEqual(unsent, 1)
+    }
+
     func testWaitingEditsDoNotLandOnAnotherPreset() async throws {
         let pedal = FakePedal()
         await pedal.setReplyDelay(1)

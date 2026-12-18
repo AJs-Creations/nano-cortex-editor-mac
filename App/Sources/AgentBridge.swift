@@ -145,8 +145,9 @@ final class AgentBridge {
                 if await userBusy() { throw MCPRefusal(contract.errors.busy) }
                 try stillOn(load)
             }
+            let edits = Self.presetEdits.contains(name), unsent = edits ? await store.session?.unsentEdits ?? 0 : 0
             let (result, summary) = try await run(name, a, client: client, tool: tool, load: load)
-            if Self.presetEdits.contains(name) { try stillOn(load) }
+            if edits { try await allSent(since: unsent, load) }
             store.append("Assistant: \(summary)")
             outcome = .success(result)
         } catch let r as MCPRefusal {
@@ -172,6 +173,15 @@ final class AgentBridge {
         guard store.connected else { throw MCPRefusal(errors.notConnected) }
         guard read else { throw MCPRefusal(errors.busy) }
         if let load { try stillOn(load) }
+    }
+    /// Success is only reported once every write of the call has gone out, to the preset it was made for.
+    private func allSent(since unsent: Int, _ load: Int) async throws {
+        let out = await until(seconds: 5) { self.store.live.edits.inFlight == 0 }
+        try stillOn(load)
+        guard out, let session = store.session, await session.unsentEdits == unsent else {
+            throw MCPRefusal("Not every change reached the pedal. Read the preset again (get_current_preset) and repeat what is missing.")
+        }
+        try stillOn(load)
     }
     private func stillOn(_ load: Int) throws {
         guard store.loads.load == load, !store.loads.loading else { throw MCPRefusal(errors.busy) }
@@ -441,7 +451,7 @@ final class AgentBridge {
     private func applyTone(_ a: [String: JSONValue], load: Int) async throws -> (JSONValue, String) {
         var plan: MCPTonePlan
         if a["cab_tone"]?["level_db"] != nil, a["cab_slot"] == nil || a["cab_slot"]?.intValue == store.cab.slot { await loadCabLevel() }
-        let unsentBefore = await store.session?.unsentEdits ?? 0
+        let unsent = await store.session?.unsentEdits ?? 0
         try stillOn(load)
         switch MCPTone.plan(applyTone: a, state: toneState(cabSlot: a["cab_slot"]?.intValue), safety: safety, messages: messages) { case .success(let p): plan = p; case .failure(let r): throw r }
         if plan.cabLevelDb != nil || plan.cabHighPassHz != nil || plan.cabLowPassHz != nil, !store.cab.on, plan.cabSlot == nil {
@@ -463,17 +473,13 @@ final class AgentBridge {
         for slot in changed { store.enableReads[slot]?.cancel(); store.enableReads[slot] = nil }
         plan.lines = plan.lines.isEmpty ? ["nothing to change"] : plan.lines
         // Let the edit writes go out, then read the pedal back (the reply also triggers the effect reads).
-        _ = await until(seconds: 1.5) { !self.store.live.edits.pending(now: Date()) }
+        try await allSent(since: unsent, load)
+        _ = await until(seconds: 1) { !self.store.live.edits.pending(now: Date()) }
         try? await Task.sleep(for: .milliseconds(250))
-        let read = Task { await self.store.refreshState() }
-        let waited = Task { try? await Task.sleep(for: .seconds(3)); read.cancel() }
-        await read.value
-        waited.cancel()
-        try? await Task.sleep(for: .milliseconds(300))
+        let read = await store.refreshState(timeout: 3)
         try stillOn(load)
-        guard let session = store.session, await session.unsentEdits == unsentBefore else {
-            throw MCPRefusal("Not every change reached the pedal. Read the preset again (get_current_preset) and repeat what is missing.")
-        }
+        guard read else { throw MCPRefusal("The changes were sent, but the pedal did not answer when they were read back. Read the preset again (get_current_preset) to see what it holds.") }
+        try? await Task.sleep(for: .milliseconds(300))
         try stillOn(load)
         return (["changes": .array(plan.lines.map(JSONValue.string)), "preset": currentPreset()], "apply_tone: " + plan.lines.joined(separator: "; "))
     }

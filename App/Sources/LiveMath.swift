@@ -112,13 +112,15 @@ struct PresetLoads: Equatable {
         scope += 1; load += 1; loading = true; expected = preset; asked = preset
         return load
     }
-    /// A state read is being applied. While loading, one for another preset is an older read still on its way.
-    mutating func stateApplied(preset: Int) {
+    /// A state was read. False: while another preset loads, this is an older answer still on its way, and none of it may
+    /// be used.
+    mutating func stateApplied(preset: Int) -> Bool {
         if loading {
-            guard expected == nil || expected == preset else { return }
+            guard expected == nil || expected == preset else { return false }
             if let asked, asked != preset { load += 1 }
-        } else if current == preset { return } else { load += 1 }
+        } else if current == preset { return true } else { load += 1 }
         scope += 1; loading = false; expected = nil; asked = nil; current = preset
+        return true
     }
     /// The load `id` is over. True when its state never came: which preset is loaded is unknown then, so it still counts
     /// as loading, and the next read counts whatever preset it is.

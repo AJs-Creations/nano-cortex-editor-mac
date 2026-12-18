@@ -154,7 +154,11 @@ const ui = () => remote('/ui');
   // A knob used before the new state is in starts from the old preset's amount: nothing is sent.
   await remote('/fakehooks?dropstate=1');
   await change(8);
-  await remote('/live?drag=gate&wait=0&v=' + other);
+  let shown = await remote('/live?drag=gate&wait=0&v=' + other);
+  check('a gate knob turned while a preset loads: the value on screen stays, and a notice says why', shown.gateReduction === G && /loading/.test(shown.notice), { gate: shown.gateReduction, notice: shown.notice });
+  // An older answer comes in meanwhile (preset 3, gate raw 82, gain 1): none of it is shown.
+  shown = await remote('/live?type=2&hex=' + encodeURIComponent('08 01 18 01 68 02 AD 03 A5 A4 A4 3E') + '&wait=100');
+  check('a state read for another preset than the one loading is not shown', shown.gateReduction === G && shown.gateText !== 'raw 82' && shown.amp.gain !== 1 && shown.presetIndex !== 2, { gate: shown.gateText, gain: shown.amp.gain, preset: shown.presetIndex });
   await remote('/live?drag=gate&release=1&wait=0&v=' + other);
   await remote('/fakehooks?dropstate=0');
   next = await arrive(8);
@@ -205,6 +209,22 @@ const ui = () => remote('/ui');
   await remote('/fakehooks?reply=5');
   await arrive(6);
   check('apply_tone: no success when the preset changes during the read-back', !next.ok && next.error === errors.busy, next);
+  // A write that fails, one that never comes back, and a read-back that never comes: no success.
+  await putBack();
+  await remote('/fakehooks?failedits=1');
+  next = await call('set_gate', { reduction: other });
+  check('set_gate: no success when its write fails', !next.ok && /Not every change reached/.test(next.error), next);
+  next = await call('apply_tone', { gate: { reduction: other } });
+  check('apply_tone: no success when its write fails', !next.ok && /Not every change reached/.test(next.error), next);
+  await remote('/fakehooks?failedits=0');
+  await putBack();
+  await remote('/fakehooks?dropstate=1');
+  next = await call('apply_tone', { gate: { reduction: other } });
+  check('apply_tone: no success when the pedal does not answer the read-back', !next.ok && /did not answer/.test(next.error), next);
+  await remote('/fakehooks?dropstate=0&delay=12000');
+  let began = Date.now();
+  next = await call('set_gate', { reduction: G });
+  check('set_gate: an answer within 8 s when a write never comes back', !next.ok && Date.now() - began < 8000, { next, ms: Date.now() - began });
   // The first read after connecting.
   await remote('/disconnect');
   pending = remote('/demo?reply=700');

@@ -34,7 +34,7 @@ public actor Session {
     public private(set) var connected = false
 
     // Write queue
-    private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>] }
+    private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>]; var request: UInt64? = nil }
     private var queue: [Job] = []
     private var pumping = false
     /// Messages that change the loaded preset: knobs, slots, on/off, expression, cab, effects, tempo.
@@ -167,8 +167,9 @@ public actor Session {
 
     /// Queues a write. Jobs with the same key replace a not-yet-sent one (coalescing).
     @discardableResult
-    public func send(_ bytes: [UInt8], key: String? = nil, label: String) async -> Bool {
-        await withCheckedContinuation { c in enqueue(bytes, key: key, label: label, waiter: c) }
+    public func send(_ bytes: [UInt8], key: String? = nil, label: String) async -> Bool { await send(bytes, key: key, label: label, request: nil) }
+    private func send(_ bytes: [UInt8], key: String?, label: String, request: UInt64?) async -> Bool {
+        await withCheckedContinuation { c in enqueue(bytes, key: key, label: label, waiter: c, request: request) }
     }
 
     /// Edits queued for the preset that was loaded until now don't go out to the new one.
@@ -183,13 +184,13 @@ public actor Session {
     }
     private static func isEdit(_ bytes: [UInt8]) -> Bool { Frame.type(of: bytes).map(presetEdits.contains) ?? false }
 
-    private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil) {
+    private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil) {
         if presetUnread, Self.isEdit(bytes) { unsentEdits += 1; emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
         if let key, let i = queue.firstIndex(where: { $0.key == key }) {
             queue[i].bytes = bytes; queue[i].label = label
             if let waiter { queue[i].waiters.append(waiter) }
         } else {
-            queue.append(Job(key: key, label: label, bytes: bytes, waiters: waiter.map { [$0] } ?? []))
+            queue.append(Job(key: key, label: label, bytes: bytes, waiters: waiter.map { [$0] } ?? [], request: request))
         }
         if !pumping { pumping = true; Task { await self.pump() } }
     }
@@ -218,7 +219,8 @@ public actor Session {
     /// Writes queued or going out, or a reply still awaited. A refresh asked for by a live report waits until this clears.
     public var isBusy: Bool { pumping || !queue.isEmpty || waiters.values.contains { !$0.isEmpty } || fxPending != nil || !fxQueue.isEmpty }
 
-    /// Sends and waits for a reply of `type`.
+    /// Sends and waits for a reply of `type`. `timeout` runs from here: it covers the wait in the queue and the write too,
+    /// so a write that never completes can't hold the caller. What has not gone out by then never does.
     public func request(_ bytes: [UInt8], label: String, expecting type: UInt32, timeout: TimeInterval = 5) async throws -> [UInt8] {
         guard connected else { throw TransportError.notConnected }
         nextWaiterId += 1
@@ -226,12 +228,18 @@ public actor Session {
         return try await withCheckedThrowingContinuation { c in
             waiters[type, default: []].append(Waiter(id: id, c: c))
             Task {
-                let sent = await self.send(bytes, label: label)
-                if !sent { await self.fail(waiter: id, type: type, with: TransportError.notConnected) }
+                let sent = await self.send(bytes, key: nil, label: label, request: id)
+                if !sent { self.fail(waiter: id, type: type, with: TransportError.notConnected) }
+            }
+            Task {
                 try? await Task.sleep(for: .seconds(timeout))
-                await self.fail(waiter: id, type: type, with: TransportError.timeout(label))   // a no-op once this waiter was answered
+                self.timedOut(id, type: type, label: label)
             }
         }
+    }
+    private func timedOut(_ id: UInt64, type: UInt32, label: String) {
+        if let i = queue.firstIndex(where: { $0.request == id }) { queue.remove(at: i).waiters.forEach { $0.resume(returning: false) } }
+        fail(waiter: id, type: type, with: TransportError.timeout(label))   // a no-op once this waiter was answered
     }
     /// Fails one waiter only: a timer that fires after its request was answered must not touch later requests of the same type.
     private func fail(waiter id: UInt64, type: UInt32, with error: Error) {
@@ -314,7 +322,7 @@ public actor Session {
 
     // MARK: editing API (all live on the pedal; `save` commits)
 
-    public func requestState() async throws -> StateDump { StateDump.parse(try await request(Writes.stateRequest, label: "Current preset state request", expecting: 2)) }
+    public func requestState(timeout: TimeInterval = 5) async throws -> StateDump { StateDump.parse(try await request(Writes.stateRequest, label: "Current preset state request", expecting: 2, timeout: timeout)) }
 
     public func selectPreset(index: Int) async throws -> StateDump {
         cancelFXParamReads()   // a read for the old preset must not land on the new one

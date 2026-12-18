@@ -11,7 +11,8 @@ The release workflow copies the section of a version into its GitHub Release not
   store one) kept showing the previous preset's percentage. It now shows the pedal's raw value ("raw 82") in the chain
   and on the knob, with a note in the gate's inspector. AI assistants get no percentage for it instead of a wrong one.
 - **Knobs and preset changes:** a value being dragged or typed while the preset changes (a footswitch, for example) is no
-  longer written to the new preset. Opening a knob's value and leaving it without typing sends nothing, and a typed gate
+  longer written to the new preset. A change made while the preset is still loading is not made, and a notice says so,
+  instead of showing up and disappearing. Opening a knob's value and leaving it without typing sends nothing, and a typed gate
   value may carry its % sign.
 - **AI assistants** wait while a preset loads or the editor has just connected, instead of working with the old values. A
   change they ask for is never made on a preset the pedal switched to in the meantime, and a tone that did not fully
