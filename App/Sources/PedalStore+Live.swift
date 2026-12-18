@@ -90,7 +90,7 @@ extension PedalStore {
         var out: [String: Double] = [:]
         for k in AmpKnob.allCases where held("amp:\(k.rawValue)") { out["amp:\(k.rawValue)"] = Double(amp[k] ?? 0) }
         if held("capture-volume") { out["capture-volume"] = captureVolumeDb }
-        if held("gate-reduction") { out["gate-reduction"] = Double(gate.value) }
+        if held("gate-reduction"), let v = gate.value { out["gate-reduction"] = Double(v) }
         for (slot, b) in blocks { for i in b.values.indices where held("fx:\(slot.rawValue):\(i)") { out["fx:\(slot.rawValue):\(i)"] = b.values[i] } }
         return out
     }

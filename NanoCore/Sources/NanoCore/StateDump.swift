@@ -57,7 +57,7 @@ public struct StateDump: Equatable, Sendable {
     public var irShortName: String
     public var irFullName: String
     public var gateOn: Bool
-    /// Field 53 as the pedal holds it, inside the range we show as a percentage or not (a left-out field is 0).
+    /// Field 53 as the pedal holds it, inside the range we show as a percentage or not (left out: `GateReduction.init(state:)`).
     public var gate: GateReduction
     public var gateReductionPercent: Int? { gate.percent }
     public var fx: [String: FXBlock]       // pre1, pre2, post1, post2, post3
@@ -111,7 +111,7 @@ public struct StateDump: Equatable, Sendable {
             captureName: capture?.string(2) ?? "", captureId: capture?.string(3) ?? "",
             captureVolumeRaw: v(44),
             cabSlot: v(12), irShortName: ir?.string(2) ?? "", irFullName: ir?.string(3) ?? "",
-            gateOn: f.first(54) == nil, gate: GateReduction(value: f.first(53)?.float32 ?? 0),
+            gateOn: f.first(54) == nil, gate: GateReduction(state: f),
             fx: fx, footswitch: Footswitches(ia: v(14), ib: v(15), iia: v(38), iib: v(39)),
             tunerReference: f.first(46)?.float32, tunerMuted: v(63) != 0,
             tempo: f.first(56)?.float32.map(Double.init) ?? Tempo.defaultBPM,

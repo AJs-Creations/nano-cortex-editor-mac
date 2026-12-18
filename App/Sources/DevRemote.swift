@@ -83,7 +83,7 @@ final class DevRemote {
             if let s = store.state {
                 out["presetIndex"] = s.presetIndex; out["firmware"] = s.firmware ?? ""; out["gain"] = s.gain; out["level"] = s.level
                 out["bass"] = s.bass; out["mid"] = s.mid; out["treble"] = s.treble; out["capture"] = s.captureName; out["captureSlot"] = s.captureSlot ?? 0
-                out["ir"] = s.irShortName; out["cabSlot"] = s.cabSlot; out["gateOn"] = s.gateOn; out["gate"] = s.gateReductionPercent ?? -1; out["gateValue"] = s.gate.value
+                out["ir"] = s.irShortName; out["cabSlot"] = s.cabSlot; out["gateOn"] = s.gateOn; out["gate"] = s.gateReductionPercent ?? -1; out["gateValue"] = s.gate.value.map { $0 as Any } ?? NSNull()
                 out["fx"] = s.fx.mapValues { ["model": $0.modelIdHex ?? "", "on": $0.on] }
                 out["captureVolumeDb"] = s.captureVolumeDb
                 out["footswitch"] = Dictionary(uniqueKeysWithValues: FootswitchSlot.allCases.map { ($0.label.lowercased(), s.footswitch[$0]) })

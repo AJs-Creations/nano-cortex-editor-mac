@@ -7,6 +7,7 @@ final class GateTests: XCTestCase {
     private func dump(field53: Float?) -> StateDump {
         var w = ProtoWriter().int(1, 1).int(13, 4)
         if let field53 { w = w.float32(53, field53) }
+        w = w.float32(56, 120)   // a later field, as in every whole dump
         return StateDump.parse(w.build())
     }
 
@@ -38,7 +39,22 @@ final class GateTests: XCTestCase {
         XCTAssertEqual(gate.text, "raw 25.5")
     }
 
-    /// Protobuf leaves a zero out, so a missing field is 0: never "nothing new, keep what was shown".
+    /// A dump that ends before field 53 says nothing about the gate: not 0, and not what was shown before.
+    func testADumpThatEndsBeforeTheGateReportsNone() {
+        let gate = StateDump.parse(ProtoWriter().int(1, 1).int(13, 4).int(52, 8011).build()).gate
+        XCTAssertNil(gate.value); XCTAssertNil(gate.percent)
+        XCTAssertEqual(gate.cardText, "Not reported"); XCTAssertEqual(gate.text, "unknown")
+        XCTAssertTrue(gate.outsideRangeNote?.contains("didn't report") == true)
+    }
+
+    /// The value field opens on the shown text. Leaving it as it is sends nothing; a typed number does.
+    func testOnlyATypedNumberIsSent() {
+        for untouched in [GateReduction(raw: 82).text, GateReduction(raw: 0).text, GateReduction(value: nil).text, "", "nan"] { XCTAssertNil(GateReduction.typedPercent(untouched), untouched) }
+        XCTAssertEqual(GateReduction.typedPercent("40"), 40); XCTAssertEqual(GateReduction.typedPercent(" 40 % "), 40)
+        XCTAssertEqual(GateReduction.typedPercent("0"), 0, "also the value the knob happens to rest on")
+    }
+
+    /// Protobuf leaves a zero out, so a missing field is 0 in a whole dump: never "nothing new, keep what was shown".
     func testAMissingFieldIsZero() {
         XCTAssertEqual(dump(field53: nil).gate, GateReduction(raw: 0))
         XCTAssertNil(dump(field53: nil).gate.percent)

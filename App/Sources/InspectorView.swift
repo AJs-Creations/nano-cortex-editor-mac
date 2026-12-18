@@ -54,7 +54,7 @@ struct InspectorView: View {
             if let why = store.gate.outsideRangeNote { Note(why).accessibilityIdentifier("gateOutsideRange") }
             LazyVGrid(columns: paramColumns, alignment: .leading, spacing: 18) {
                 Knob(label: "Reduction", color: Theme.gate, min: 0, max: 100, step: 1, defaultValue: 50, locked: !store.gateOn,
-                     value: Double(store.gateReduction ?? 0), format: { [gate = store.gate] in gate.percent == nil ? gate.text : "\(Int($0))%" },
+                     value: Double(store.gateReduction ?? 0), format: { [gate = store.gate] in gate.percent == nil ? gate.text : "\(Int($0))%" }, parse: GateReduction.typedPercent,
                      live: { store.setGateReduction(Int($0), commit: false) }, commit: { store.setGateReduction(Int($0), commit: true) })
             }
         }
