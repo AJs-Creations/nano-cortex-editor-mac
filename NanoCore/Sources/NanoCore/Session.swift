@@ -76,11 +76,13 @@ public actor Session {
     private var clock = 0, loadedAt = 0, switchedAt: [Slot: Int] = [:]
     /// The preset the last load named; a state of another one doesn't count either.
     private var loadedIndex: Int?
-    /// `clock` at each state question that went out and may still be answered, oldest first. Answers carry no number. Once
-    /// one is overdue (`stateOverdue`), an answer could be anybody's: no effect is read until every answer has come, or the
-    /// link is made again.
+    /// `clock` at each state question that went out and may still be answered. Answers carry no number, and nothing says they
+    /// come in order: once one is overdue, or a second one goes out while one is awaited, an answer could be anybody's
+    /// (`.doubtful`). None of those counts. When all have come the state is asked for once more (`.checking`), and only that
+    /// answer, or a new link, allows reads again.
     private var statesAsked: [Int] = []
-    private var stateOverdue = false
+    private enum StateAnswers { case certain, doubtful, checking }
+    private var stateAnswers = StateAnswers.certain
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
     public private(set) var footswitch: Footswitches?
 
@@ -129,7 +131,7 @@ public actor Session {
         queue.removeAll()
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
         waiters.removeAll()
-        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateOverdue = false
+        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain
         emit.yield(.disconnected)
     }
 
@@ -142,8 +144,8 @@ public actor Session {
         let asked = waiters[type]?.firstIndex(where: \.sent).map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst()
-            if statesAsked.isEmpty { stateOverdue = false }
-            heardEffects(StateDump.parse(body), askedAt: at)   // if one before it got lost, this is too early a time: then it only counts for less
+            if stateAnswers != .doubtful { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
+            else if statesAsked.isEmpty { stateAnswers = .checking; askForState() }
         }
         if let c = asked?.c {
             c.resume(returning: body)
@@ -265,10 +267,12 @@ public actor Session {
                 emit.yield(.log("TX " + job.label))
                 tap?(.tx, job.bytes, job.label)
                 if let r = job.request { markSent(r) }
-                let asksState = Frame.type(of: job.bytes) == 1
-                if asksState { statesAsked.append(clock) }
+                if Frame.type(of: job.bytes) == 1 {
+                    if !statesAsked.isEmpty { stateAnswers = .doubtful }
+                    statesAsked.append(clock)
+                }
                 do { try await transport.write(job.bytes); ok = true }
-                catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")); if asksState { stateOverdue = true } }
+                catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
             }
             // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
             if let effect, !effect.on || (ok && switchedAt[effect.slot] == begun) { switched(effect.slot, effect.on) }
@@ -307,7 +311,7 @@ public actor Session {
     private func fail(waiter id: UInt64, type: UInt32, with error: Error) {
         guard let i = waiters[type]?.firstIndex(where: { $0.id == id }) else { return }
         let w = takeWaiter(type, i)
-        if type == 2, w.sent { stateOverdue = true }   // its answer may still come
+        if type == 2, w.sent { stateAnswers = .doubtful }   // its answer may still come
         w.c?.resume(throwing: error)
     }
 
@@ -371,8 +375,8 @@ public actor Session {
     /// The last look before a read goes out: the preset and the switch may have changed while it waited.
     private func mayReadEffect(_ bytes: [UInt8]) -> Bool {
         let n = Frame.body(of: bytes).flatMap { ProtoFields.parse($0).int(3) }
-        if !stateOverdue, let slot = Slot.allCases.first(where: { $0.modelSlot == n }), fxOn[slot] == true { return true }
-        emit.yield(.log("FX parameter refresh not sent: " + (stateOverdue ? "an older state answer is still missing" : "the effect is off, or its preset has not been read yet")))
+        if stateAnswers == .certain, let slot = Slot.allCases.first(where: { $0.modelSlot == n }), fxOn[slot] == true { return true }
+        emit.yield(.log("FX parameter refresh not sent: " + (stateAnswers != .certain ? "which state answer is the newest isn't known yet" : "the effect is off, or its preset has not been read yet")))
         fxPending = nil; fxTimer?.cancel(); fxTimer = nil
         nextFXRead()
         return false

@@ -97,7 +97,7 @@ final class PresetChangeQueueTests: XCTestCase {
         await pedal.setHooks(.init())
         while await session.isBusy { try await Task.sleep(for: .milliseconds(20)) }
         let sent = await pedal.writes.dropFirst(before).compactMap { Frame.type(of: $0) }
-        XCTAssertEqual(sent, [1], "the save was reported as failed, so it doesn't go out later")
+        XCTAssertFalse(sent.contains(3), "the save was reported as failed, so it doesn't go out later")
     }
     private func connected() async throws -> (FakePedal, Session) {
         let pedal = FakePedal(); await pedal.setReplyDelay(1)
@@ -276,7 +276,57 @@ final class PresetChangeQueueTests: XCTestCase {
         n = await reads(); XCTAssertEqual(n, 1)
         bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0)
     }
-    /// Nothing is read while one is overdue; once every answer is in, the last one counts and reading goes on.
+    /// Two answers about the same preset, loaded again in between with the effect off now, in either order, the older one
+    /// overdue or not: neither allows a read. The state asked for once more after both does, for what is on.
+    func testTwoStateAnswersInEitherOrderAllowNoRead() async throws {
+        for (older, newer, limit) in [(500, 1, 0.1), (500, 900, 0.1), (500, 1, 5), (500, 900, 5)] as [(UInt64, UInt64, Double)] {
+            let how = "\(older) ms, then \(newer) ms, limit \(limit) s"
+            let (pedal, session) = try await connected()
+            let same = await pedal.state.presetIndex
+            func asked() async -> Int { await pedal.writes.filter { $0 == Writes.stateRequest }.count }
+            func reads() async -> Int { await pedal.writes.filter { Frame.type(of: $0) == 137 }.count }
+            func quiet() async throws { while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) } }
+            await pedal.setReplyDelay(older)
+            let first = Task { try? await session.requestState(timeout: limit) }
+            while await asked() < 1 { try await Task.sleep(for: .milliseconds(2)) }
+            if limit < 1 { _ = await first.value }
+            await pedal.setReplyDelay(20); await pressed(pedal, same); await pedal.setReplyDelay(newer)   // only the answer is late
+            while await asked() < 2 { try await Task.sleep(for: .milliseconds(2)) }
+            await pedal.setReplyDelay(30)
+            let end = Date() + 5
+            while await asked() < 3, Date() < end {   // an effect that is off is asked for again and again until both are in
+                await session.readFXParams([.pre1]); try await Task.sleep(for: .milliseconds(10))
+            }
+            await session.readFXParams([.pre1])   // and before the third answer
+            var n = await reads(); XCTAssertEqual(n, 0, how)
+            try await quiet()
+            await session.setFX(.pre2, on: true); await session.readFXParams([.pre1, .pre2]); try await quiet()
+            n = await reads(); XCTAssertEqual(n, 1, how)
+            let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0, how)
+            let questions = await asked(); XCTAssertEqual(questions, 3, how)
+        }
+    }
+    /// The state asked for once more is overdue itself, or crossed by another load: it is asked for again.
+    func testTheStateAskedForOnceMoreCanBeLateToo() async throws {
+        let (pedal, session) = try await connected()
+        let same = await pedal.state.presetIndex
+        func asked() async -> Int { await pedal.writes.filter { $0 == Writes.stateRequest }.count }
+        await pedal.setReplyDelay(150)
+        do { _ = try await session.requestState(timeout: 0.05); XCTFail("answered in time") } catch {}
+        await pedal.setReplyDelay(300)
+        let end = Date() + 5
+        while await asked() < 2, Date() < end { try await Task.sleep(for: .milliseconds(2)) }
+        await pedal.setReplyDelay(1); await pressed(pedal, same)
+        while await asked() < 4, Date() < end { await session.readFXParams([.pre1]); try await Task.sleep(for: .milliseconds(10)) }
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        await session.readFXParams([.pre1]); while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        let n = await pedal.writes.filter { Frame.type(of: $0) == 137 }.count; XCTAssertEqual(n, 0)
+        await session.setFX(.pre1, on: true); await session.readFXParams([.pre1])
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        let bad = await pedal.bypassedReads, once = await pedal.writes.filter { Frame.type(of: $0) == 137 }.count, questions = await asked()
+        XCTAssertEqual(bad, 0); XCTAssertEqual(once, 1); XCTAssertEqual(questions, 4)
+    }
+    /// Nothing is read while one is overdue; once it is in and the state was asked for once more, reading goes on.
     func testEffectsAreReadAgainOnceTheOverdueStateIsIn() async throws {
         let (pedal, session) = try await connected()
         await pedal.setReplyDelay(300)
@@ -284,8 +334,8 @@ final class PresetChangeQueueTests: XCTestCase {
         await session.readFXParams([.pre1])
         while await session.fxReads.pending != nil { await Task.yield() }
         var n = await pedal.writes.filter { Frame.type(of: $0) == 137 }.count; XCTAssertEqual(n, 0, "overdue")
-        try await Task.sleep(for: .milliseconds(400))
         await pedal.setReplyDelay(1)
+        try await Task.sleep(for: .milliseconds(500))
         await session.readFXParams([.pre1])
         while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
         n = await pedal.writes.filter { Frame.type(of: $0) == 137 }.count; XCTAssertEqual(n, 1)
