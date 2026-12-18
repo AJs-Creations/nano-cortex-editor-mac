@@ -33,7 +33,7 @@ final class StoreRig {
     func settled() async throws {
         try await until("a quiet session") {
             guard let s = store.session, !store.loads.loading, !store.live.edits.pending(now: Date()) else { return false }
-            return await !s.isBusy && s.fxReads.pending == nil
+            let busy = await s.isBusy, reads = await s.fxReads; return !busy && reads.pending == nil
         }
     }
     /// Frames written since `from`, by type.

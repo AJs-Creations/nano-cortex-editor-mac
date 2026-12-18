@@ -60,6 +60,8 @@ this off in Settings → [Advanced](#advanced).
    Privacy & Security → Bluetooth**.
 
 Syncing takes about two seconds: the preset names, the capture and cab slots and the current preset.
+If it fails, the card says why; **Try again** reads the pedal once more. Until it has been read, nothing can be saved,
+renamed, deleted, moved or assigned.
 
 If connecting doesn't get anywhere, the card says why while it keeps trying: Bluetooth is off, the app isn't allowed
 to use Bluetooth, or no pedal has turned up after about 20 seconds. **Troubleshooting** under the message opens

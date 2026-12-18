@@ -252,6 +252,9 @@ final class AgentBridge {
             guard !store.loads.loading, c.loaded || !c.on || c.slot == 0 || c.fromLibrary else { throw MCPRefusal(errors.busy) }
             return (currentPreset(), "read the current preset")
         case "list_presets":
+            // Without the list every preset would look empty.
+            _ = await until(seconds: 5) { self.store.firstRead != .reading }
+            if store.firstRead.number == nil, let why = store.presetListRefusal { throw MCPRefusal(why) }
             return (MCPResults.listPresets(names: store.presetNames, current: store.state?.presetIndex, footswitch: store.footswitch), "listed the presets")
         case "list_library":
             let kind = a["kind"]?.stringValue ?? "capture"
@@ -593,7 +596,7 @@ final class AgentBridge {
     }
 
     private func saveAs(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
-        if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let name = a["name"]?.stringValue ?? ""
         if let r = MCPRules.presetName(name) { throw r }
         let count = max(64, store.presetNames.count)
@@ -607,10 +610,10 @@ final class AgentBridge {
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
         store.agentSaveAs = (target, name)
-        store.saveAsTarget = target
+        if let why = store.presetListRefusal { store.agentSaveAs = nil; throw MCPRefusal(why) }
         store.saveAsPrefill = name
         store.agentAskedBy = client
-        store.saveAsOpen = true
+        store.openSaveAs(into: target)
         let outcome = await store.waitForAgent(.saveAs)
         store.agentSaveAs = nil; store.saveAsPrefill = nil
         if case .failed(let why) = outcome { throw MCPRefusal(why) }
@@ -619,14 +622,15 @@ final class AgentBridge {
     }
 
     private func rename(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
-        if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let name = a["name"]?.stringValue ?? ""
         if let r = MCPRules.presetName(name) { throw r }
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         store.renamePrefill = name
         store.agentAskedBy = client
-        store.renameRequested = true
+        store.openRename()
         let outcome = await store.waitForAgent(.rename)
         store.renamePrefill = nil
         if case .failed(let why) = outcome { throw MCPRefusal(why) }
@@ -686,6 +690,7 @@ final class AgentBridge {
 
     private func assignFootswitch(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
         guard let fs = a["footswitch"]?.stringValue.flatMap({ FootswitchSlot(label: $0) }), let number = a["preset"]?.intValue else { throw MCPRefusal("footswitch and preset are required.") }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let index = number - 1
         var lines: [String] = []
         if let now = store.footswitch?[fs] { lines.append("Footswitch \(fs.label) plays preset \(now + 1) “\(store.presetName(now))” now.") }
