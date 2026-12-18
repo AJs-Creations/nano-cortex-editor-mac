@@ -38,7 +38,7 @@ struct ContentView: View {
                     } else if store.state != nil {
                         ChainView().frame(maxWidth: .infinity)
                         Rectangle().fill(Theme.line).frame(height: 1)
-                        InspectorView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                        InspectorView().environment(\.editScope, store.loads.scope).frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         ConnectCard().frame(maxWidth: .infinity, maxHeight: .infinity)
                     }

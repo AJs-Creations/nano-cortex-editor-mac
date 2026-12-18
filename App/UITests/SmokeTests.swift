@@ -187,6 +187,21 @@ import XCTest
         XCTAssertTrue(app.staticTexts["raw 82"].firstMatch.exists, "the knob's value")
         XCTAssertTrue(app.descendants(matching: .any)["gateOutsideRange"].firstMatch.exists, "the inspector's explanation")
         XCTAssertFalse(app.staticTexts["Reduction 50%"].firstMatch.exists, "no left-over percentage")
+
+        // Opening the value and leaving it without typing sends nothing; a typed number does; so does a drag.
+        let value = app.staticTexts["raw 82"].firstMatch
+        XCTAssertTrue(clickSettled(value, until: app.textFields.matching(NSPredicate(format: "value == 'raw 82'")).firstMatch), "the value field opens")
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(value.waitForExistence(timeout: 5), "still the pedal's value")
+        XCTAssertTrue(app.staticTexts["Raw value 82"].firstMatch.exists)
+        let field = app.textFields.matching(NSPredicate(format: "value == 'raw 82'")).firstMatch
+        XCTAssertTrue(clickSettled(value, until: field))
+        field.click(); field.typeKey("a", modifierFlags: .command); field.typeText("40%\r")
+        XCTAssertTrue(app.staticTexts["Reduction 40%"].firstMatch.waitForExistence(timeout: 5), "a typed value is sent")
+        let knob = app.staticTexts["40%"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -1.6))
+        knob.press(forDuration: 0.1, thenDragTo: knob.withOffset(CGVector(dx: 0, dy: -60)))
+        XCTAssertTrue(app.staticTexts["Reduction 40%"].firstMatch.waitForNonExistence(timeout: 5), "a drag turns the knob")
+        XCTAssertFalse(app.staticTexts["Raw value 82"].firstMatch.exists)
         app.terminate()
     }
 

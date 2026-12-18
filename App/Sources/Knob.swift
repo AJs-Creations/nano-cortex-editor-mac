@@ -4,6 +4,11 @@
 
 import SwiftUI
 
+extension EnvironmentValues {
+    /// `PedalStore.loads.scope`: an edit begun before another preset was loaded is over (KnobDrag, KnobEntry).
+    @Entry var editScope = 0
+}
+
 struct Knob: View {
     let label: String
     let color: Color
@@ -11,15 +16,17 @@ struct Knob: View {
     var defaultValue: Double? = nil
     var logScale = false
     var locked = false
+    /// The value has no place on this knob (the gate outside its known range); `format` still says what it is.
+    var offScale = false
     let value: Double
     let format: (Double) -> String
     var parse: ((String) -> Double?)? = nil
     let live: (Double) -> Void
     let commit: (Double) -> Void
 
-    @State private var dragStart: (y: CGFloat, norm: Double)? = nil
-    @State private var editing = false
-    @State private var text = ""
+    @Environment(\.editScope) private var scope
+    @State private var drag: KnobDrag?
+    @State private var entry: KnobEntry?
     @FocusState private var focused: Bool
 
     private var norm: Double { toNorm(value) }
@@ -64,35 +71,45 @@ struct Knob: View {
             .frame(width: 54, height: 54)
             .contentShape(Rectangle())
             .gesture(locked ? nil : DragGesture(minimumDistance: 1).onChanged { g in
-                if dragStart == nil { dragStart = (g.startLocation.y, norm) }
+                if drag == nil { drag = KnobDrag(y: g.startLocation.y, norm: norm, scope: scope) }
+                guard var d = drag, d.alive(in: scope) else { return }   // another preset was loaded under the pointer
                 let fine = NSEvent.modifierFlags.contains(.shift) ? 10.0 : 1.0
-                let n = dragStart!.norm + Double(dragStart!.y - g.location.y) / (160 * fine)
-                live(fromNorm(n))
-            }.onEnded { _ in dragStart = nil; commit(value) })
+                let v = fromNorm(d.norm + (d.y - g.location.y) / (160 * fine))
+                d.moved(to: v); drag = d
+                live(v)
+            }.onEnded { _ in
+                let last = drag?.released(shown: offScale ? nil : value, in: scope, step: step)
+                drag = nil
+                if let last { commit(last) }
+            })
             .onTapGesture(count: 2) { if let d = defaultValue, !locked { commit(d) } }
             .focusable(!locked)
             .focusEffectDisabled()
             .focused($focused)
             .onKeyPress(.upArrow) { nudge(+1); return .handled }
             .onKeyPress(.downArrow) { nudge(-1); return .handled }
-            if editing {
-                TextField("", text: $text, onCommit: { if let v = (parse ?? { Double($0) })(text) { commit(Swift.max(min, Swift.min(max, v))) }; editing = false })
+            if let open = entry {
+                TextField("", text: Binding(get: { entry?.text ?? open.text }, set: { entry?.type($0) }), onCommit: {
+                    if let typed = entry?.submitted(in: scope), let v = (parse ?? { Double($0) })(typed) { commit(Swift.max(min, Swift.min(max, v))) }
+                    entry = nil
+                })
                     .textFieldStyle(.plain).font(Theme.font(12)).multilineTextAlignment(.center).frame(width: 62).padding(.horizontal, 6).padding(.vertical, 2)
                     .background(Theme.ws, in: RoundedRectangle(cornerRadius: 4)).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Theme.focus))
-                    .onExitCommand { editing = false }
+                    .onExitCommand { entry = nil }
             } else {
                 Text(format(value)).font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.text).lineLimit(1).frame(minWidth: 52)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(hoverValue && !locked ? Theme.line : .clear))
                     .contentShape(Rectangle())
                     .onHover { hoverValue = $0 }
-                    .onTapGesture { if !locked { text = format(value); editing = true } }
+                    .onTapGesture { if !locked { entry = KnobEntry(text: format(value), scope: scope) } }
             }
         }
         .padding(.horizontal, 4).padding(.vertical, 6)
         .frame(minWidth: 92, maxWidth: .infinity)
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? Theme.focus : .clear, lineWidth: 2))
         .opacity(locked ? 0.38 : 1)
+        .onChange(of: scope) { entry = nil }
         .help(locked ? "" : "Drag to adjust. Shift for fine control. Double-click to reset.")
     }
 

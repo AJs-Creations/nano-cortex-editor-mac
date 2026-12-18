@@ -79,3 +79,35 @@ final class GateTests: XCTestCase {
         XCTAssertEqual(after.gate, GateReduction(raw: 82), "the fake pedal keeps what was written too")
     }
 }
+
+/// Edits still waiting in the queue when the preset changes on the pedal belong to the old preset (review G2).
+final class PresetChangeQueueTests: XCTestCase {
+    func testWaitingEditsDoNotLandOnAnotherPreset() async throws {
+        let pedal = FakePedal()
+        await pedal.setReplyDelay(1)
+        let session = Session(transport: pedal)
+        _ = try await session.connect()
+        var slow = FakePedal.Hooks(); slow.writeDelayMs = 150; await pedal.setHooks(slow)
+        async let first: Void = session.setAmp(.gain, 100)      // on its way when the footswitch is pressed
+        while await !session.isBusy { await Task.yield() }
+        async let gate: Void = session.setGateReduction(percent: 70)
+        async let effect: Void = session.setFX(.pre1, on: false)
+        try await Task.sleep(for: .milliseconds(40))
+        await pedal.mutate { $0.presetIndex = 5 }
+        await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 5).build())
+        try await Task.sleep(for: .milliseconds(40))
+        async let late: Void = session.setGate(on: false)       // made before the editor has read the new preset
+        _ = await (first, gate, effect, late)
+        await pedal.setHooks(.init())
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        let sent = await pedal.writes.compactMap { Frame.type(of: $0) }
+        XCTAssertFalse(sent.contains(31), "neither the effect nor the gate switch")
+        XCTAssertEqual(sent.filter { $0 == 26 }.count, 1, "only the one already on its way")
+        XCTAssertTrue(sent.contains(30), "the change is acknowledged")
+        // Once the new preset has been read, edits go out again.
+        _ = try await session.requestState()
+        await session.setGateReduction(percent: 30)
+        let last = await pedal.writes.last
+        XCTAssertEqual(last, Writes.gateReduction(percent: 30))
+    }
+}

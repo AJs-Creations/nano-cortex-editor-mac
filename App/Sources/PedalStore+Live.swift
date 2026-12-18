@@ -58,6 +58,9 @@ extension PedalStore {
     /// Sends an edit write and counts it as unsaved until it has gone out (and 300 ms after, unless the pedal reports).
     func editWrite(_ op: @escaping @Sendable (Session) async -> Void) {
         guard let session else { return }
+        // Another preset is being loaded: what is on screen, and so this edit, belongs to the old one. The state read that
+        // follows puts the new preset's values on screen.
+        guard !loads.loading else { append("Edit dropped: another preset is loading"); return }
         live.edits.began()
         Task { await op(session); live.edits.ended(at: Date()) }
     }

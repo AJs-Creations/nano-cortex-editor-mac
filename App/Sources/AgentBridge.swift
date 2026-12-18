@@ -153,11 +153,11 @@ final class AgentBridge {
         return outcome
     }
 
-    /// A transfer, a scan, an audition starting or stopping, a preset move, or one of the user's own dialogs (the
+    /// A transfer, a scan, an audition starting or stopping, a preset load or move, or one of the user's own dialogs (the
     /// Settings window is not one: a confirmation closes it, PROTOCOL.md §4).
     func userBusy() async -> Bool {
         let s = store
-        if s.uploading || s.scanning != nil || s.auditions.capture.busy || s.auditions.ir.busy || s.reorder.moving { return true }
+        if s.loads.loading || s.uploading || s.scanning != nil || s.auditions.capture.busy || s.auditions.ir.busy || s.reorder.moving { return true }
         if s.saveAsOpen || s.renameOpen || s.slotChooser != nil || s.pendingSend != nil || s.pendingPreset != nil || s.pendingAssignment != nil
             || s.discardRequested || s.deleteTarget != nil || s.offerSlot != nil || s.auditions.irSend != nil || s.auditions.irDelete != nil
             || s.confirmSignOut || s.reorder.prompt != nil || s.agentPrompt != nil || s.shortcutsOpen || s.renameRequested || s.agentWait != nil { return true }
@@ -174,7 +174,13 @@ final class AgentBridge {
         switch name {
         // MARK: read
         case "get_status": return (status(), "read the status")
-        case "get_current_preset": return (currentPreset(), "read the current preset")
+        case "get_current_preset":
+            // While another preset loads, the editor still holds the old one's amounts, and its cab's until the cab is read.
+            guard await until(seconds: 3, { !self.store.loads.loading }) else { throw MCPRefusal(errors.busy) }
+            await loadCabLevel()
+            let c = store.cab
+            guard !store.loads.loading, c.loaded || !c.on || c.slot == 0 || c.fromLibrary else { throw MCPRefusal(errors.busy) }
+            return (currentPreset(), "read the current preset")
         case "list_presets":
             return (MCPResults.listPresets(names: store.presetNames, current: store.state?.presetIndex, footswitch: store.footswitch), "listed the presets")
         case "list_library":

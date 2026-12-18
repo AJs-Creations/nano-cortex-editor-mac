@@ -10,6 +10,10 @@ The release workflow copies the section of a version into its GitHub Release not
 - **Input gate:** a preset whose gate value lies outside the range the editor shows as 0–100 % (the official app can
   store one) kept showing the previous preset's percentage. It now shows the pedal's raw value ("raw 82") in the chain
   and on the knob, with a note in the gate's inspector. AI assistants get no percentage for it instead of a wrong one.
+- **Knobs and preset changes:** a value being dragged or typed while the preset changes (a footswitch, for example) is no
+  longer written to the new preset. Opening a knob's value and leaving it without typing sends nothing, and a typed gate
+  value may carry its % sign.
+- **AI assistants** reading the preset while another one loads wait for it instead of getting the old values.
 
 ## [1.3.0] - 2026-11-24
 

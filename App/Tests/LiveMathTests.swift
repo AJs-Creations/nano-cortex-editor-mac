@@ -194,3 +194,54 @@ final class PresetOrderTests: XCTestCase {
         XCTAssertFalse(k.unknown, "disconnecting clears it")
     }
 }
+
+/// An edit belongs to the preset it was started on, and an untouched value field sends nothing (the review of the gate
+/// fix, G1 and G2; the same rules in the Electron edition).
+final class KnobEditTests: XCTestCase {
+    /// G1: the field opens at "70%", the pedal reports raw 82, the field is left: nothing is sent.
+    func testAnUntouchedFieldSendsNothingWhateverArrives() {
+        var f = KnobEntry(text: "70%", scope: 1)
+        XCTAssertNil(f.submitted(in: 1))
+        f.type("70%")                       // SwiftUI writes the binding back on focus
+        XCTAssertNil(f.submitted(in: 1))
+        f.type("7"); f.type("70%")          // typed again, to the same value: that is a choice
+        XCTAssertEqual(f.submitted(in: 1), "70%")
+    }
+    func testATypedValueDoesNotLandOnAnotherPreset() {
+        var f = KnobEntry(text: "70%", scope: 1)
+        f.type("40")
+        XCTAssertEqual(f.submitted(in: 1), "40")
+        XCTAssertNil(f.submitted(in: 2), "another preset was loaded while the field was open")
+    }
+
+    /// G2: the release of a drag repeats its last value only if that is still what is shown, on the same preset.
+    func testAReleaseNeverPutsAnOlderValueBack() {
+        var d = KnobDrag(y: 100, norm: 0.5, scope: 1)
+        XCTAssertNil(d.released(shown: 50, in: 1, step: 1), "never moved")
+        d.moved(to: 60)
+        XCTAssertEqual(d.released(shown: 60, in: 1, step: 1), 60)
+        XCTAssertNil(d.released(shown: 75, in: 1, step: 1), "a newer report is on screen")
+        XCTAssertNil(d.released(shown: nil, in: 1, step: 1), "a newer report without a percentage: not 0 %")
+        XCTAssertNil(d.released(shown: 60, in: 2, step: 1), "another preset")
+        XCTAssertTrue(d.alive(in: 1)); XCTAssertFalse(d.alive(in: 2), "and its further moves do nothing")
+    }
+
+    func testAPresetLoadEndsEveryEditBeforeAndDuringIt() {
+        var l = PresetLoads()
+        let before = l.scope
+        l.began(expecting: 4)
+        XCTAssertTrue(l.loading); XCTAssertNotEqual(l.scope, before)
+        let during = l.scope
+        l.stateApplied(preset: 2)
+        XCTAssertTrue(l.loading, "an older read, of the preset that was loaded before")
+        l.stateApplied(preset: 4)
+        XCTAssertFalse(l.loading); XCTAssertNotEqual(l.scope, during)
+        let after = l.scope
+        l.stateApplied(preset: 4)
+        XCTAssertEqual(l.scope, after, "a plain refresh ends no edit")
+        l.stateApplied(preset: 5)
+        XCTAssertNotEqual(l.scope, after, "the pedal turns out to be on another preset")
+        l.began(expecting: nil); l.ended()
+        XCTAssertFalse(l.loading, "a load that failed")
+    }
+}

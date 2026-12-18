@@ -91,6 +91,51 @@ struct GestureHolds: Equatable {
     }
 }
 
+/// Which preset load the editor is in. `scope` changes whenever another sound is loaded: an edit begun in an earlier
+/// scope is over and sends nothing. `loading`: the pedal is changing presets and its state hasn't been read yet, so what
+/// is shown is the old preset's: no edit goes out and an assistant isn't given it (DECISIONS #51).
+struct PresetLoads: Equatable {
+    private(set) var scope = 0
+    private(set) var loading = false
+    private var expected: Int?
+    private var current: Int?
+
+    /// A load was asked for, or the pedal changed the preset itself. `preset`: the one to wait for (nil: any).
+    mutating func began(expecting preset: Int?) { scope += 1; loading = true; expected = preset }
+    /// A state read is being applied. While loading, one for another preset is an older read still on its way.
+    mutating func stateApplied(preset: Int) {
+        if loading { guard expected == nil || expected == preset else { return } } else if current == preset { return }
+        scope += 1; loading = false; expected = nil; current = preset
+    }
+    /// The load failed, or is over whatever was read.
+    mutating func ended() { loading = false; expected = nil }
+}
+
+/// One drag of a knob.
+struct KnobDrag: Equatable {
+    let y: Double, norm: Double, scope: Int
+    private(set) var last: Double?
+    init(y: Double, norm: Double, scope: Int) { self.y = y; self.norm = norm; self.scope = scope }
+    func alive(in scope: Int) -> Bool { scope == self.scope }
+    mutating func moved(to value: Double) { last = value }
+    /// What the release writes: the drag's last value, if that is still what is shown (`shown` nil: a value with no place
+    /// on the knob) and no other preset was loaded. A newer report wins over an older drag.
+    func released(shown: Double?, in scope: Int, step: Double) -> Double? {
+        guard alive(in: scope), let last, let shown, abs(shown - last) <= max(step, 1e-6) / 2 else { return nil }
+        return last
+    }
+}
+
+/// A knob's value field while it is open. It sends only what was typed into it, and only to the preset it was opened on.
+struct KnobEntry: Equatable {
+    private(set) var text: String
+    let scope: Int
+    private var touched = false
+    init(text: String, scope: Int) { self.text = text; self.scope = scope }
+    mutating func type(_ new: String) { if new != text { text = new; touched = true } }
+    func submitted(in scope: Int) -> String? { touched && scope == self.scope ? text : nil }
+}
+
 /// A bypass click the pedal hasn't confirmed yet wins over an older report for that block (Electron: keepLocalBypass).
 struct BypassHolds: Equatable {
     static let grace: TimeInterval = 0.3

@@ -37,6 +37,10 @@ public actor Session {
     private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>] }
     private var queue: [Job] = []
     private var pumping = false
+    /// Messages that change the loaded preset: knobs, slots, on/off, expression, cab, effects, tempo.
+    private static let presetEdits: Set<UInt32> = [26, 28, 31, 62, 94, 99, 136, 145]
+    /// The preset changed on the pedal and its state hasn't been read yet: edits made until then were meant for the old one.
+    private var presetUnread = false
     /// The streamed transfer going out now ("capture upload", "IR download", "capture preview"), nil when none.
     public private(set) var streamBusy: String?
     private var streamSenders: [UInt64: Task<Void, Never>] = [:]
@@ -109,7 +113,7 @@ public actor Session {
     private func received(_ packet: [UInt8]) {
         tap?(.rx, packet, nil)
         guard let (body, type) = reassembler.feed(packet) else { return }
-        if type == 2 { footswitch = StateDump.parse(body).footswitch }
+        if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
         if let list = waiters.removeValue(forKey: type), !list.isEmpty {
             list.forEach { $0.c.resume(returning: body) }
             if type == 2 || type == 77 || type == 145 { return }   // the requester applies these; events are for unsolicited traffic
@@ -133,6 +137,7 @@ public actor Session {
             let slots = Footswitches.fromPresetSlots(f)
             footswitch = slots
             cancelFXParamReads()
+            dropWaitingEdits()
             emit.yield(.presetChangedOnDevice(index: index, footswitch: slots))
             enqueue(Messages.presetChangeAck, key: nil, label: "Preset change ack")
             enqueue(Writes.stateRequest, key: "state", label: "Current preset state request")
@@ -164,7 +169,19 @@ public actor Session {
         await withCheckedContinuation { c in enqueue(bytes, key: key, label: label, waiter: c) }
     }
 
+    /// Edits queued for the preset that was loaded until now don't go out to the new one.
+    private func dropWaitingEdits() {
+        presetUnread = true
+        let dropped = queue.filter { Self.isEdit($0.bytes) }
+        guard !dropped.isEmpty else { return }
+        queue.removeAll { Self.isEdit($0.bytes) }
+        emit.yield(.log("Dropped \(dropped.count) waiting edit(s): the preset changed on the pedal"))
+        for job in dropped { job.waiters.forEach { $0.resume(returning: false) } }
+    }
+    private static func isEdit(_ bytes: [UInt8]) -> Bool { Frame.type(of: bytes).map(presetEdits.contains) ?? false }
+
     private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil) {
+        if presetUnread, Self.isEdit(bytes) { emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
         if let key, let i = queue.firstIndex(where: { $0.key == key }) {
             queue[i].bytes = bytes; queue[i].label = label
             if let waiter { queue[i].waiters.append(waiter) }

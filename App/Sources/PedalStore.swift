@@ -31,6 +31,8 @@ final class PedalStore {
     /// As the pedal holds it; outside the range the editor knows it has no percentage and shows its raw value.
     var gate = GateReduction(percent: 50)
     var gateReduction: Int? { gate.percent }
+    /// Which preset load the editor is in, and whether one is under way (LiveMath.swift).
+    var loads = PresetLoads()
     var amp: [AmpKnob: Int] = [:]
     var captureVolumeDb = 0.0
     var captureOn = false
@@ -289,7 +291,7 @@ final class PedalStore {
         await transport?.disconnect()
         session = nil; transport = nil
         link = .off
-        state = nil; metadata = nil; library = nil; dirty = false; blocks = [:]; demo = false
+        state = nil; metadata = nil; library = nil; dirty = false; loads.ended(); blocks = [:]; demo = false
         resetLive()
         deviceInfo = nil; deviceSettings = nil; deviceError = nil; captureInfoAnchor = nil; captureInfo = nil
         tempoCommit?.cancel(); presetTempo = nil; tempoUncommitted = false
@@ -354,6 +356,10 @@ final class PedalStore {
         let previous = state
         var st = st
         if keepModels, !presetLoad, let p = previous { for (k, v) in p.fx { st.fx[k]?.modelIdHex = v.modelIdHex } }
+        let scope = loads.scope
+        if presetLoad, !loads.loading { loads.began(expecting: nil) }
+        loads.stateApplied(preset: st.presetIndex)
+        if loads.scope != scope { live.gestures.reset() }   // a knob held for the old preset must not be put on this one
         let held = heldValues()
         state = st
         dirty = st.dirty
@@ -425,7 +431,7 @@ final class PedalStore {
         case .metadata(let m): metadata = m
         case .state(let s): await applyState(s, presetLoad: false)
         case .dirty(let d): applyDirtyReport(d)
-        case .presetChangedOnDevice(let i, let slots): append("Preset changed on the pedal: \(i + 1)"); abandonTempo(); livePresetChangedOnDevice(); state?.footswitch = slots; endAuditionsAfterPedalPresetChange()
+        case .presetChangedOnDevice(let i, let slots): append("Preset changed on the pedal: \(i + 1)"); abandonTempo(); livePresetChangedOnDevice(); pedalChangedPreset(to: i); state?.footswitch = slots; endAuditionsAfterPedalPresetChange()
         case .library(let l): library = l
         case .fxParams(let slot, let floats):
             guard var b = blocks[slot], b.model != nil, b.unknownId == nil else { return }
@@ -469,9 +475,16 @@ final class PedalStore {
         abandonTempo()   // pending tempo writes belong to the old preset
         return Task {
             guard await stopAnyAudition("the preset switch") else { return false }
+            loads.began(expecting: index); defer { loads.ended() }
             do { let st = try await session.selectPreset(index: index); await applyState(st, presetLoad: true); return true }
-            catch { append("Preset change failed: \(error)"); return false }
+            catch { append("Preset change failed: \(error)"); requestState(); return false }
         }
+    }
+    /// A footswitch (or MIDI) loaded another preset: the session asks for its state. If that answer is lost, ask again.
+    private func pedalChangedPreset(to index: Int) {
+        loads.began(expecting: index)
+        let scope = loads.scope
+        Task { try? await Task.sleep(for: .seconds(1)); if loads.loading, loads.scope == scope { await refreshState() } }
     }
     /// An assignment waiting on the "save changes?" prompt (the pedal drops unsaved edits on an assignment).
     struct PendingAssignment: Equatable { var slot: FootswitchSlot; var index: Int }
@@ -501,6 +514,7 @@ final class PedalStore {
         guard let session else { return false }
         guard await stopAnyAudition("the footswitch assignment") else { return false }
         abandonTempo()   // the pedal reloads the preset
+        loads.began(expecting: nil); defer { loads.ended() }
         do {
             let st = try await session.assignFootswitch(slot: slot, presetIndex: index)
             await applyState(st, presetLoad: true)
@@ -522,6 +536,7 @@ final class PedalStore {
         guard await stopAnyAudition("Discard") else { return false }
         abandonTempo()
         let index = presetIndex
+        loads.began(expecting: index); defer { loads.ended() }
         do {
             let st = try await session.selectPreset(index: index)
             await applyState(st, presetLoad: true)
@@ -833,7 +848,7 @@ final class PedalStore {
     /// On/off works for an unknown effect too (the enable write doesn't depend on the model); only known models get
     /// their parameters re-read.
     func setFX(_ slot: Slot, on: Bool) {
-        guard let session, var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
+        guard let session, !loads.loading, var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
         b.on = on; blocks[slot] = b
         noteBypassClick(slot, on: on)
         let known = b.model != nil
@@ -847,7 +862,7 @@ final class PedalStore {
     /// `readBack`: read its values once it is in (when the slot is on); an assistant's apply_tone reads them itself
     /// after its parameter and on/off writes (review #3).
     func setFXModel(_ slot: Slot, _ model: ModelDef?, readBack: Bool = true) {
-        guard let session, var b = blocks[slot] else { return }
+        guard let session, !loads.loading, var b = blocks[slot] else { return }
         if let model {
             b.choose(model, preset: presetIndex); blocks[slot] = b
             live.edits.began()
@@ -1045,6 +1060,7 @@ final class PedalStore {
         let origin = st.presetIndex
         var caps: [Int: [Int]] = [:], cabs: [Int: [Int]] = [:]
         scanning = 0
+        loads.began(expecting: origin); defer { loads.ended() }
         var complete = true
         for i in 0..<presetNames.count where !presetNames[i].isEmpty {
             do {
