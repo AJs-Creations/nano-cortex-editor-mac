@@ -15,6 +15,12 @@ final class TestLink: KitConnector, @unchecked Sendable {
     var before: (@Sendable (Int, [UInt8]) async -> Void)?
     /// Packet n: the link drops, or the write never comes back.
     var cutAt: Int?, hangAt: Int?
+    /// The pedal still gets the packet the link drops at.
+    var cutAfter = false
+    /// After the cut no connection succeeds until `backInReach()`.
+    var staysAway = false
+    private var away = false
+    func backInReach() { lock.withLock { away = false; staysAway = false } }
 
     init(_ pedals: FakePedal..., ids: [String] = ["LINK-A"]) { self.pedals = pedals; self.ids = ids }
     var packets: [[UInt8]] { lock.withLock { _packets } }
@@ -24,6 +30,8 @@ final class TestLink: KitConnector, @unchecked Sendable {
     var restrictedTo: [String?] { lock.withLock { _asked } }
 
     func connect(only: String?) async throws -> (transport: any NanoTransport, link: String) {
+        if lock.withLock({ away }) { throw TransportError.notConnected }
+        for p in pedals { while await p.repliesInFlight > 0 { await Task.yield() } }   // what the last link missed stays missed
         let n = lock.withLock { () -> Int in _asked.append(only); defer { _connections += 1 }; return _connections }
         let wire = OneLink(Inner(self, pedals[min(n, pedals.count - 1)]))
         return (wire, ids[min(n, ids.count - 1)])
@@ -35,7 +43,11 @@ final class TestLink: KitConnector, @unchecked Sendable {
             let n = owner.lock.withLock { () -> Int in owner._packets.append(bytes); return owner._packets.count }
             await owner.before?(n, bytes)
             if n == owner.hangAt { try await Task.sleep(for: .seconds(3600)) }
-            if n == owner.cutAt { throw TransportError.notConnected }
+            if n == owner.cutAt {
+                owner.lock.withLock { if owner.staysAway { owner.away = true } }
+                if owner.cutAfter { try? await pedal.write(bytes) }
+                throw TransportError.notConnected
+            }
             try await pedal.write(bytes)
         }
         func disconnect() async {}
@@ -83,7 +95,61 @@ final class Lines: @unchecked Sendable {
 struct Bench {
     let pedal: FakePedal, root = FileManager.default.temporaryDirectory.appendingPathComponent("kit-tests-\(UUID().uuidString)"), lines = Lines()
     static func state() -> DemoState { var s = DemoState.demo(); s.deviceId = "0123abcd"; return s }
-    init(_ s: DemoState = Bench.state()) async { pedal = FakePedal(state: s); await pedal.setReplyDelay(0) }
+    /// `sounds`: every preset keeps a sound of its own, as a writing test needs it.
+    init(_ s: DemoState = Bench.state(), sounds: Bool = false) async { pedal = FakePedal(state: s, remembersPresets: sounds); await pedal.setReplyDelay(0) }
     func clean() { try? FileManager.default.removeItem(at: root) }
     func look(_ link: TestLink) async throws -> LookResult { try await Look(link, RunFolder(root), show: { [lines] in lines.add($0) }).run() }
+}
+
+/// Answers like an operator who agrees, and does on the pedal what the instructions ask for.
+final class Script: KitOperator, @unchecked Sendable {
+    let pedal: FakePedal
+    private let lock = NSLock()
+    private var _asked: [String] = [], percent = 0
+    let said = Lines()
+    var asked: [String] { lock.withLock { _asked } }
+    /// Questions containing one of these are answered no.
+    var refuse: [String] = []
+    /// Runs before an instruction is followed or a question answered.
+    var also: (@Sendable (String) async -> Void)?
+    init(_ p: FakePedal) { pedal = p }
+
+    private func hear(_ q: String) async { lock.withLock { _asked.append(q) }; await also?(q) }
+    func say(_ text: String) { said.add(text) }
+    func confirm(_ q: String) async -> Bool { await hear(q); return !refuse.contains { q.contains($0) } }
+    func ask(_ q: String) async -> String { await hear(q); return q.contains("percentage") ? "\(lock.withLock { percent })" : q.contains("y/n") ? "y" : "" }
+    func wait(_ text: String) async {
+        await hear(text)
+        if text.contains("all the way DOWN (0 %)") { await pedal.turnOnPedal(.gateReduction, raw: 108) }
+        if text.contains("turn AMOUNT all the way UP") { await pedal.turnOnPedal(.gateReduction, raw: 208) }
+        if let r = text.range(of: "Set the Input Gate to ") {
+            let p = Int(text[r.upperBound...].prefix { $0.isNumber }) ?? 0
+            lock.withLock { percent = p }
+            await pedal.mutate { $0.gateReduction = p * 255 / 100 - 108; $0.dirty = true }   // an imaginary app scale: raw = 2.55 × percent
+        }
+    }
+}
+
+extension Bench {
+    /// A bench after a read-only session that passed.
+    static func ready(_ s: DemoState = Bench.state()) async throws -> Bench {
+        let b = await Bench(s, sounds: true), r = try await b.look(TestLink(b.pedal))
+        if !r.passed { throw KitError.stopped(b.lines.text) }
+        return b
+    }
+    func build() throws -> String { try RunFolder(root).runs().compactMap { try $0.record().pedal?.build }.first ?? "" }
+    func run(_ test: String, _ link: TestLink, _ person: Script, _ interrupt: Interrupt = Interrupt(), presets: [Int]? = nil) async throws -> TrialResult {
+        let build = try build()
+        return try await Trial(link, RunFolder(root), person, interrupt, reviewed: [build], presets: presets, pace: 0, scan: 4).run(HardwareTest.find(test)!)
+    }
+    func restore(_ link: TestLink, _ person: Script) async throws -> TrialResult? { try await Trial(link, RunFolder(root), person, pace: 0).restore() }
+    func open() throws -> Bool { try RunFolder(root).runs().contains { try $0.record().isOpen } }
+
+    /// Everything on the pedal a run must leave alone.
+    struct Image: Equatable { var presets: [[UInt8]], names: [String], active: Int, dirty: Bool, muteInput: Bool, muteOutputs: Bool, feet: Footswitches, captures: [String], irs: [String], mic: String, position: Int, led: Int, usb: Float, users: [String] }
+    func image() async -> Image {
+        let s = await pedal.state
+        return Image(presets: await pedal.storedPresets(), names: s.presetNames, active: s.presetIndex, dirty: s.dirty, muteInput: s.muteInput, muteOutputs: s.muteOutputs, feet: s.footswitch,
+                     captures: s.captureNames, irs: s.irNames, mic: s.cabMic, position: s.cabPosition, led: s.ledBrightness, usb: s.usbVolumeDb, users: s.userIRs)
+    }
 }

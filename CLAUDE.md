@@ -143,9 +143,14 @@ A hidden instance has no window (SwiftUI waits for activation); the dev remote s
 
 ## Pedal test kit
 `docs/PEDAL-TEST-KIT.md`: `nano-pedal-kit` (target of its own, `PedalKit/main.swift`, logic in
-`NanoCore/Sources/PedalTestKit/`) reads a pedal and checks its answers. Never shipped, never linked by the app.
-- **Never run it against a pedal without Anup's go-ahead**; `look --dry-run` is free. Its run folders are private (never commit).
-- It can send only what `KitMessage.swift` lists, and all of that reads. A new message needs a case there and a test.
+`NanoCore/Sources/PedalTestKit/`): a read-only session (`look`) and tests that write (`run`, `restore`). Never shipped,
+never linked by the app.
+- **Never run it against a pedal without Anup's go-ahead**; `--dry-run` is free. Its run folders are private (never commit).
+- Writing tests are locked until a firmware build is in `Reviewed.builds` (`Trial.swift`). Add one only after a read-only
+  session's answers have been reviewed, never to get a test running.
+- It can send only what `KitMessage.swift` lists, under the rules in `LastCheck.swift`. A new message needs a case in both and
+  a test; nothing the kit can't put back gets one.
+- After a change to it run `KIT_EVERY_CUT=1 swift test --package-path NanoCore --filter TrialTests` (about half an hour).
 - `FakePedal(remembersPresets: true)` keeps a sound per preset; the demo leaves it off.
 
 ## AI assistants (MCP)

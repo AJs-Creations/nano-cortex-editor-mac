@@ -1,6 +1,6 @@
 // The read-only session: what the pedal says about itself, read twice, saved and checked. It answers test 7 of the
 // preset-format analysis (the capture hash) and shows where a real pedal's answers differ from what the fake pedal, and
-// so every test of this kit, assumes. Nothing it sends changes anything (KitMessage.swift).
+// so every test of this kit, assumes. Nothing it sends changes anything (LastCheck.swift).
 
 import Foundation
 import NanoCore
@@ -38,7 +38,7 @@ public actor Look {
         say("Folder: \(run.folder.path)")
         var stopped: KitError?
         do {
-            let wire = try await Wire.open(connector, expecting: nil, log: log)
+            let wire = try await Wire.open(connector, expecting: nil, check: LastCheck(mayWrite: false), log: log)
             do { try await look(wire, run, &record) } catch { stopped = error as? KitError ?? .stopped("\(error)") }
             await wire.close()
         } catch { stopped = error as? KitError ?? .stopped("\(error)") }
@@ -124,7 +124,7 @@ public actor Look {
     /// Writes the form of every answer (which fields, of what kind, how many; no names, ids or values) next to the form
     /// the fake pedal gives it, for the review that has to come before any writing test. Free of personal data.
     private func shapes(_ s: Snapshot, _ run: Run) async throws {
-        let fake = try await Self.read(Wire.open(FakeConnector(), expecting: nil, log: PacketLog(url: nil)))
+        let fake = try await Self.read(Wire.open(FakeConnector(), expecting: nil, check: LastCheck(mayWrite: false), log: PacketLog(url: nil)))
         var lines = ["The form of the pedal's answers against the fake pedal's. Field numbers, kinds and counts only: no names, ids or values.", "Firmware \(s.pedal.build)"]
         for (what, real, made) in [("lists", s.lists, fake.lists), ("settings", s.settings, fake.settings), ("state", s.preset.state, fake.preset.state),
                                    ("cab", s.preset.cab, fake.preset.cab), ("expression", s.preset.expression, fake.preset.expression)] {
@@ -167,9 +167,9 @@ enum Shape {
     }
 }
 
-/// The made-up pedal of the dry run.
+/// The made-up pedal of the dry run; one for the read-only session and the writing test after it.
 public struct FakeConnector: KitConnector {
     let pedal: FakePedal
-    public init(_ pedal: FakePedal = FakePedal()) { self.pedal = pedal }
+    public init(_ pedal: FakePedal = FakePedal(remembersPresets: true)) { self.pedal = pedal }
     public func connect(only: String?) async throws -> (transport: any NanoTransport, link: String) { (OneLink(pedal), "FAKE") }
 }

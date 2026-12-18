@@ -74,10 +74,10 @@ public final class OneLink: NanoTransport, @unchecked Sendable {
 }
 
 actor Wire {
-    private let transport: any NanoTransport, log: PacketLog
+    private let transport: any NanoTransport, check: LastCheck, log: PacketLog
     private var reader: Task<Void, Never>?
     private var fault: KitError?
-    private var waiting: (number: Int, reply: UInt32, answer: CheckedContinuation<[UInt8], Error>)?
+    private var waiting: (number: Int, reply: UInt32?, answer: CheckedContinuation<[UInt8], Error>)?
     private var number = 0
     /// Who answered on this connection.
     private(set) var pedal: PedalIdentity!
@@ -87,17 +87,18 @@ actor Wire {
     private(set) var slowest: (text: String, ms: Double) = ("", 0)
 
     /// Connects and asks the pedal who it is. `expecting`: the run's pedal; another one is let go at once.
-    static func open(_ connector: any KitConnector, expecting: PedalIdentity?, log: PacketLog) async throws -> Wire {
+    static func open(_ connector: any KitConnector, expecting: PedalIdentity?, check: LastCheck, log: PacketLog) async throws -> Wire {
         let (transport, link): (any NanoTransport, String)
         do { (transport, link) = try await connector.connect(only: expecting?.link) }
         catch let e as KitError { throw e }
         catch { throw KitError.stopped("Could not connect: \(error)") }
         log.note("connected")
-        let wire = Wire(transport, log)
+        check.forget()
+        let wire = Wire(transport, check, log)
         do { try await wire.start(link, expecting) } catch { await wire.close(); throw error }
         return wire
     }
-    private init(_ t: any NanoTransport, _ l: PacketLog) { transport = t; log = l }
+    private init(_ t: any NanoTransport, _ c: LastCheck, _ l: PacketLog) { transport = t; check = c; log = l }
 
     private func start(_ link: String, _ expecting: PedalIdentity?) async throws {
         let packets = transport.subscribe()
@@ -121,7 +122,17 @@ actor Wire {
         log.note("disconnected by the kit")
     }
 
-    /// Asks and returns the body of the answer. The time limit covers the sending too.
+    /// Controls the kit has set, as the pedal may repeat them back.
+    private var sent: [[UInt64]] = []
+    /// The operator is turning controls on the pedal right now.
+    private var handsOn = false
+    func setHandsOn(_ on: Bool) { handsOn = on }
+    /// nil while the connection is good.
+    var broken: KitError? { fault }
+
+    /// Asks and returns the body of the answer (empty for a message the pedal doesn't answer: it has been sent then). The
+    /// time limit covers the sending too.
+    @discardableResult
     func ask(_ message: KitMessage) async throws -> [UInt8] {
         if let fault { throw fault }
         guard waiting == nil else { throw KitError.refused("two questions at once") }
@@ -130,7 +141,7 @@ actor Wire {
         let body: [UInt8] = try await withCheckedThrowingContinuation { c in
             waiting = (n, message.reply, c)
             Task {
-                do { try await send(message) } catch { end(n, error as? KitError ?? .linkLost) }
+                do { try await send(message); if message.reply == nil { done(n) } } catch { end(n, error as? KitError ?? .linkLost) }
             }
             Task {
                 try? await Task.sleep(for: .seconds(message.patience))
@@ -145,14 +156,22 @@ actor Wire {
     /// The only place a packet leaves the kit.
     private func send(_ message: KitMessage) async throws {
         let packet = message.bytes
-        if let why = LastCheck.refusal(packet) { log.refused(packet, "\(message.text): \(why)"); throw KitError.refused("\(message.text): \(why)") }
+        if let why = check.refusal(packet) { log.refused(packet, "\(message.text): \(why)"); throw KitError.refused("\(message.text): \(why)") }
         log.tx(packet, message.text)
+        if !message.isRead, message.reply == nil { sent.append(Self.control(Frame.type(of: packet) ?? 0, Frame.body(of: packet) ?? [])); if sent.count > 64 { sent.removeFirst() } }
         do { try await transport.write(packet) } catch { log.note("the write failed: \(error)"); throw KitError.linkLost }
     }
 
+    private static func control(_ type: UInt32, _ body: [UInt8]) -> [UInt64] { let f = ProtoFields.parse(body); return [UInt64(type), f.int(3) ?? 0, f.int(4) ?? 0] }
+    private func done(_ n: Int) { if let w = waiting, w.number == n { waiting = nil; w.answer.resume(returning: []) } }
+
     private func heard(_ type: UInt32, _ body: [UInt8]) {
+        check.heard(type, body)
         if let w = waiting, w.reply == type { waiting = nil; w.answer.resume(returning: body); return }
         if Incoming.replies.contains(type) { end(.unexpected("the pedal sent \"\(Incoming.name(type))\", which nobody asked for")) }
+        else if handsOn, type != 29 { notices[type, default: 0] += 1 }
+        else if check.changing, Incoming.follows.contains(type), type != 31 || ProtoFields.parse(body).int(3) == nil { notices[type, default: 0] += 1 }   // follows the kit's own loads and edits
+        else if check.changing, sent.contains(Self.control(type, body)) { notices[type, default: 0] += 1 }
         else if Incoming.changes.contains(type) { end(.unexpected("something was changed on the pedal (\(Incoming.name(type)))")) }
         else { notices[type, default: 0] += 1 }
     }

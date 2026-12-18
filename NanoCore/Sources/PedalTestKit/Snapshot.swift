@@ -12,8 +12,15 @@ public struct PresetState: Codable, Equatable, Sendable {
     public var cab: String?
     /// Type 61.
     public var expression: String
+    /// Effect slot → type 138, for the effects that are on. Only a writing test reads them; the ones that are off can't be
+    /// read at all. nil: not asked for (a read-only session).
+    public var effects: [String: String]?
 
     public var dump: StateDump { StateDump.parse(Hex.bytes(state)) }
+
+    func values(_ slot: Slot) -> [Float]? { effects?[slot.rawValue].map { FXParams.parse(body: Hex.bytes($0)) } }
+    /// What an empty preset plays: no capture, no cab, no effect that is on.
+    var isSilent: Bool { let d = dump; return !d.captureOn && !d.cabOn && !d.fx.values.contains { $0.on && ($0.modelIdHex ?? "00") != "00" } }
 
     /// What is missing or can't be read in full.
     var gaps: [String] {
@@ -26,6 +33,15 @@ public struct PresetState: Codable, Equatable, Sendable {
         if d.cabOn, !d.cabFromLibrary {
             let tone = cab.flatMap { ProtoFields.whole(Hex.bytes($0)) }?.message(8)
             if tone == nil { out.append("the cab's settings are missing") }
+        }
+        if let effects {
+            for slot in Slot.allCases {
+                guard let fx = d.fx[slot.rawValue], fx.on, let id = fx.modelIdHex, id != "00" else { continue }
+                guard let body = effects[slot.rawValue].map(Hex.bytes), ProtoFields.whole(body) != nil else { out.append("\(slot.title) is on and its values are missing"); continue }
+                let count = FXParams.parse(body: body).count, model = Models.byId(id, in: slot.rawValue)
+                if let model, count != model.params.count { out.append("\(slot.title) (\(model.name)) has \(count) values instead of \(model.params.count)") }
+                if model == nil { out.append("\(slot.title) holds an effect the kit doesn't know (\(id))") }
+            }
         }
         if ProtoFields.whole(Hex.bytes(expression))?.int(1) != 1 { out.append("the expression assignments are missing") }
         return out
@@ -45,6 +61,13 @@ public struct Snapshot: Codable, Equatable, Sendable {
 
     public var activePreset: Int { preset.dump.presetIndex }
     public var muted: Bool { DeviceSettings.parse(Hex.bytes(settings)).muteOutputs }
+    public var footswitches: Footswitches { preset.dump.footswitch }
+    /// The list entry of a preset nobody has saved to, as recorded from a pedal: no name, an empty author, nothing else.
+    static let emptyRecord: [UInt8] = ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, "")).build()
+    /// Presets that are certainly empty by their entry, not loaded and on no footswitch.
+    var freePresets: [Int] {
+        records(18).enumerated().filter { $0.element == Self.emptyRecord }.map(\.offset).filter { i in i != activePreset && !FootswitchSlot.allCases.contains { footswitches[$0] == i } }
+    }
     func records(_ field: Int) -> [[UInt8]] { ProtoFields.parse(Hex.bytes(lists))[field].compactMap(\.bytes) }
     public var presetNames: [String] { records(18).map { ProtoFields.parse($0).string(1) ?? "" } }
 
@@ -91,22 +114,44 @@ public enum Compare {
         }
     }
     /// Every field of two answers that differs; repeated fields are compared place by place.
-    static func messages(_ a: String?, _ b: String?, _ what: String, names: [Int: String] = [:]) -> [Difference] {
+    static func messages(_ a: String?, _ b: String?, _ what: String, names: [Int: String] = [:], ignoring: Set<Int> = []) -> [Difference] {
         if a == b { return [] }
         let x = ProtoFields.parse(Hex.bytes(a ?? "")), y = ProtoFields.parse(Hex.bytes(b ?? ""))
-        let out = Set(x.fields.keys).union(y.fields.keys).sorted().flatMap { n in
+        let out = Set(x.fields.keys).union(y.fields.keys).subtracting(ignoring).sorted().flatMap { n in
             (0..<max(x[n].count, y[n].count)).compactMap { i -> Difference? in
                 let p = i < x[n].count ? x[n][i] : nil, q = i < y[n].count ? y[n][i] : nil
                 if p == q { return nil }
                 return Difference(what: "\(what), \(lists[n].map { "\($0) \(i + 1)" } ?? names[n] ?? "field \(n)")", before: text(p), after: text(q))
             }
         }
-        return out.isEmpty ? [Difference(what: what, before: a ?? "not read", after: b ?? "not read")] : out   // the same fields in another form
+        return out.isEmpty && ignoring.isEmpty ? [Difference(what: what, before: a ?? "not read", after: b ?? "not read")] : out   // the same fields in another form
     }
     public static func all(_ a: Snapshot, _ b: Snapshot) -> [Difference] {
         var out = a.pedal == b.pedal ? [] : [Difference(what: "the pedal", before: "\(a.pedal.serial) on \(a.pedal.build)", after: "\(b.pedal.serial) on \(b.pedal.build)")]
         out += messages(a.lists, b.lists, "lists", names: stateNames) + messages(a.settings, b.settings, "settings", names: settingNames)
-        out += messages(a.preset.state, b.preset.state, "loaded preset", names: stateNames)
-        return out + messages(a.preset.cab, b.preset.cab, "cab settings") + messages(a.preset.expression, b.preset.expression, "expression assignments")
+        return out + presets(a.preset, b.preset, "loaded preset")
     }
+    /// Where a preset sits, not what it holds: its number and the footswitches.
+    static let place: Set<Int> = [13, 14, 15, 38, 39, 40]
+    static func presets(_ a: PresetState, _ b: PresetState, _ what: String, ignoring: Set<Int> = []) -> [Difference] {
+        var out = messages(a.state, b.state, what, names: stateNames, ignoring: ignoring)
+        for slot in Slot.allCases {
+            let x = a.values(slot), y = b.values(slot)
+            let model = Models.byId(b.dump.fx[slot.rawValue]?.modelIdHex ?? "", in: slot.rawValue)
+            for i in 0..<max(x?.count ?? 0, y?.count ?? 0) {
+                let p = x.flatMap { i < $0.count ? $0[i] : nil }, q = y.flatMap { i < $0.count ? $0[i] : nil }
+                if p != q { out.append(Difference(what: "\(what), \(slot.title) \(model?.param(wire: i)?.def.name ?? "value \(i)")", before: p.map { "\($0)" } ?? "not read", after: q.map { "\($0)" } ?? "not read")) }
+            }
+        }
+        return out + messages(a.cab, b.cab, what + ", cab settings") + messages(a.expression, b.expression, what + ", expression assignments")
+    }
+    /// The lists and settings only: what can be compared before anything is loaded. `except`: presets the kit has used.
+    static func lists(_ a: Snapshot, _ b: Snapshot, except ours: Set<Int>) -> [Difference] {
+        lists.sorted { $0.key < $1.key }.flatMap { field, what -> [Difference] in
+            let x = a.records(field), y = b.records(field)
+            return (0..<max(x.count, y.count)).filter { !(field == 18 && ours.contains($0)) && (x.indices.contains($0) ? x[$0] : []) != (y.indices.contains($0) ? y[$0] : []) }
+                .map { Difference(what: "\(what) \($0 + 1)", before: entry(x, $0, field), after: entry(y, $0, field)) }
+        }
+    }
+    private static func entry(_ r: [[UInt8]], _ i: Int, _ field: Int) -> String { r.indices.contains(i) ? ProtoFields.parse(r[i]).string(field == 17 ? 2 : 1).map { "\"\($0)\"" } ?? "empty" : "missing" }
 }

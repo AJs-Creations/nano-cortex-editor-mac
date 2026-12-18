@@ -37,7 +37,7 @@ final class LookTests: XCTestCase {
     // MARK: the last check
 
     func testOnlyTheListedReadsPassTheLastCheck() {
-        for packet in Self.reads { XCTAssertNil(LastCheck.refusal(packet)); XCTAssertEqual(KitMessage(packet)?.bytes, packet) }
+        for packet in Self.reads { XCTAssertNil(LastCheck(mayWrite: false).refusal(packet)); XCTAssertEqual(KitMessage(packet)?.bytes, packet) }
         let others: [(String, [UInt8])] = [
             ("mute", Writes.monitoring(.outputs, on: true)), ("unmute", Writes.monitoring(.outputs, on: false)), ("load", Messages.presetChange(index: 3)), ("acknowledge a load", Messages.presetChangeAck),
             ("save", Writes.save(index: 62, name: "X")), ("empty", Writes.deletePreset(index: 62)), ("rename", Messages.renamePreset(index: 62, name: "X")), ("move", PresetMove.frame(from: 62, to: 3)),
@@ -47,22 +47,22 @@ final class LookTests: XCTestCase {
             ("expression", Writes.expressionSave(index: 62, ExpressionAssignments())), ("load a capture", Writes.loadLibraryCapture(slot: 1, factory: true, index: 0, name: "x")), ("load a cab", Writes.loadLibraryCab(slot: 1, factory: true, index: 0, name: "x")),
             ("LED and USB volume", Writes.deviceSettings(brightness: 10, usbVolumeDb: 0)), ("tempo", Writes.tempo(bpm: 120, live: true)), ("tuner", Messages.tunerMode(on: true)), ("part of an upload", [0xF2, 0x41] + [UInt8](repeating: 0, count: 242)),
         ]
-        for (what, packet) in others { XCTAssertNotNil(LastCheck.refusal(packet), what) }
+        for (what, packet) in others { XCTAssertNotNil(LastCheck(mayWrite: false).refusal(packet), what) }
         // No type, whatever its body, gets through unless it is one of the reads.
         for type in UInt32(0)...300 { for body in [[], [0x08, 0x03], [0x08, 0x02, 0x18, 0x3E], [0x18, 0x01]] as [[UInt8]] {
             let packet = Frame.single(body: body, type: type)
-            XCTAssertEqual(LastCheck.refusal(packet) == nil, Self.reads.contains(packet), "type \(type)")
+            XCTAssertEqual(LastCheck(mayWrite: false).refusal(packet) == nil, Self.reads.contains(packet), "type \(type)")
         } }
     }
     /// The review's packet: a delete by its length, a settings read by its last bytes. And every way to bend a read.
     func testAPacketThatCanBeReadTwoWaysIsRefused() {
-        XCTAssertNotNil(LastCheck.refusal([0x08, 0xC0, 0x08, 0x02, 0x18, 0x3E, 0x32, 0, 0, 0, 0x41, 0, 0, 0]))
+        XCTAssertNotNil(LastCheck(mayWrite: false).refusal([0x08, 0xC0, 0x08, 0x02, 0x18, 0x3E, 0x32, 0, 0, 0, 0x41, 0, 0, 0]))
         for good in [Writes.settingsRequest, Writes.stateRequest, Writes.expressionRead(index: 62), Writes.keepAlive, Writes.captureDetails(slot: 25)] {
             let body = Frame.body(of: good)!, type = Frame.type(of: good)!
             var bent = [good + [0], good + good, Array(good.dropLast()), Array(good.dropFirst()),
                         Frame.single(body: body + [0x20, 0x01], type: type), Frame.single(body: body + [0x80], type: type), Frame.single(body: body + body, type: type), Frame.single(body: [0x08, 0x83, 0x00] + body.dropFirst(2), type: type)]
             for i in good.indices { for bit in 0..<8 { var p = good; p[i] ^= 1 << bit; if !Self.reads.contains(p) { bent.append(p) } } }
-            for p in bent { XCTAssertNotNil(LastCheck.refusal(p), Hex.text(p)) }
+            for p in bent { XCTAssertNotNil(LastCheck(mayWrite: false).refusal(p), Hex.text(p)) }
         }
         XCTAssertNil(Frame.type(of: Writes.settingsRequest + [0]), "NanoCore's own reading ends where the length says")
     }
@@ -115,11 +115,11 @@ final class LookTests: XCTestCase {
     }
     func testAnotherPedalIsLetGoBeforeAnythingIsAsked() async throws {
         let b = await Bench(); defer { b.clean() }
-        let log = try PacketLog(url: nil), mine = try await Wire.open(TestLink(b.pedal), expecting: nil, log: log).pedal!
+        let log = try PacketLog(url: nil), mine = try await Wire.open(TestLink(b.pedal), expecting: nil, check: LastCheck(mayWrite: false), log: log).pedal!
         for what in ["serial", "firmware", "device"] {
             var s = Bench.state(); if what == "serial" { s.serial = "OTHER" }; if what == "firmware" { s.firmware = "9.9.9" }
             let other = await Bench(s), link = TestLink(other.pedal, ids: [what == "device" ? "LINK-B" : "LINK-A"])
-            do { _ = try await Wire.open(link, expecting: mine, log: log); XCTFail(what) } catch { XCTAssertEqual(error as? KitError, .anotherPedal, what) }
+            do { _ = try await Wire.open(link, expecting: mine, check: LastCheck(mayWrite: false), log: log); XCTFail(what) } catch { XCTAssertEqual(error as? KitError, .anotherPedal, what) }
             XCTAssertEqual(link.types, [91], what); XCTAssertEqual(link.restrictedTo, ["LINK-A"])
         }
     }

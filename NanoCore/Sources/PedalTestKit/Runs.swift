@@ -1,7 +1,9 @@
 // Where runs are kept: one folder each, with run.json, snapshot.json, packets.log, report.txt and shapes.txt. One run at
 // a time, and none while anything in the folder is missing or damaged.
 
+import CryptoKit
 import Foundation
+import NanoCore
 
 public struct RunRecord: Codable, Equatable, Sendable {
     /// Part of the folder's name, so a record can't end up in another run's folder.
@@ -13,6 +15,25 @@ public struct RunRecord: Codable, Equatable, Sendable {
     public var finished = false
     /// Everything it looked for was there: a writing test may build on it.
     public var passed = false
+    /// nil: the run has changed nothing.
+    public var changes: Changes?
+    /// The pedal may not be as it was before this run.
+    public var isOpen: Bool { changes != nil && !finished }
+    static func name(_ id: String, _ preset: Int) -> String { "KIT \(id) \(preset + 1)" }
+}
+
+/// What a writing test may have left on the pedal. It is in the record before the first message that changes anything.
+public struct Changes: Codable, Equatable, Sendable {
+    /// The digest of snapshot.json as it was written, so it can't be swapped or cut.
+    public var before: String
+    /// The same for presets.json, once it is there. Without it no preset has been edited.
+    public var presets: String?
+    /// Test preset → the name this run saves it under. No other run uses that name.
+    public var names: [Int: String]
+    /// Set before the first save into a preset.
+    public var saved: Set<Int> = []
+    /// Set before expression assignments are written while that preset is loaded.
+    public var assigned: Set<Int> = []
 }
 
 /// The folder that holds the runs, locked for as long as this object lives.
@@ -37,14 +58,14 @@ public final class RunFolder: @unchecked Sendable {
         let names = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { !$0.hasPrefix(".") }.sorted(by: >)
         return try names.map { name in
             let run = Run(folder: root.appendingPathComponent(name))
-            guard let r = try? run.record(), name.hasSuffix("-" + r.id) else { throw KitError.stopped("\(name) in \(root.path) is not a whole run: something is missing or damaged. Nothing was started. Look at it, and move it away if it is not needed.") }
+            guard let r = try? run.record(), name.hasSuffix("-" + r.id), (try? run.verify(r)) != nil else { throw KitError.stopped("\(name) in \(root.path) is not a whole run: something is missing or damaged. Nothing was started. Look at it, and move it away if it is not needed.") }
             return run
         }
     }
     /// A new run. Its folder appears under its name only once the record is in it.
     public func create(_ what: String, now: Date = Date()) throws -> Run {
         _ = try runs()
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd-HHmmss"
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd-HHmmss-SSS"   // in order, whatever the clock on the wall does
         let id = String(UUID().uuidString.prefix(8)), name = "\(f.string(from: now))-\(what)-\(id)", draft = root.appendingPathComponent("." + name)
         try FileManager.default.createDirectory(at: draft, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try Run(folder: draft).save(RunRecord(id: id, what: what, startedAt: now.formatted(.iso8601)))
@@ -61,6 +82,24 @@ public struct Run: Sendable {
     public func snapshot() throws -> Snapshot { try read("snapshot.json") }
     public func save(_ r: RunRecord) throws { try write(r, "run.json") }
     public func save(_ s: Snapshot) throws { try write(s, "snapshot.json") }
+    /// The presets a writing test may use, as they were.
+    func presets() throws -> [Int: PresetState] { try read("presets.json") }
+    func save(_ p: [Int: PresetState]) throws { try write(p, "presets.json") }
+    func digest(_ name: String) throws -> String { SHA256.hash(data: try Data(contentsOf: url(name))).map { String(format: "%02x", $0) }.joined() }
+
+    /// Throws unless everything the record speaks of is there, whole, and fits together.
+    func verify(_ r: RunRecord) throws {
+        func need(_ ok: Bool) throws { if !ok { throw KitError.stopped("The files of this run don't fit together.") } }
+        if r.passed { try need(try snapshot().gaps.isEmpty && r.pedal != nil) }
+        guard let c = r.changes else { return }
+        let before = try snapshot()
+        try need(try digest("snapshot.json") == c.before && before.gaps.isEmpty && before.pedal == r.pedal)
+        try need(Set(c.names.keys).isSubset(of: before.freePresets) && c.names.allSatisfy { $0.value == RunRecord.name(r.id, $0.key) })
+        guard let d = c.presets else { try need(c.saved.isEmpty && c.assigned.isEmpty); return }
+        let states = try presets()
+        try need(try digest("presets.json") == d && Set(states.keys).isSuperset(of: c.names.keys) && c.saved.isSubset(of: c.names.keys) && c.assigned.isSubset(of: c.saved))
+        for (i, s) in states { try need(s.gaps.isEmpty && s.isSilent && s.dump.presetIndex == i) }
+    }
     public func save(_ lines: [String], as name: String) throws { try write(Data((lines.joined(separator: "\n") + "\n").utf8), name) }
 
     private func read<T: Decodable>(_ name: String) throws -> T { try JSONDecoder().decode(T.self, from: Data(contentsOf: url(name))) }
