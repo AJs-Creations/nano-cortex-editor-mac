@@ -2,7 +2,8 @@ import XCTest
 @testable import NanoCore
 
 /// Live reports (26, 31, 64, 94, 99), monitoring (67 → 68, 66 fields 15/16) and preset moves (143 → 144), byte for byte
-/// against the frames in the Electron edition's INVESTIGATION §11–12 (contributed in its #14) and its UX test.
+/// against the frames in the Electron edition's INVESTIGATION §11–12 (contributed in its #14) and its UX test. Two of them
+/// (99 and the bare 31) were written here with a wrong length byte, corrected when `Frame.message` became strict.
 final class LiveReportsTests: XCTestCase {
     private func hex(_ s: String) -> [UInt8] { s.split(separator: " ").map { UInt8($0, radix: 16)! } }
     /// The body and type of a single-packet frame given as hex.
@@ -45,7 +46,7 @@ final class LiveReportsTests: XCTestCase {
         XCTAssertEqual(frame([0x08, 0x01], 99), .fxParam(.pre1, index: 0, raw: 0))
         w = ProtoWriter().int(1, 1).int(3, 4).float32(5, 17)
         XCTAssertEqual(frame(w.build(), 99), .fxParam(.post3, index: 0, raw: 17))
-        XCTAssertEqual(report("0A C0 08 01 18 01 2D 00 00 88 42 63 00 00 00"), .fxParam(.pre2, index: 0, raw: 68))
+        XCTAssertEqual(report("0D C0 08 01 18 01 2D 00 00 88 42 63 00 00 00"), .fxParam(.pre2, index: 0, raw: 68))
     }
 
     func testFXParameterReportsOutOfRangeAskForARead() {
@@ -64,7 +65,7 @@ final class LiveReportsTests: XCTestCase {
     }
 
     func testBareStateChangeKeepsTheModels() {
-        XCTAssertEqual(report("04 C0 08 01 1F 00 00 00"), .stateChanged(keepModels: true))
+        XCTAssertEqual(report("06 C0 08 01 1F 00 00 00"), .stateChanged(keepModels: true))
         XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09, 0x20, 0x01], 31), .stateChanged(keepModels: true), "the gate's enable slot: read back like Electron")
     }
 

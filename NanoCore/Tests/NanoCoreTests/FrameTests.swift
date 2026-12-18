@@ -30,6 +30,23 @@ final class FrameTests: XCTestCase {
         XCTAssertEqual(done?.body, body)
     }
 
+    /// One reading of a packet: the header's length ends the message, as in `Reassembler`. The first one here is a delete by
+    /// its length and a settings read by its last bytes.
+    func testAPacketWithBytesMissingOrLeftOverIsNoMessage() {
+        for packet in [[0x08, 0xC0, 0x08, 0x02, 0x18, 0x3E, 0x32, 0, 0, 0, 0x41, 0, 0, 0], Writes.settingsRequest + [0], Array(Writes.settingsRequest.dropLast()), [0x06, 0x80, 0x08, 0x03, 0x41, 0, 0, 0]] as [[UInt8]] {
+            XCTAssertNil(Frame.type(of: packet)); XCTAssertNil(Frame.body(of: packet))
+        }
+        let long = Frame.single(body: [UInt8](repeating: 7, count: 300), type: 13)
+        XCTAssertEqual(Frame.type(of: long), 13); XCTAssertEqual(Frame.body(of: long)?.count, 300)
+    }
+    func testWholeRefusesWhatParseReadsPartly() {
+        let good = ProtoWriter().int(1, 3).string(2, "ab").float32(3, 1).build()
+        XCTAssertEqual(ProtoFields.whole(good)?.fields.count, 3)
+        for n in 1..<good.count where ![2, 6].contains(n) { XCTAssertNil(ProtoFields.whole(Array(good.prefix(n))), "\(n) bytes") }
+        XCTAssertNil(ProtoFields.whole([0x12, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]), "a length beyond any message")
+        XCTAssertEqual(ProtoFields.parse(Array(good.prefix(5))).fields.count, 1, "parse keeps what came before")
+    }
+
     /// The preset change the Electron app sent to the real pedal, and the pedal's reply (RecordedFrames.swift).
     func testPresetChangeAgainstPedalRecording() throws {
         XCTAssertEqual(Fixtures.bytes(try XCTUnwrap(Recorded.electronWrites["Preset change 64"])), Messages.presetChange(index: 63))
