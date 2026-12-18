@@ -196,6 +196,9 @@ public actor FakePedal: NanoTransport {
     }
     /// One sound per preset with `remembersPresets`, else empty.
     private var stored: [DemoState] = []
+    /// Whether emptying a preset clears its expression assignments too is not known; here it does unless told otherwise.
+    private var assignmentsOutliveDelete = false
+    public func letAssignmentsOutliveDelete() { assignmentsOutliveDelete = true }
     /// Everything stored per preset, as bytes (state dump, effect values, expression): equal before and after means no
     /// preset changed.
     public func storedPresets() -> [[UInt8]] {
@@ -497,7 +500,7 @@ public actor FakePedal: NanoTransport {
             if i < state.presetNames.count { state.presetNames[i] = "" }
             if stored.indices.contains(i) {
                 stored[i] = state.emptied(); state.presetTempos[i] = nil
-                state.expression[i] = nil; saved.expression[i] = nil
+                if !assignmentsOutliveDelete { state.expression[i] = nil; saved.expression[i] = nil }
             }
             reply(body: ProtoWriter().int(1, 1).build(), type: 31)
             reply(body: ProtoWriter().int(1, 6).int(3, UInt64(i)).int(4, 1).build(), type: 51)

@@ -23,6 +23,15 @@ final class TrialTests: XCTestCase {
             XCTAssertTrue(link.packets.allSatisfy { KitMessage($0) != nil }, test.key)
         }
     }
+    /// If emptying a preset leaves its expression assignments there, they are gone all the same.
+    func testAssignmentsAreTakenBackEvenIfEmptyingDoesNotClearThem() async throws {
+        for test in ["expression", "not-loaded"] {
+            let b = try await Bench.ready(); defer { b.clean() }
+            await b.pedal.letAssignmentsOutliveDelete()
+            let before = await b.image(), r = try await b.run(test, TestLink(b.pedal), Script(b.pedal))
+            XCTAssertEqual(r.differences, [], test); let after = await b.image(); XCTAssertEqual(after, before, test)
+        }
+    }
     func testAMuteThatWasOnStaysOn() async throws {
         var s = Bench.state(); s.muteOutputs = true; s.muteInput = true
         let b = try await Bench.ready(s); defer { b.clean() }
@@ -87,15 +96,15 @@ final class TrialTests: XCTestCase {
     }
     /// An entry without a name that holds a sound all the same.
     func testAPresetThatOnlyLooksEmptyIsNotUsed() async throws {
-        for at in [63, 61] {   // one of the test presets, and one that is only compared with them
+        // At one of the test presets, and at one that is only compared with them; a whole sound, or just another amp gain.
+        for at in [63, 61] { for sound in [1, 60] {
             let b = await Bench(sounds: true); defer { b.clean() }
-            try await b.pedal.write(Writes.amp(.gain, 33)); try await b.pedal.write(Writes.save(index: at, name: ""))
-            try await b.pedal.write(Messages.presetChange(index: 1)); while await b.pedal.repliesInFlight > 0 { await Task.yield() }
+            for p in [Messages.presetChange(index: sound), Writes.amp(.gain, 33), Writes.save(index: at, name: ""), Messages.presetChange(index: 1)] { try await b.pedal.write(p); while await b.pedal.repliesInFlight > 0 { await Task.yield() } }
             let l = try await b.look(TestLink(b.pedal)); XCTAssertTrue(l.passed, b.lines.text)
             let before = await b.image(), link = TestLink(b.pedal), person = Script(b.pedal), r = try await b.run("empty", link, person)
             XCTAssertNotNil(r.stopped, "\(at)"); XCTAssertTrue(r.restored, person.said.text); XCTAssertTrue(link.types.isDisjoint(with: [3, 50, 26, 31, 99, 136]), "\(at)")
             let after = await b.image(); XCTAssertEqual(after, before)
-        }
+        } }
     }
 
     // MARK: in the middle
