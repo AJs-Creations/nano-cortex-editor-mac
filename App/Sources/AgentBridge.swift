@@ -141,13 +141,16 @@ final class AgentBridge {
             if MCPRules.needsPedal(name), !store.connected || (store.state == nil && !needsPreset) { throw MCPRefusal(contract.errors.notConnected) }
             if acts, await userBusy() { throw MCPRefusal(contract.errors.busy) }
             if needsPreset { try await presetRead(acts ? load : nil) }
+            let edits = Self.presetEdits.contains(name), before = edits ? await losses() : .init()
+            #if DEBUG
+            if let callPause { try? await Task.sleep(for: callPause) }
+            #endif
             if acts {
                 if await userBusy() { throw MCPRefusal(contract.errors.busy) }
-                try stillOn(load)
+                try stillOn(load)   // the last thing before the tool: nothing is waited for in between
             }
-            let edits = Self.presetEdits.contains(name), unsent = edits ? await store.session?.unsentEdits ?? 0 : 0
-            let (result, summary) = try await run(name, a, client: client, tool: tool, load: load)
-            if edits { try await allSent(since: unsent, load) }
+            let (result, summary) = try await Session.$forAssistant.withValue(true) { try await run(name, a, client: client, tool: tool, load: load) }
+            if edits { try await allSent(since: before, load) }
             store.append("Assistant: \(summary)")
             outcome = .success(result)
         } catch let r as MCPRefusal {
@@ -175,15 +178,21 @@ final class AgentBridge {
         if let load { try stillOn(load) }
     }
     /// Success is only reported once every write of the call has gone out, to the preset it was made for.
-    private func allSent(since unsent: Int, _ load: Int) async throws {
+    private func allSent(since before: Session.EditLosses, _ load: Int) async throws {
         let out = await until(seconds: 5) { self.store.live.edits.inFlight == 0 }
         try stillOn(load)
-        guard out, let session = store.session, await session.unsentEdits == unsent else {
+        let now = await losses()
+        guard out, store.session != nil, now.unsent == before.unsent else {
             throw MCPRefusal("Not every change reached the pedal. Read the preset again (get_current_preset) and repeat what is missing.")
+        }
+        guard now.replaced == before.replaced else {
+            throw MCPRefusal("The user changed the same setting in the editor before this change went out, so theirs was sent instead. Read the preset again (get_current_preset).")
         }
         try stillOn(load)
     }
+    private func losses() async -> Session.EditLosses { await store.session?.editLosses ?? .init() }
     private func stillOn(_ load: Int) throws {
+        if Task.isCancelled { throw MCPRefusal(Self.tooLate) }   // the tool's time is up: it has been answered, so it changes nothing more
         guard store.loads.load == load, !store.loads.loading else { throw MCPRefusal(errors.busy) }
     }
 
@@ -198,6 +207,35 @@ final class AgentBridge {
         if let session = s.session, await session.streamBusy != nil { return true }
         return false
     }
+
+    /// Answers within `seconds`, whatever `body` is stuck in. It is cancelled then, and ends at its next `stillOn`.
+    private func within<T: Sendable>(_ seconds: Double, _ body: @escaping @MainActor () async throws -> T) async throws -> T {
+        let task = Task { try await body() }
+        return try await withCheckedThrowingContinuation { c in
+            var open: CheckedContinuation<T, Error>? = c
+            let timer = Task {
+                try await Task.sleep(for: .seconds(seconds))
+                task.cancel()
+                open?.resume(throwing: MCPRefusal(Self.tooLate)); open = nil
+            }
+            Task {
+                let r = await task.result
+                timer.cancel()
+                open?.resume(with: r); open = nil
+            }
+        }
+    }
+    private static let tooLate = "The pedal took too long. Some of the changes may have reached it: read the preset again (get_current_preset)."
+    /// apply_tone's time limit, all of it: about the sum of what its steps may take.
+    #if DEBUG
+    static var applyToneLimit = 15.0   // dev remote `/agent?tonelimit=`
+    #else
+    static let applyToneLimit = 15.0
+    #endif
+    #if DEBUG
+    /// Holds a call this long just before its last check (dev remote `/agent?pause=`).
+    var callPause: Duration?
+    #endif
 
     private var errors: MCPContract.Errors { contract!.errors }
     private var safety: MCPContract.Safety { contract!.safety }
@@ -232,7 +270,7 @@ final class AgentBridge {
             return (MCPResults.slotUsage(captures: u?.captures, cabs: u?.cabs), a["scan"]?.boolValue == true ? "scanned which presets use which slots" : "read the slot usage")
 
         // MARK: live
-        case "apply_tone": return try await applyTone(a, load: load)
+        case "apply_tone": return try await within(Self.applyToneLimit) { try await self.applyTone(a, load: load) }
         case "set_amp":
             var p = MCPTonePlan()
             try MCPTone.planAmp(a, state: toneState(), safety: safety, into: &p)
@@ -451,7 +489,7 @@ final class AgentBridge {
     private func applyTone(_ a: [String: JSONValue], load: Int) async throws -> (JSONValue, String) {
         var plan: MCPTonePlan
         if a["cab_tone"]?["level_db"] != nil, a["cab_slot"] == nil || a["cab_slot"]?.intValue == store.cab.slot { await loadCabLevel() }
-        let unsent = await store.session?.unsentEdits ?? 0
+        let before = await losses()
         try stillOn(load)
         switch MCPTone.plan(applyTone: a, state: toneState(cabSlot: a["cab_slot"]?.intValue), safety: safety, messages: messages) { case .success(let p): plan = p; case .failure(let r): throw r }
         if plan.cabLevelDb != nil || plan.cabHighPassHz != nil || plan.cabLowPassHz != nil, !store.cab.on, plan.cabSlot == nil {
@@ -473,11 +511,13 @@ final class AgentBridge {
         for slot in changed { store.enableReads[slot]?.cancel(); store.enableReads[slot] = nil }
         plan.lines = plan.lines.isEmpty ? ["nothing to change"] : plan.lines
         // Let the edit writes go out, then read the pedal back (the reply also triggers the effect reads).
-        try await allSent(since: unsent, load)
+        try await allSent(since: before, load)
         _ = await until(seconds: 1) { !self.store.live.edits.pending(now: Date()) }
         try? await Task.sleep(for: .milliseconds(250))
-        let read = await store.refreshState(timeout: 3)
+        // Twice if need be: after a lost answer, the question it belonged to takes the next one (Session.Waiter).
+        var read = await store.refreshState(timeout: 3)
         try stillOn(load)
+        if !read { read = await store.refreshState(timeout: 3); try stillOn(load) }
         guard read else { throw MCPRefusal("The changes were sent, but the pedal did not answer when they were read back. Read the preset again (get_current_preset) to see what it holds.") }
         try? await Task.sleep(for: .milliseconds(300))
         try stillOn(load)
@@ -724,7 +764,7 @@ final class AgentBridge {
     func until(seconds: Double, _ condition: @escaping @MainActor () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while !condition() {
-            if Date() > end { return false }
+            if Date() > end || Task.isCancelled { return false }
             try? await Task.sleep(for: .milliseconds(50))
         }
         return true

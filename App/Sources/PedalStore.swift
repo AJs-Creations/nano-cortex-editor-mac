@@ -73,6 +73,10 @@ final class PedalStore {
     /// The connect card shows it with a Troubleshooting link while it keeps trying.
     var linkProblem: String?
     var demo = false
+    #if DEBUG
+    /// Holds every edit this long before it goes to the session, as a busy Mac could (dev remote `/fakehooks?editpause=`).
+    @ObservationIgnored var editPause: Duration?
+    #endif
     var selectedStage: Stage = .capture { didSet { expressionOpen = false } }   // a node click leaves the Expression panel
     /// Expression pedal assignments of `expressionPreset` (nil until read). Read on connect and on every preset load.
     var expression: ExpressionAssignments?
@@ -879,13 +883,12 @@ final class PedalStore {
     /// On/off works for an unknown effect too (the enable write doesn't depend on the model); only known models get
     /// their parameters re-read.
     func setFX(_ slot: Slot, on: Bool) {
-        guard let session, mayEdit(), var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
+        guard session != nil, mayEdit(), var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
         b.on = on; blocks[slot] = b
         noteBypassClick(slot, on: on)
         let known = b.model != nil
-        live.edits.began()
-        Task {
-            await session.setFX(slot, on: on); live.edits.ended(at: Date()); noteBypassSent(slot, on: on)
+        editWrite({ await $0.setFX(slot, on: on) }) { [self] in
+            noteBypassSent(slot, on: on)
             if on, known { readAfterEnable(slot) }
         }
     }
@@ -893,11 +896,10 @@ final class PedalStore {
     /// `readBack`: read its values once it is in (when the slot is on); an assistant's apply_tone reads them itself
     /// after its parameter and on/off writes (review #3).
     func setFXModel(_ slot: Slot, _ model: ModelDef?, readBack: Bool = true) {
-        guard let session, mayEdit(), var b = blocks[slot] else { return }
+        guard session != nil, mayEdit(), var b = blocks[slot] else { return }
         if let model {
             b.choose(model, preset: presetIndex); blocks[slot] = b
-            live.edits.began()
-            Task { await session.setFXModel(slot, model); live.edits.ended(at: Date()); if readBack, b.on { readAfterEnable(slot) } }
+            editWrite({ await $0.setFXModel(slot, model) }) { [self] in if readBack, b.on { readAfterEnable(slot) } }
         } else {
             b.model = nil; b.unknownId = nil; b.reset(preset: nil); let wasOn = b.on; b.on = false; blocks[slot] = b
             if wasOn { editWrite { await $0.setFX(slot, on: false) } }
@@ -974,7 +976,7 @@ final class PedalStore {
         editWrite { await $0.selectCab(slot: slot) }
         Task { try? await Task.sleep(for: .milliseconds(300)); requestState() }
     }
-    func refreshCab() { guard let session, cab.slot > 0 else { return }; Task { await session.refreshCab(slot: cab.slot) } }
+    func refreshCab() { guard let session, cab.slot > 0 else { return }; let slot = cab.slot; Task { await session.refreshCab(slot: slot) } }
     func setCabLevel(_ db: Double, commit: Bool) { guard mayEdit() else { return }; cab.levelDb = db; editWrite { await $0.setCabLevel(db: db) } }
     func setCabHighPass(_ hz: Double, commit: Bool) { guard mayEdit() else { return }; cab.highPassHz = hz; editWrite { await $0.setCabHighPass(hz: hz) } }
     func setCabLowPass(_ hz: Double, commit: Bool) { guard mayEdit() else { return }; cab.lowPassHz = hz; editWrite { await $0.setCabLowPass(hz: hz) } }
@@ -984,7 +986,7 @@ final class PedalStore {
     @discardableResult
     func changeCabMic(_ mic: String, position: Int) async -> Bool {
         guard let session, mayEdit() else { return false }
-        let old = (cab.mic, cab.position)
+        let old = (cab.mic, cab.position), load = loads.load
         cab.mic = mic; cab.position = position
         live.edits.began()
         defer { live.edits.ended(at: Date()) }
@@ -996,6 +998,7 @@ final class PedalStore {
             append("Cab mic/position ignored: the cab's library index is unknown"); toast("Couldn't find this cab in the pedal's library.")
             return false
         }
+        guard loads.load == load, !loads.loading else { append("Edit dropped: another preset was loaded before it went out"); toast(Self.loadingNotice); return false }
         await session.setCabMic(libraryIndex: index, cabName: cab.name, mic: mic, position: position)
         return true
     }

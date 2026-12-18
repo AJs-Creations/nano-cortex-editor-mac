@@ -221,8 +221,54 @@ const ui = () => remote('/ui');
   await remote('/fakehooks?dropstate=1');
   next = await call('apply_tone', { gate: { reduction: other } });
   check('apply_tone: no success when the pedal does not answer the read-back', !next.ok && /did not answer/.test(next.error), next);
-  await remote('/fakehooks?dropstate=0&delay=12000');
+  await remote('/fakehooks?dropstate=0');
+  // The preset changes after the call's checks, and after the edit was made but before it goes out: never on the new one.
+  for (const [what, on, off, to] of [['while the call is about to act', '/agent?pause=500', '/agent?pause=0', 5], ['between an edit and its write', '/fakehooks?editpause=500', '/fakehooks?editpause=0', 6]]) {
+    await arrive((await call('get_current_preset')).result.number); await putBack();
+    await remote(on);
+    pending = call('set_gate', { reduction: other });
+    await sleep(200);
+    await change(to);
+    next = await pending;
+    await remote(off);
+    await remote('/reread'); await sleep(300);   // what the pedal holds, not what the editor last read
+    there = await arrive(to);
+    check('a preset change ' + what + ': busy, and nothing on the new preset', !next.ok && next.error === errors.busy && there.ok && there.result.gate.reduction === G, { next, gate: there.result && there.result.gate });
+  }
+  // The user turns the same knob while the assistant's write still waits.
+  await putBack();
+  await remote('/fakehooks?delay=400');
+  await remote('/amp?knob=gain&v=101');
+  pending = call('set_gate', { reduction: other });
+  await sleep(150);
+  await remote('/live?drag=gate&wait=0&v=' + (G + 5));
+  await remote('/live?drag=gate&release=1&wait=0&v=' + (G + 5));
+  next = await pending;
+  await remote('/fakehooks?delay=0');
+  await remote('/reread'); await sleep(300);
+  there = await call('get_current_preset');
+  check('set_gate: no success when the user\'s newer value went out instead', !next.ok && /changed the same setting/.test(next.error) && there.result.gate.reduction === G + 5, { next, gate: there.result && there.result.gate });
+  await putBack();
+  // apply_tone's own limit: it answers, and what it had not sent yet never goes out.
+  const fx = (p, slot) => p.result.effects.find((e) => e.slot === slot);
+  const was = fx(await call('get_current_preset'), 'post1');
+  await remote('/agent?tonelimit=0.2');
+  next = await call('apply_tone', { effects: [{ slot: 'pre2', model: 'Rodent Drive', on: true }, { slot: 'post1', model: 'Chorus 229T', on: true }] });
+  await sleep(900);
+  await remote('/agent?tonelimit=15');
+  await remote('/reread'); await sleep(300);
+  there = await call('get_current_preset');
+  check('apply_tone: answers when its time is up and changes nothing more', !next.ok && /took too long/.test(next.error) && JSON.stringify(fx(there, 'post1')) === JSON.stringify(was), { next, post1: fx(there, 'post1') });
+  // The state read finds another cab, whose settings are then asked for: that write never comes back.
+  await remote('/fakehooks?stallcab=1&cabslot=' + (pre0.result.cab.slot === 2 ? 3 : 2));
   let began = Date.now();
+  next = await Promise.race([call('apply_tone', { gate: { reduction: other } }), sleep(16000).then(() => ({ ok: false, error: 'no answer' }))]);
+  check('apply_tone: an answer although the cab read after its state never finishes', next.error !== 'no answer' && Date.now() - began < 8000, { next, ms: Date.now() - began });
+  await remote('/fakehooks?stallcab=0&cabslot=' + pre0.result.cab.slot);
+  await remote('/reread');
+  await putBack();
+  await remote('/fakehooks?delay=12000');
+  began = Date.now();
   next = await call('set_gate', { reduction: G });
   check('set_gate: an answer within 8 s when a write never comes back', !next.ok && Date.now() - began < 8000, { next, ms: Date.now() - began });
   // The first read after connecting.

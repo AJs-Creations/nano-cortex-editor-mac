@@ -34,7 +34,7 @@ public actor Session {
     public private(set) var connected = false
 
     // Write queue
-    private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>]; var request: UInt64? = nil }
+    private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>]; var request: UInt64? = nil; var assistant = false }
     private var queue: [Job] = []
     private var pumping = false
     /// Messages that change the loaded preset: knobs, slots, on/off, expression, cab, effects, tempo.
@@ -43,12 +43,21 @@ public actor Session {
     private var presetUnread = false
     /// Preset edits that never went out since connecting: dropped by a preset change on the pedal, or a failed write.
     public private(set) var unsentEdits = 0
+    /// An assistant's edits that were still waiting when the user set the same control: the newer value went out instead.
+    public private(set) var replacedEdits = 0
+    /// Both at once, for whoever wants to know what became of the edits made since.
+    public struct EditLosses: Equatable, Sendable { public var unsent = 0, replaced = 0; public init() {} }
+    public var editLosses: EditLosses { var l = EditLosses(); l.unsent = unsentEdits; l.replaced = replacedEdits; return l }
+    /// True in a task that runs an assistant's tool (and in the tasks its edits start).
+    @TaskLocal public static var forAssistant = false
     /// The streamed transfer going out now ("capture upload", "IR download", "capture preview"), nil when none.
     public private(set) var streamBusy: String?
     private var streamSenders: [UInt64: Task<Void, Never>] = [:]
 
     // Typed-reply waiters
-    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error> }
+    /// Replies carry no number, but come in the order of the questions: one answers the oldest question that has gone out,
+    /// never one still in the queue. `c` nil: a question of the session's own, its answer goes to the event stream.
+    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var sent = false }
     private var waiters: [UInt32: [Waiter]] = [:]
     private var nextWaiterId: UInt64 = 0
     // FX parameter reads (137 → 138), one at a time: a reply doesn't say which slot it answers (`readFXParams`).
@@ -104,7 +113,7 @@ public actor Session {
         reader?.cancel()
         for job in queue { job.waiters.forEach { $0.resume(returning: false) } }
         queue.removeAll()
-        for (_, list) in waiters { list.forEach { $0.c.resume(throwing: TransportError.notConnected) } }
+        for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
         waiters.removeAll()
         resetFXReads()
         emit.yield(.disconnected)
@@ -116,8 +125,8 @@ public actor Session {
         tap?(.rx, packet, nil)
         guard let (body, type) = reassembler.feed(packet) else { return }
         if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
-        if let list = waiters.removeValue(forKey: type), !list.isEmpty {
-            list.forEach { $0.c.resume(returning: body) }
+        if let i = waiters[type]?.firstIndex(where: \.sent), let c = takeWaiter(type, i).c {
+            c.resume(returning: body)
             if type == 2 || type == 77 || type == 145 { return }   // the requester applies these; events are for unsolicited traffic
             if LiveReport.types.contains(type) { return }          // a reply (a settings read), not a report
         }
@@ -142,7 +151,7 @@ public actor Session {
             dropWaitingEdits()
             emit.yield(.presetChangedOnDevice(index: index, footswitch: slots))
             enqueue(Messages.presetChangeAck, key: nil, label: "Preset change ack")
-            enqueue(Writes.stateRequest, key: "state", label: "Current preset state request")
+            askForState()
         case 138:
             fxReplied(FXParams.parse(body: body))
         case 96:
@@ -172,6 +181,26 @@ public actor Session {
         await withCheckedContinuation { c in enqueue(bytes, key: key, label: label, waiter: c, request: request) }
     }
 
+    /// Asks for the state on the session's own account, unless that is waiting to go out already.
+    private func askForState() {
+        guard !queue.contains(where: { $0.key == "state" }) else { return }
+        nextWaiterId += 1
+        let id = nextWaiterId, label = "Current preset state request"
+        waiters[2, default: []].append(Waiter(id: id, c: nil))
+        enqueue(Writes.stateRequest, key: "state", label: label, request: id)
+        Task { try? await Task.sleep(for: .seconds(5)); self.timedOut(id, type: 2, label: label) }
+    }
+    private func takeWaiter(_ type: UInt32, _ i: Int) -> Waiter {
+        let w = waiters[type]!.remove(at: i)
+        if waiters[type]!.isEmpty { waiters[type] = nil }
+        return w
+    }
+    private func markSent(_ request: UInt64) {
+        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; return } }
+    }
+    /// An edit the editor did not hand over, because the preset it was made for is gone.
+    public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
+
     /// Edits queued for the preset that was loaded until now don't go out to the new one.
     private func dropWaitingEdits() {
         presetUnread = true
@@ -187,10 +216,11 @@ public actor Session {
     private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil) {
         if presetUnread, Self.isEdit(bytes) { unsentEdits += 1; emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
         if let key, let i = queue.firstIndex(where: { $0.key == key }) {
-            queue[i].bytes = bytes; queue[i].label = label
+            if queue[i].assistant, !Self.forAssistant { replacedEdits += 1 }
+            queue[i].bytes = bytes; queue[i].label = label; queue[i].assistant = Self.forAssistant
             if let waiter { queue[i].waiters.append(waiter) }
         } else {
-            queue.append(Job(key: key, label: label, bytes: bytes, waiters: waiter.map { [$0] } ?? [], request: request))
+            queue.append(Job(key: key, label: label, bytes: bytes, waiters: waiter.map { [$0] } ?? [], request: request, assistant: Self.forAssistant))
         }
         if !pumping { pumping = true; Task { await self.pump() } }
     }
@@ -207,6 +237,7 @@ public actor Session {
             if connected {
                 emit.yield(.log("TX " + job.label))
                 tap?(.tx, job.bytes, job.label)
+                if let r = job.request { markSent(r) }
                 do { try await transport.write(job.bytes); ok = true }
                 catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
             }
@@ -243,10 +274,8 @@ public actor Session {
     }
     /// Fails one waiter only: a timer that fires after its request was answered must not touch later requests of the same type.
     private func fail(waiter id: UInt64, type: UInt32, with error: Error) {
-        guard var list = waiters[type], let i = list.firstIndex(where: { $0.id == id }) else { return }
-        let w = list.remove(at: i)
-        waiters[type] = list.isEmpty ? nil : list
-        w.c.resume(throwing: error)
+        guard let i = waiters[type]?.firstIndex(where: { $0.id == id }) else { return }
+        takeWaiter(type, i).c?.resume(throwing: error)
     }
 
     // MARK: FX parameter reads
@@ -326,6 +355,7 @@ public actor Session {
 
     public func selectPreset(index: Int) async throws -> StateDump {
         cancelFXParamReads()   // a read for the old preset must not land on the new one
+        presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
         _ = try await request(Messages.presetChange(index: index, footswitch: footswitch), label: "Preset change \(index + 1)", expecting: 30)
         return try await requestState()
     }
@@ -375,7 +405,8 @@ public actor Session {
     public func selectCapture(slot: Int) async { await send(Writes.captureSelect(slot: slot), label: "capture change \(slot)") }
     public func bypassCapture() async { await send(Writes.captureBypass, label: "Capture bypass") }
     public func selectCab(slot: Int) async { await send(Writes.cabSelect(slot: slot), label: "Cab/IR slot select \(slot)") }
-    public func refreshCab(slot: Int) async { await send(Writes.cabRefresh(slot: slot), label: "Cab/IR param refresh slot \(slot)") }
+    /// The answer comes as `.cab`. Doesn't wait for the write: whoever applies a state must not hang on it.
+    public func refreshCab(slot: Int) { enqueue(Writes.cabRefresh(slot: slot), key: nil, label: "Cab/IR param refresh slot \(slot)") }
     public func setCabLevel(db: Double) async { await send(Writes.cabLevel(db: db), key: "cab-level", label: "Cab/IR level \(db) dB") }
     public func setCabHighPass(hz: Double) async { await send(Writes.cabHighPass(hz: hz), key: "cab-hpf", label: "Cab/IR high pass \(hz) Hz") }
     public func setCabLowPass(hz: Double) async { await send(Writes.cabLowPass(hz: hz), key: "cab-lpf", label: "Cab/IR low pass \(hz) Hz") }
@@ -414,7 +445,7 @@ public actor Session {
         defer { streamBusy = nil; streamSenders.removeValue(forKey: id)?.cancel() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in
-                waiters[reply, default: []].append(Waiter(id: id, c: c))
+                waiters[reply, default: []].append(Waiter(id: id, c: c, sent: true))
                 streamSenders[id] = Task {
                     for (i, part) in parts.enumerated() {
                         if Task.isCancelled { return }   // the call ended (lost link, cancelled): no more parts

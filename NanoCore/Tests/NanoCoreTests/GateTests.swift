@@ -99,6 +99,77 @@ final class PresetChangeQueueTests: XCTestCase {
         let sent = await pedal.writes.dropFirst(before).compactMap { Frame.type(of: $0) }
         XCTAssertEqual(sent, [1], "the save was reported as failed, so it doesn't go out later")
     }
+    private func connected() async throws -> (FakePedal, Session) {
+        let pedal = FakePedal(); await pedal.setReplyDelay(1)
+        let session = Session(transport: pedal); _ = try await session.connect()
+        return (pedal, session)
+    }
+    private func slow(_ pedal: FakePedal, _ ms: UInt64) async { var h = FakePedal.Hooks(); h.writeDelayMs = ms; await pedal.setHooks(h) }
+
+    /// An answer to an earlier question is on its way while a later one still waits in the queue: each gets its own.
+    func testAnAnswerGoesToTheQuestionItAnswers() async throws {
+        let (pedal, session) = try await connected()
+        await pedal.mutate { $0.amp[.gain] = 10 }
+        await pedal.setReplyDelay(200)
+        async let first = session.requestState()
+        while await pedal.writes.last != Writes.stateRequest { await Task.yield() }
+        await slow(pedal, 300)
+        async let second = session.requestState()
+        let a = try await first
+        await pedal.mutate { $0.amp[.gain] = 20 }
+        let b = try await second
+        XCTAssertEqual(a.gain, 10); XCTAssertEqual(b.gain, 20, "read after the change, not the answer from before it")
+    }
+    /// The session's own question after a preset change on the pedal has its own answer too.
+    func testTheSessionsOwnQuestionDoesNotAnswerAnother() async throws {
+        let (pedal, session) = try await connected()
+        let events = Task { () -> Int? in for await e in session.events { if case .state(let s) = e { return s.gain } }; return nil }
+        await pedal.mutate { $0.amp[.gain] = 10; $0.presetIndex = 5 }
+        await pedal.setReplyDelay(200)
+        await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 5).build())
+        while await pedal.writes.last != Writes.stateRequest { try await Task.sleep(for: .milliseconds(2)) }
+        await slow(pedal, 300)
+        async let later = session.requestState()
+        let own = await events.value
+        await pedal.mutate { $0.amp[.gain] = 20 }
+        let b = try await later
+        XCTAssertEqual(own, 10); XCTAssertEqual(b.gain, 20)
+    }
+    func testAnAssistantsEditTheUserReplacedIsCounted() async throws {
+        for (assistantFirst, assistantSecond, replaced) in [(true, false, 1), (false, true, 0), (true, true, 0), (false, false, 0)] {
+            let (pedal, session) = try await connected()
+            await slow(pedal, 80)
+            async let ahead: Void = session.setAmp(.gain, 100)
+            while await !session.isBusy { await Task.yield() }
+            async let one: Void = Session.$forAssistant.withValue(assistantFirst) { await session.setGateReduction(percent: 40) }
+            try await Task.sleep(for: .milliseconds(20))
+            async let two: Void = Session.$forAssistant.withValue(assistantSecond) { await session.setGateReduction(percent: 60) }
+            _ = await (ahead, one, two)
+            let l = await session.editLosses, sent = await pedal.writes
+            XCTAssertEqual(l.replaced, replaced, "\(assistantFirst), \(assistantSecond)"); XCTAssertEqual(l.unsent, 0)
+            XCTAssertTrue(sent.contains(Writes.gateReduction(percent: 60))); XCTAssertFalse(sent.contains(Writes.gateReduction(percent: 40)))
+        }
+    }
+    /// From the moment the editor asks for another preset until that has been read, an edit has nowhere to go.
+    func testAnEditMadeWhileTheEditorSwitchesPresetsIsNotSent() async throws {
+        let (pedal, session) = try await connected()
+        await slow(pedal, 100)
+        async let switched = session.selectPreset(index: 5)
+        while await !session.isBusy { await Task.yield() }
+        await session.setGateReduction(percent: 70)
+        _ = try await switched
+        let sent = await pedal.writes, unsent = await session.unsentEdits
+        XCTAssertFalse(sent.contains(Writes.gateReduction(percent: 70))); XCTAssertEqual(unsent, 1)
+        await session.setGateReduction(percent: 30)
+        let last = await pedal.writes.last; XCTAssertEqual(last, Writes.gateReduction(percent: 30), "and again once it has been read")
+    }
+    func testAskingForTheCabDoesNotWaitForTheWrite() async throws {
+        let (pedal, session) = try await connected()
+        var h = FakePedal.Hooks(); h.stallCabReads = true; await pedal.setHooks(h)
+        let start = Date(); await session.refreshCab(slot: 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
+        await pedal.setHooks(.init())
+    }
     func testAnEditWhoseWriteFailsIsCounted() async throws {
         let pedal = FakePedal(); await pedal.setReplyDelay(1)
         let session = Session(transport: pedal); _ = try await session.connect()

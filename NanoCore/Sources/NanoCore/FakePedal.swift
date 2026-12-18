@@ -178,9 +178,10 @@ public actor FakePedal: NanoTransport {
 
     /// Test hooks, like the Electron demo's: `quietDirty` sends no 115 after an edit; `dropStateReads` leaves state
     /// requests unanswered; `writeDelayMs` keeps each write in flight that long; `refuseSettings` acks 67 with status 0.
-    /// `failEdits` makes the write of a live edit fail, as a link in trouble does.
+    /// `failEdits` makes the write of a live edit fail, as a link in trouble does. `stallCabReads`: the write of a cab read
+    /// (95) doesn't come back until the hook is off again, and everything behind it waits.
     /// `dropFXReads` leaves parameter reads (137) unanswered, like a reply lost or late (the session's drain).
-    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, dropFXReads = false, failEdits = false, writeDelayMs: UInt64 = 0; public init() {} }
+    public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0; public init() {} }
     public private(set) var hooks = Hooks()
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
@@ -358,6 +359,7 @@ public actor FakePedal: NanoTransport {
     public func write(_ bytes: [UInt8]) async throws {
         if hooks.writeDelayMs > 0 { try? await Task.sleep(for: .milliseconds(hooks.writeDelayMs)) }
         if hooks.failEdits, let type = Frame.type(of: bytes), [26, 28, 31, 94, 99, 136].contains(type) { throw TransportError.notConnected }
+        while hooks.stallCabReads, Frame.type(of: bytes) == 95 { try? await Task.sleep(for: .milliseconds(20)) }
         defer { flush() }
         writes.append(bytes)
         // Streamed messages: capture uploads here; Cloud IRs (15) and capture previews (150) in DemoTransfers.swift.

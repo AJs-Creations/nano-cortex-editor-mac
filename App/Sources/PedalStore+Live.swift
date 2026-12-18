@@ -66,12 +66,23 @@ extension PedalStore {
     static let loadingNotice = "The preset is still loading. Nothing was changed."
 
     /// Sends an edit write and counts it as unsaved until it has gone out (and 300 ms after, unless the pedal reports).
-    func editWrite(_ op: @escaping @Sendable (Session) async -> Void) {
+    /// The write belongs to the preset it was made for: if another one is loaded before its turn comes, it doesn't go out.
+    /// `sent` runs once it has.
+    func editWrite(_ op: @escaping @Sendable (Session) async -> Void, sent: (@MainActor () -> Void)? = nil) {
         guard let session else { return }
         // The last line behind `mayEdit`: nothing meant for the old preset goes to the new one.
         guard !loads.loading else { append("Edit dropped: another preset is loading"); return }
         live.edits.began()
-        Task { await op(session); live.edits.ended(at: Date()) }
+        let load = loads.load
+        Task {
+            #if DEBUG
+            if let editPause { try? await Task.sleep(for: editPause) }
+            #endif
+            let current = loads.load == load && !loads.loading
+            if current { await op(session) } else { await session.editNotSent() }
+            live.edits.ended(at: Date())
+            if current { sent?() }
+        }
     }
 
     /// A knob moved here (`commit` false while dragging, true at the end): reports for it wait, and the pedal's

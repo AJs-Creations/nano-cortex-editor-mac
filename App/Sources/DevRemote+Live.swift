@@ -9,7 +9,7 @@
 //   /move?from=&to=  (0-based; choice=save|discard|cancel answers the prompt; async=1 returns at once; /move?choice= alone answers a prompt that is up)
 //   /move?preview=from,to  shows the drag styling (source dimmed, outline on the target); preview=0 clears it
 //   /move?hover=N  draws row N (0-based) as if the pointer were over it, with the ⋮⋮ grip; hover=-1 clears it
-//   /mute?input=0|1&outputs=0|1  (read=1 re-reads 66)   /fakehooks?quiet=0|1&dropstate=0|1&refuse=0|1&dropfx=0|1&failedits=0|1&delay=ms&reply=ms&globaltempo=0|1&midiclock=0|1&screen=0|1 (demo pedal hooks; bypassedReads)
+//   /mute?input=0|1&outputs=0|1  (read=1 re-reads 66)   /fakehooks?quiet=0|1&dropstate=0|1&refuse=0|1&dropfx=0|1&failedits=0|1&stallcab=0|1&cabslot=N&editpause=ms&delay=ms&reply=ms&globaltempo=0|1&midiclock=0|1&screen=0|1 (demo pedal hooks; bypassedReads)
 //   /headless?view=main|settings|captureinfo&section=device&slot=&w=&h=&file=  renders the window's content (or Settings, or the capture Info popover's content) into a window that
 //                              is never ordered on screen, then closes it: screenshots of a test instance launched hidden
 #if DEBUG
@@ -142,8 +142,11 @@ extension DevRemote {
             if let v = q("refuse") { h.refuseSettings = v == "1" }
             if let v = q("dropfx") { h.dropFXReads = v == "1" }
             if let v = q("failedits") { h.failEdits = v == "1" }
+            if let v = q("stallcab") { h.stallCabReads = v == "1" }
             if let v = UInt64(q("delay") ?? "") { h.writeDelayMs = v }
             await pedal.setHooks(h)
+            if let n = Int(q("cabslot") ?? ""), (1...5).contains(n) { await pedal.mutate { $0.cabSlot = n } }   // without a word of it
+            if let ms = Int(q("editpause") ?? "") { store.editPause = ms > 0 ? .milliseconds(ms) : nil }
             if let r = UInt64(q("reply") ?? "") { await pedal.setReplyDelay(r) }
             // NanOS 2.3+: the pedal in Global mode / an external MIDI clock running (state fields 55 / 61); the editor
             // reads the state again to see it, as the Electron demo's reportTempo().
