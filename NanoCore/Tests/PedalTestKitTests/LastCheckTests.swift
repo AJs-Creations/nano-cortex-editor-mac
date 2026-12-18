@@ -16,7 +16,7 @@ final class LastCheckTests: XCTestCase {
             if begun { check.begin(before, loaded: false) }
             if released { check.release([62: "KIT A 63", 63: "KIT A 64"], saved: saved) }
         }
-        func mute(_ on: Bool = true) { check.heard(66, ProtoWriter().int(1, 1).int(16, on ? 1 : 0).build()) }
+        func mute(_ on: Bool = true) { check.heard(66, without(16, Hex.bytes(before.settings)) + (on ? ProtoWriter().int(16, 1).build() : [])) }
         func state(_ preset: Int, dirty: Bool = false, feet: Int? = nil, on: [UInt8] = [0, 1, 1, 1, 1], lists names: [Int: String]? = nil) {
             var body = without(13, without(31, without(41, Hex.bytes(before.preset.state))))
             if feet != nil { body = without(14, body) }

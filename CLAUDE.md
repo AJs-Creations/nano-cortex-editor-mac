@@ -151,6 +151,7 @@ never linked by the app.
 - It can send only what `KitMessage.swift` lists, under the rules in `LastCheck.swift`. A new message needs a case in both and
   a test; nothing the kit can't put back gets one.
 - After a change to it run `KIT_EVERY_CUT=1 swift test --package-path NanoCore --filter TrialTests` (up to an hour).
+- A change to what the read-only session checks needs a new number in `Look.checks`: writing tests build only on a session of the same one.
 - `FakePedal(remembersPresets: true)` keeps a sound per preset; the demo leaves it off.
 
 ## AI assistants (MCP)

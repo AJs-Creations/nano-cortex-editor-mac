@@ -25,17 +25,19 @@ public struct RunRecord: Codable, Equatable, Sendable {
     public var passed = false
     /// Only from a writing test, once it begins to change things.
     public var changes: Changes?
+    /// Which version of the checks made a read-only session (`Look.checks`); nil: one from before they were counted.
+    public var checks: Int?
     /// The pedal may not be as it was before this run.
     public var isOpen: Bool { phase == .changing }
     /// nil: a read-only session.
     var test: HardwareTest? { HardwareTest.all.first { $0.key == what } }
     init(id: String, what: String, startedAt: String) { self.id = id; self.what = what; self.startedAt = startedAt }
-    private enum Keys: String, CodingKey { case id, what, startedAt, pedal, phase, passed, changes, finished }
+    private enum Keys: String, CodingKey { case id, what, startedAt, pedal, phase, passed, changes, checks, finished }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: Keys.self)
         id = try c.decode(String.self, forKey: .id); what = try c.decode(String.self, forKey: .what); startedAt = try c.decode(String.self, forKey: .startedAt)
         pedal = try c.decodeIfPresent(PedalIdentity.self, forKey: .pedal); changes = try c.decodeIfPresent(Changes.self, forKey: .changes)
-        passed = try c.decode(Bool.self, forKey: .passed)
+        passed = try c.decode(Bool.self, forKey: .passed); checks = try c.decodeIfPresent(Int.self, forKey: .checks)
         if what == "look", !c.contains(.phase) {   // from the first version (4b03be6), which asked less of an answer: it doesn't count as passed
             phase = try c.decode(Bool.self, forKey: .finished) ? .closed : .reading; passed = false
         } else { phase = try c.decode(Phase.self, forKey: .phase) }
@@ -44,6 +46,7 @@ public struct RunRecord: Codable, Equatable, Sendable {
         var c = e.container(keyedBy: Keys.self)
         try c.encode(id, forKey: .id); try c.encode(what, forKey: .what); try c.encode(startedAt, forKey: .startedAt); try c.encodeIfPresent(pedal, forKey: .pedal)
         try c.encode(phase, forKey: .phase); try c.encode(passed, forKey: .passed); try c.encodeIfPresent(changes, forKey: .changes)
+        try c.encodeIfPresent(checks, forKey: .checks)
     }
     static func name(_ id: String, _ preset: Int) -> String { "KIT \(id) \(preset + 1)" }
 }
@@ -136,7 +139,7 @@ public struct Run: Sendable {
         guard let c = r.changes else { try need(!FileManager.default.fileExists(atPath: url("presets.json").path)); return }
         try need(c.names.count == test.presets && r.pedal != nil)
         let before = try snapshot()
-        try need(try digest("snapshot.json") == c.before && before.gaps.isEmpty && before.pedal == r.pedal)
+        try need(try digest("snapshot.json") == c.before && before.gaps.isEmpty && before.leftOut.isEmpty && before.pedal == r.pedal)
         try need(Set(c.names.keys).isSubset(of: before.freePresets) && c.names.allSatisfy { $0.value == RunRecord.name(r.id, $0.key) })
         try need(c.loaded || c.presets == nil); try need(c.edited.isSubset(of: c.names.keys))
         guard let d = c.presets else { try need(c.edited.isEmpty && c.saved.isEmpty && c.assigned.isEmpty); return }

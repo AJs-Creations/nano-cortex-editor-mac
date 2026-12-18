@@ -48,6 +48,8 @@ public struct TrialResult: Sendable {
     public var differences: [Difference]?
     /// The differences are the operator's own changes; they said so.
     public var accepted = false
+    /// The operator kept unsaved edits, so nothing was put back yet: the output may still be muted.
+    public var keptEdits = false
     /// No preset was loaded or edited: whatever else is different on the pedal now was not the kit.
     public var loadedNothing = false
     /// What the test itself found, whatever became of the pedal: it ran to its end and every observation was as hoped.
@@ -105,11 +107,24 @@ public actor Trial {
         guard reviewed.contains(Approval(build: build, test: test.key)) else { throw KitError.stopped("Test \(test.number) (\(test.key)) is not approved on firmware \(build): what it assumes has not been compared with that firmware's answers. Until then it writes nothing there.") }
     }
     private func label(_ i: Int) -> String { "preset \(i + 1) \"\(record.changes?.names[i] ?? "")\"" }
-    /// What is left to do without the kit.
+    /// What is left to do without the kit. Loading a preset loses unsaved edits, so that never comes first.
     private var byHand: String {
-        let c = record.changes!
-        return "By hand: load preset \(before.activePreset + 1)" + (c.saved.isEmpty ? "" : ", delete " + c.saved.sorted().map(label).joined(separator: " and ") + " if you haven't put anything else there")
-            + ", set Mute Guitar Output to \(before.muted ? "ON" : "OFF") (official app: Settings, Monitoring Options)."
+        let c = record.changes!, mute = "set Mute Guitar Output to \(before.muted ? "ON" : "OFF") (official app: Settings, Monitoring Options)"
+        if !c.loaded { return "By hand: load nothing, the kit has not loaded anything either. Only \(mute)." }
+        return "By hand: first save any unsaved edits you want to keep, and load nothing before that. Then load preset \(before.activePreset + 1)" + (c.saved.isEmpty ? "" : ", delete " + c.saved.sorted().map(label).joined(separator: " and ") + " if you haven't put anything else there")
+            + ", \(mute)."
+    }
+    /// After the operator said no to losing unsaved edits.
+    private var keepTheEdits: String {
+        let own = record.changes!.names.keys.sorted().map { "\($0 + 1)" }.joined(separator: " or ")
+        return """
+            YOUR UNSAVED EDITS ARE STILL ON THE PEDAL. This run is still open, and Mute Guitar Output may still be ON, so the amp may stay silent.
+              1. Save your edits first, into a preset of your own (not \(own)). Load no preset before that: it would lose them.
+              2. Keep the amp and the headphones turned down.
+              3. Run "restore". It puts the rest back, and the mute.
+              4. Before you turn up, check Mute Guitar Output in the official app (Settings, Monitoring Options). Before the run it was \(before.muted ? "ON" : "OFF").
+            If "restore" can't finish: \(byHand)
+            """
     }
 
     // MARK: a run
@@ -120,6 +135,7 @@ public actor Trial {
         guard let look = try runs.first(where: { try $0.record().what == "look" }), let seen = try look.record().pedal, try look.record().passed else {
             throw KitError.stopped("A writing test needs a read-only session of this pedal that passed, and the last one did not or there is none. Run \"look\" first.")
         }
+        guard try look.record().checks == Look.checks else { throw KitError.stopped("The last read-only session was made by a version of the kit that checked something else. Run \"look\" again with this one.") }
         try requireReviewed(seen.build, test)
         run = try folder.create(test.key); record = try run.record(); log = try folder.log(of: run, echo: echo)
         defer { try? run.save(report, as: "report.txt") }
@@ -130,7 +146,7 @@ public actor Trial {
             await wire?.close(); try close()
             return TrialResult(folder: run.folder, findings: findings, stopped: stopped, differences: [], loadedNothing: true)
         }
-        return TrialResult(folder: run.folder, findings: findings, stopped: stopped, differences: await putBack(asking: false, after: stopped), loadedNothing: !record.changes!.loaded)
+        return TrialResult(folder: run.folder, findings: findings, stopped: stopped, differences: await putBack(asking: false, after: stopped), keptEdits: keeps, loadedNothing: !record.changes!.loaded)
     }
 
     /// Puts back a run that was cut off.
@@ -143,7 +159,7 @@ public actor Trial {
         defer { try? open.save(report, as: "report-restore.txt") }
         say("Putting back the run \(open.folder.lastPathComponent).")
         let differences = await putBack(asking: true, after: nil)
-        return TrialResult(folder: open.folder, findings: [], stopped: nil, differences: differences, accepted: accepted, loadedNothing: !record.changes!.loaded)
+        return TrialResult(folder: open.folder, findings: [], stopped: nil, differences: differences, accepted: accepted, keptEdits: keeps, loadedNothing: !record.changes!.loaded)
     }
 
     // MARK: before the test
@@ -214,8 +230,13 @@ public actor Trial {
         if let loaded, d.presetIndex != loaded { throw KitError.unexpected("preset \(d.presetIndex + 1) is loaded instead of preset \(loaded + 1)") }
         return d
     }
+    /// Mute Guitar Output, from an answer that is certainly whole.
+    private func outputMuted() async throws -> Bool {
+        guard let on = Snapshot.outputMuted(try await wire.ask(.settings)) else { throw KitError.unexpected("the pedal's settings did not come in full, so whether the output is muted is not known") }
+        return on
+    }
     private func stillMuted() async throws {
-        guard DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs else { throw KitError.unexpected("Mute Guitar Output is off") }
+        guard try await outputMuted() else { throw KitError.unexpected("Mute Guitar Output is off") }
     }
     private func confirmed(_ m: KitMessage, status: Int = 4) async throws {
         let f = ProtoFields.parse(try await wire.ask(m))
@@ -228,7 +249,7 @@ public actor Trial {
         guard f.int(status) == 1 else { throw KitError.unexpected("the pedal did not confirm \"\(m.text)\"") }
     }
     func mute() async throws {
-        if DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs { return }
+        if try await outputMuted() { return }
         try await confirmed(.mute(true), status: 3)
         try await stillMuted()
         say("Mute Guitar Output is on (read back).")
@@ -327,7 +348,7 @@ public actor Trial {
         interrupt.setRestoring(true)
         defer { interrupt.setRestoring(false) }
         say("Putting the pedal back.")
-        check.begin(before, loaded: record.changes!.loaded); check.release(record.changes!.presets == nil ? [:] : record.changes!.names, saved: record.changes!.saved)
+        check.begin(before, loaded: record.changes!.loaded, mayLoad: record.changes!.loaded); check.release(record.changes!.presets == nil ? [:] : record.changes!.names, saved: record.changes!.saved)
         var last = "", asked = !asking, attempt = 0
         // After an answer for another preset nothing is saved or emptied until somebody has looked: only the mute goes back.
         if case .wrongPreset? = stopped { last = "\(stopped!) " ; attempt = 5 }
@@ -359,17 +380,18 @@ public actor Trial {
         // The sound comes back on even when the rest could not be put back, once the original preset is loaded.
         let audible = asked && !keeps ? await muteAsBefore() : false
         await wire?.close()
-        say("The pedal is NOT confirmed as it was: \(last) " + (audible ? "Mute Guitar Output is \(before.muted ? "on" : "off") again, as before (read back). " : asked ? "Mute Guitar Output may not be as before. " : "") + "Run \"restore\" when the pedal is reachable. " + byHand)
+        say("The pedal is NOT confirmed as it was: \(last) " + (audible ? "Mute Guitar Output is \(before.muted ? "on" : "off") again, as before (read back). " : asked ? "Mute Guitar Output may not be as before. " : "") + (keeps ? "\n" + keepTheEdits : "Run \"restore\" when the pedal is reachable. " + byHand))
         return nil
     }
     private func muteAsBefore() async -> Bool {
         do {
             try await connect(record.pedal)
-            if DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs == before.muted { return true }
+            if !record.changes!.loaded { try await setMuteAsBefore(); return true }   // and load nothing
+            if try await outputMuted() == before.muted { return true }
             if before.muted { try await mute(); return true }
             try await askBeforeDropping(try await state())
             try await load(before.activePreset); try await state(); try await confirmed(.mute(false), status: 3)
-            return !DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs
+            return try await !outputMuted()
         } catch { return false }
     }
 
@@ -379,9 +401,11 @@ public actor Trial {
             guard await person.confirm("The run was cut off before it loaded anything; only Mute Guitar Output may have changed. Turn your amp and headphones down. Set it as it was before?") else { throw KitError.stopped("Nothing was changed.") }
             asked = true
         }
-        func muted() async throws -> Bool { DeviceSettings.parse(try await wire.ask(.settings)).muteOutputs }
-        if try await muted() != before.muted { try await confirmed(.mute(before.muted), status: 3) }
-        guard try await muted() == before.muted else { throw KitError.unexpected("Mute Guitar Output is not as it was") }
+        try await setMuteAsBefore()
+    }
+    private func setMuteAsBefore() async throws {
+        if try await outputMuted() != before.muted { try await confirmed(.mute(before.muted), status: 3) }
+        guard try await outputMuted() == before.muted else { throw KitError.unexpected("Mute Guitar Output is not as it was") }
     }
     /// Loading a preset drops unsaved edits. This run's own may go; about any others the person at the pedal decides.
     /// `always`: time has passed since the run, so nobody but them can tell whose they are.
@@ -389,7 +413,8 @@ public actor Trial {
         guard d.dirty, !mayDrop, always || !isOurs(d) else { return }
         guard await person.confirm("""
             Preset \(d.presetIndex + 1) is loaded and has unsaved edits\(isOurs(d) ? ", from this run or made since" : " that the kit did not make").
-            Putting the pedal back loads preset \(before.activePreset + 1), and they are lost. To keep them answer no, save them, then run "restore".
+            Putting the pedal back loads preset \(before.activePreset + 1), and they are lost. To keep them answer no, save them before you load anything, then run "restore".
+            Until then the output may stay muted.
             Drop them?
             """) else { keeps = true; throw KitError.stopped("The unsaved edits stay, so no preset was loaded.") }
         mayDrop = true; check.allowDrop()
@@ -401,6 +426,7 @@ public actor Trial {
         let lists = Hex.text(try await wire.ask(.lists)), settings = Hex.text(try await wire.ask(.settings))
         let now = Snapshot(takenAt: "", pedal: record.pedal!, lists: lists, settings: settings, preset: before.preset)
         guard now.listGaps.isEmpty else { throw KitError.stopped("The pedal's lists are not complete, so nothing was changed: " + now.listGaps.joined(separator: "; ")) }
+        guard Snapshot.outputMuted(Hex.bytes(settings)) != nil else { throw KitError.stopped("The pedal's settings are not complete, so nothing was changed.") }
         if !asked {
             let changed = Compare.lists(before, now, except: c.saved)
             if !changed.isEmpty { say("Changed on the pedal since the run, not by the kit. It stays as it is:"); changed.forEach { say("  " + $0.description) } }

@@ -120,7 +120,8 @@ func summary(_ r: TrialResult) -> Int32 {
         let no = r.findings.filter { $0.ok == false }.count
         print("\nTest: " + (r.stopped.map { "stopped early. \($0)" } ?? (no == 0 ? "passed, every observation was as hoped." : "NOT passed, \(no) observation\(no == 1 ? " was" : "s were") not as hoped (the lines with NO).")))
     }
-    print(r.restored ? (r.loadedNothing ? "Pedal: the kit loaded and edited no preset, and the mute is as it was before." : "Pedal: as it was before.") : r.accepted ? "Pedal: as it was before, apart from your own changes. The run is closed." : "Pedal: NOT confirmed as it was before. See above, then run: nano-pedal-kit restore")
+    if r.keptEdits { print("Pedal: your unsaved edits are still on it, and this run is open. Save them first and load nothing before that; the output may still be muted. The steps are above.") } else {
+    print(r.restored ? (r.loadedNothing ? "Pedal: the kit loaded and edited no preset, and the mute is as it was before." : "Pedal: as it was before.") : r.accepted ? "Pedal: as it was before, apart from your own changes. The run is closed." : "Pedal: NOT confirmed as it was before. See above, then run: nano-pedal-kit restore") }
     print("The folder is private: it holds your preset names and the pedal's serial number.")
     return r.restored || r.accepted ? (r.passed ? 0 : 1) : 2
 }

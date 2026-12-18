@@ -74,6 +74,13 @@ public struct Snapshot: Codable, Equatable, Sendable {
     /// What both recorded answers to 65 hold besides their status and name. Not the two mutes and field 12: those are left
     /// out when off (PROTOCOL-NOTES, "Global settings").
     static let settingsFields = [6, 7, 8, 13, 14, 17]
+    /// Mute Guitar Output as an answer to 65 has it; nil when the answer is not certainly whole. The pedal leaves the field out
+    /// when the mute is off, so a missing one says "off" only with everything else in its place.
+    static func outputMuted(_ body: [UInt8]) -> Bool? {
+        guard let s = ProtoFields.whole(body), s.int(1) == 1, s.int(3) == 1, !(s.string(5) ?? "").isEmpty, settingsFields.allSatisfy({ s.first($0) != nil }),
+              s.first(17)?.float32 != nil, s[16].isEmpty || s.int(16) != nil else { return nil }
+        return DeviceSettings.parse(body).muteOutputs
+    }
     public var footswitches: Footswitches { preset.dump.footswitch }
     /// The list entry of a preset nobody has saved to, byte for byte as in two real lists (38 of them on firmware 2.2.1, 35 on
     /// 2.3.0): an empty name, an empty author, nothing else.

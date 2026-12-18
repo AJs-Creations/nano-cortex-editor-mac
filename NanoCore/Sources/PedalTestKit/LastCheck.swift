@@ -24,6 +24,8 @@ public final class LastCheck: @unchecked Sendable {
     private var muted: (on: Bool, at: ContinuousClock.Instant)?
     /// A preset has been loaded, or may have been, since the run began.
     private var hasLoaded = false
+    /// False while a run that has loaded nothing is put back: then only the mute may change.
+    private var mayLoad = true
     /// The person at the pedal agreed to lose the unsaved edits there are.
     private var mayDrop = false
     private var listed: (entries: [[UInt8]], at: ContinuousClock.Instant)?
@@ -32,7 +34,7 @@ public final class LastCheck: @unchecked Sendable {
     public init(mayWrite: Bool, now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }) { self.mayWrite = mayWrite; self.now = now }
 
     /// The pedal's state before the run is on disk: muting and loading presets may begin.
-    func begin(_ s: Snapshot, loaded: Bool) { lock.withLock { if mayWrite { before = s; hasLoaded = loaded } } }
+    func begin(_ s: Snapshot, loaded: Bool, mayLoad load: Bool = true) { lock.withLock { if mayWrite { before = s; hasLoaded = loaded; mayLoad = load } } }
     /// They said yes to losing the unsaved edits. Good for one load.
     func allowDrop() { lock.withLock { mayDrop = true } }
     /// The state of the test presets is on disk too: they may be edited, saved and emptied.
@@ -68,6 +70,7 @@ public final class LastCheck: @unchecked Sendable {
             if !hasLoaded { return nil }   // nothing but the mute was touched
             return current.map { $0.presetIndex == before.activePreset && !$0.dirty } == true ? nil : "the mute only goes off with the original preset loaded again"
         case .load(let preset, let footswitch):
+            guard mayLoad else { return "this run has loaded no preset, so none is loaded to put it back" }
             if let why = notMuted { return why }
             guard let now = current, !now.dirty || names[now.presetIndex] != nil || mayDrop else { return "the pedal has not just said that there are no unsaved edits to lose" }
             return footswitch == 4 || before.preset.dump.footswitch[FootswitchSlot(rawValue: footswitch)!] == preset ? nil : "preset \(preset + 1) is not on that footswitch"
@@ -106,7 +109,7 @@ public final class LastCheck: @unchecked Sendable {
                 state = (StateDump.parse(body), now()); switchedOff = false
                 let entries = f[18].compactMap(\.bytes)
                 if entries.count == Snapshot.presetCount { listed = (entries, now()) } else if !f[18].isEmpty { listed = nil }
-            case 66: muted = ProtoFields.whole(body).map { _ in (DeviceSettings.parse(body).muteOutputs, now()) }
+            case 66: muted = Snapshot.outputMuted(body).map { ($0, now()) }
             case 31: if let f = ProtoFields.whole(body), f.int(3) != nil, f.int(4) ?? 0 != 0 { switchedOff = true }
             case 29: state = nil; muted = nil; listed = nil
             default: break

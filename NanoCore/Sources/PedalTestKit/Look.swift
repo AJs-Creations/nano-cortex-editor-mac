@@ -25,6 +25,9 @@ public struct LookResult: Sendable {
 }
 
 public actor Look {
+    /// The version of what a read-only session checks. A writing test builds only on one made with the same. Any change to what
+    /// is asked, compared or required gets a new number (`FourthReviewTests` notices a change to the code).
+    public static let checks = 3
     private let connector: any KitConnector, folder: RunFolder, show: @Sendable (String) -> Void, echo: (@Sendable (String) -> Void)?
     private var findings: [Finding] = [], report: [String] = [], open: [String] = []
 
@@ -38,8 +41,9 @@ public actor Look {
     public func run() async throws -> LookResult {
         let run = try folder.create("look"), log = try folder.log(of: run, echo: echo)
         var record = try run.record()
+        record.checks = Self.checks
         say("Read-only session. Nothing is changed on the pedal.")
-        say("Folder: \(run.folder.path)")
+        say("Folder: \(run.folder.path)"); say("Checks: version \(Self.checks)")
         var stopped: KitError?
         do {
             let wire = try await Wire.open(connector, expecting: nil, check: LastCheck(mayWrite: false), log: log)
