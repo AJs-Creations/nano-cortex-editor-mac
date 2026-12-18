@@ -113,20 +113,24 @@ struct LinkPolicy {
     /// This connect goes past the remembered device: it failed `maxAttempts` times.
     private(set) var skipRemembered = false
 
-    init(memory: any PedalMemory) { self.memory = memory }
+    /// The one device this policy may connect to, whatever advertises nearby (the pedal test kit); nil: any Nano.
+    let only: String?
+
+    init(memory: any PedalMemory, only: String? = nil) { self.memory = memory; self.only = only }
 
     /// Someone asked to connect (Connect, ⌘K, connect at launch): a fresh count.
     mutating func begin() { attempts = [:]; skipRemembered = false }
 
     /// The device a connect goes to first, or nil to scan.
     var target: String? {
+        if let only { return only }
         guard !skipRemembered, let id = memory.identifier, !notNano.contains(id) else { return nil }
         return id
     }
 
     /// A scan result (the scan only reports devices that advertise A002/A003): connect to it?
     func accepts(identifier: String, name: String) -> Bool {
-        guard !notNano.contains(identifier) else { return false }
+        guard !notNano.contains(identifier), only == nil || only == identifier else { return false }
         return name.isEmpty || name.range(of: Self.namePattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
@@ -151,7 +155,7 @@ struct LinkPolicy {
     /// didFailToConnect: the same device a few times, then (if it was the remembered one) a fresh scan, then stop.
     mutating func connectFailed(identifier: String) -> Next {
         if bump(identifier) < Self.maxAttempts { return .retry }
-        if !skipRemembered, memory.identifier == identifier { skipRemembered = true; return .scan }
+        if only == nil, !skipRemembered, memory.identifier == identifier { skipRemembered = true; return .scan }
         return .giveUp
     }
 
