@@ -647,7 +647,7 @@ final class PedalStore {
         toast("Reading presets and captures from the pedal")
         Task {
             do { let (m, s) = try await session.readAll(); metadata = m; library = nil; await applyState(s, presetLoad: true) }
-            catch { append("Refresh failed: \(error)") }
+            catch { append("Refresh failed: \(error)"); toast("Refresh failed. The names and the sound shown are the ones read before.") }
         }
     }
     /// ⌘↑ / ⌘↓: the neighbouring preset (asks first when there are unsaved edits).

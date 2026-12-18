@@ -57,7 +57,8 @@ public actor Session {
     // Typed-reply waiters
     /// Replies carry no number, but come in the order of the questions: one answers the oldest question that has gone out,
     /// never one still in the queue. `c` nil: a question of the session's own, its answer goes to the event stream.
-    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var sent = false }
+    /// `lists`: asked for the lists too. Their answer has the same type as one with only the state, but each goes to its own question.
+    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var lists = false; var sent = false }
     private var waiters: [UInt32: [Waiter]] = [:]
     private var nextWaiterId: UInt64 = 0
     // FX parameter reads (137 → 138), one at a time: a reply doesn't say which slot it answers (`readFXParams`).
@@ -111,7 +112,12 @@ public actor Session {
     /// Re-reads everything the initial sync reads: preset, capture and IR names plus the current state.
     public func readAll() async throws -> (Metadata, StateDump) {
         let reply = try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: 10)
-        return (Metadata.parse(reply), StateDump.parse(reply))
+        return (try Self.complete(reply), StateDump.parse(reply))
+    }
+
+    private static func complete(_ reply: [UInt8]) throws -> Metadata {
+        guard let m = Metadata.complete(reply) else { throw TransportError.refused("the pedal's lists of presets and slots were not complete") }
+        return m
     }
 
     public func disconnect() async {
@@ -141,7 +147,8 @@ public actor Session {
         tap?(.rx, packet, nil)
         guard let (body, type) = reassembler.feed(packet) else { return }
         if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
-        let asked = waiters[type]?.firstIndex(where: \.sent).map { takeWaiter(type, $0) }
+        let lists = type == 2 && Metadata.hasLists(body)
+        let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst()
             if stateAnswers != .doubtful { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
@@ -292,7 +299,7 @@ public actor Session {
         nextWaiterId += 1
         let id = nextWaiterId
         return try await withCheckedThrowingContinuation { c in
-            waiters[type, default: []].append(Waiter(id: id, c: c))
+            waiters[type, default: []].append(Waiter(id: id, c: c, lists: bytes == Writes.metadataRequest))
             Task {
                 let sent = await self.send(bytes, key: nil, label: label, request: id)
                 if !sent { self.fail(waiter: id, type: type, with: TransportError.notConnected) }
@@ -465,7 +472,7 @@ public actor Session {
     }
     /// Re-reads the names (presets, captures, IRs) without touching the current preset.
     public func requestMetadata() async throws -> Metadata {
-        Metadata.parse(try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: 10))
+        try Self.complete(try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: 10))
     }
 
     public func rename(index: Int, name: String) async throws -> Bool {

@@ -306,6 +306,50 @@ final class PresetChangeQueueTests: XCTestCase {
             let questions = await asked(); XCTAssertEqual(questions, 3, how)
         }
     }
+    /// The answer with the lists and one with only the state have the same type: each goes to its own question, in whatever
+    /// order they come, or a Refresh would end with 64 presets without a name.
+    func testTheListsGoToTheQuestionForTheLists() async throws {
+        for (when, full, plain) in [("with the extra state question", 5, 360), ("with the extra state question", 600, 200), ("with a footswitch's state read", 5, 300), ("with a footswitch's state read", 300, 5)] as [(String, UInt64, UInt64)] {
+            let what = "\(when), lists after \(full) ms, state after \(plain) ms", extra = when.contains("extra")
+            let (pedal, session) = try await connected()
+            let names = await pedal.state.presetNames, captures = await pedal.state.captureNames
+            func asked() async -> Int { await pedal.writes.filter { $0 == Writes.stateRequest }.count }
+            func quiet() async throws { while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) } }
+            if extra {
+                await pedal.setReplyDelay(150)
+                async let one = session.requestState(); try await Task.sleep(for: .milliseconds(40)); async let two = session.requestState()
+                while await asked() < 2 { try await Task.sleep(for: .milliseconds(2)) }
+                await pedal.setReplyDelay(plain); _ = try await (one, two)
+                while await asked() < 3 { try await Task.sleep(for: .milliseconds(2)) }
+            }
+            await pedal.setReplyDelay(full)
+            async let refresh = session.readAll()
+            while await pedal.writes.filter({ $0 == Writes.metadataRequest }).count < 2 { try await Task.sleep(for: .milliseconds(2)) }
+            if !extra {
+                await pedal.setReplyDelay(1); await pressed(pedal, await pedal.state.presetIndex); await pedal.setReplyDelay(plain)
+                while await asked() < 1 { try await Task.sleep(for: .milliseconds(2)) }
+            }
+            await session.readFXParams([.pre1])
+            let (lists, _) = try await refresh
+            XCTAssertEqual(lists.presetNames, names, what); XCTAssertEqual(Array(lists.captureNames.prefix(captures.count)), captures, what)
+            try await quiet()
+            await session.setFX(.pre2, on: true); await session.readFXParams([.pre2]); try await quiet()
+            let bad = await pedal.bypassedReads, n = await pedal.writes.filter { Frame.type(of: $0) == 137 }.count
+            XCTAssertEqual(bad, 0, what); XCTAssertGreaterThan(n, 0, "reading goes on, \(what)")
+        }
+    }
+    /// Lists that aren't all there never take the place of the ones read before.
+    func testIncompleteListsAreRefused() async throws {
+        let cuts: [(String, @Sendable (inout DemoState) -> Void)] = [("presets", { $0.presetNames.removeLast() }), ("captures", { $0.captureNames.removeLast($0.captureNames.count - 24) }), ("IRs", { $0.irNames.removeLast($0.irNames.count - 4) })]
+        for (what, cut) in cuts {
+            let (pedal, session) = try await connected()
+            let before = await pedal.state; _ = try await session.readAll()
+            await pedal.mutate(cut)
+            do { _ = try await session.readAll(); XCTFail("accepted without all \(what)") } catch TransportError.refused(let why) { XCTAssertTrue(why.contains("not complete")) }
+            await pedal.mutate { $0 = before }
+            _ = try await session.readAll()
+        }
+    }
     /// The state asked for once more is overdue itself, or crossed by another load: it is asked for again.
     func testTheStateAskedForOnceMoreCanBeLateToo() async throws {
         let (pedal, session) = try await connected()
