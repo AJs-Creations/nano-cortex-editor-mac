@@ -39,17 +39,23 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     private var attempt = 0   // bumps on every scan start, so a stale "not found yet" timer stays quiet
     static let notFoundAfter: TimeInterval = 20
     // The rest is touched on `queue` only.
-    private var policy = LinkPolicy(memory: DefaultsPedalMemory())
+    private var policy: LinkPolicy
     private var setup = GattSetup()
     private var setupToken = 0     // bumps when a setup starts or ends, so a stale setup timeout stays quiet
     private var generation = 0     // bumps when a connect ends, so a scheduled retry stays quiet
     private var life = LinkLife()  // C304/C305 ready on the current link, and whether the next ready one is a reconnect
 
+    /// The device C304/C305 are ready on (CoreBluetooth's id, this Mac's own for that pedal).
+    private var _readyIdentifier: String?
+    var readyIdentifier: String? { lock.lock(); defer { lock.unlock() }; return _readyIdentifier }
+
     var phase: Phase { lock.lock(); defer { lock.unlock() }; return _phase }
     private func setPhase(_ p: Phase) { lock.lock(); _phase = p; lock.unlock(); onPhase?(p) }
     private func log(_ s: String) { onLog?(s) }
 
-    override init() {
+    /// `only`: connect to this device and no other, even when it doesn't answer (the pedal test kit).
+    init(memory: any PedalMemory = DefaultsPedalMemory(), only: String? = nil) {
+        policy = LinkPolicy(memory: memory, only: only)
         super.init()
         central = CBCentralManager(delegate: self, queue: queue)
     }
@@ -171,6 +177,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
         setupToken += 1
         let startSession = life.becameReady(callerWaiting: !readyWaiters.isEmpty)   // a connect() caller starts its own session
         policy.ready(identifier: p.identifier.uuidString, name: p.name)   // only now is the pedal remembered
+        lock.lock(); _readyIdentifier = p.identifier.uuidString; lock.unlock()
         log("C305 notifications on, MTU \(p.maximumWriteValueLength(for: .withResponse))")
         setPhase(.connected(p.name ?? "Nano Cortex"))
         let w = readyWaiters; readyWaiters = []

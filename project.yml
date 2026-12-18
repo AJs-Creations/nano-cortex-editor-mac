@@ -117,6 +117,33 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
         SKIP_INSTALL: YES
+  # Developer tool, not shipped: no target depends on it, so it is in no app bundle and no release. The hardware tests of
+  # docs/PEDAL-TEST-KIT.md over the app's own Bluetooth transport; its logic is the PedalTestKit library of NanoCore.
+  nano-pedal-kit:
+    type: tool
+    platform: macOS
+    sources:
+      - path: PedalKit
+      - path: App/Sources/BluetoothTransport.swift
+      - path: App/Sources/PedalLink.swift
+    dependencies:
+      - package: NanoCore
+        product: NanoCore
+      - package: NanoCore
+        product: PedalTestKit
+    scheme: {}
+    settings:
+      base:
+        PRODUCT_NAME: nano-pedal-kit
+        PRODUCT_BUNDLE_IDENTIFIER: com.community.nanocortex.pedalkit
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "nano-pedal-kit tests a Nano Cortex over Bluetooth."
+        SKIP_INSTALL: YES
   # Unit tests. Not hosted: the app's sources are compiled into the bundle, so running the tests never launches the app
   # (which would connect to the remembered pedal). Left out: the app's entry point, Sparkle and the dev remote. The store
   # tests run the editor (PedalStore, AgentBridge) against NanoCore's fake pedal: no window, no Bluetooth.

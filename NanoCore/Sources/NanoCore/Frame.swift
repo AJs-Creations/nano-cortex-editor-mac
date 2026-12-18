@@ -11,17 +11,14 @@ public enum Frame {
     public static let writeSize = 500
     public static let chunkData = writeSize - 2
 
-    /// Message type carried in the last 4 bytes of a complete (single-packet) frame.
-    public static func type(of packet: [UInt8]) -> UInt32? {
-        guard packet.count >= 6, packet[1] == 0xC0 else { return nil }
-        return LE.u32(packet, packet.count - 4)
+    /// The message of a packet that holds a whole one. The header's length says where it ends, as for the receiver
+    /// (`Reassembler`); a packet with bytes missing or left over is nil, never a guess.
+    public static func message(in packet: [UInt8]) -> (type: UInt32, body: [UInt8])? {
+        guard packet.count >= 6, packet[1] & 0xFE == 0xC0, packet.count == 2 + (Int(packet[0]) | Int(packet[1] & 1) << 8) else { return nil }
+        return (LE.u32(packet, packet.count - 4), Array(packet[2..<(packet.count - 4)]))
     }
-
-    /// Body of a single-packet frame (between the 2-byte header and the 4-byte type).
-    public static func body(of packet: [UInt8]) -> [UInt8]? {
-        guard packet.count >= 6, packet[1] == 0xC0 else { return nil }
-        return Array(packet[2..<(packet.count - 4)])
-    }
+    public static func type(of packet: [UInt8]) -> UInt32? { message(in: packet)?.type }
+    public static func body(of packet: [UInt8]) -> [UInt8]? { message(in: packet)?.body }
 
     /// A single-packet frame for a small message.
     public static func single(body: [UInt8], type: UInt32) -> [UInt8] {

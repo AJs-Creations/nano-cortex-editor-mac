@@ -141,6 +141,19 @@ Without `-demo`, the app connects at launch to the remembered pedal when Setting
 A second instance shares the owner's UserDefaults (same bundle id): put back any setting you change.
 A hidden instance has no window (SwiftUI waits for activation); the dev remote starts with the app all the same.
 
+## Pedal test kit
+`docs/PEDAL-TEST-KIT.md`: `nano-pedal-kit` (target of its own, `PedalKit/main.swift`, logic in
+`NanoCore/Sources/PedalTestKit/`): a read-only session (`look`) and tests that write (`run`, `restore`). Never shipped,
+never linked by the app.
+- **Never run it against a pedal without Anup's go-ahead**; `--dry-run` is free. Its run folders are private (never commit).
+- Writing tests and `restore` are locked until `Reviewed.tests` (`Trial.swift`) names that test on that firmware build. Add one only after
+  the answers it relies on have been reviewed, never to get a test running; the first one is for test 4 alone.
+- It can send only what `KitMessage.swift` lists, under the rules in `LastCheck.swift`. A new message needs a case in both and
+  a test; nothing the kit can't put back gets one.
+- After a change to it run `KIT_EVERY_CUT=1 swift test --package-path NanoCore --filter TrialTests` (up to an hour).
+- A change to what the read-only session checks needs a new number in `Look.checks`: writing tests build only on a session of the same one.
+- `FakePedal(remembersPresets: true)` keeps a sound per preset; the demo leaves it off.
+
 ## AI assistants (MCP)
 The shared contract is the Electron repo's `mcp/` folder; `mcp/` here is a verbatim copy (`node scripts/sync-mcp.js`,
 `--check` exits 1 on a difference; never edit it here, DECISIONS #44). `mcp/PROTOCOL.md` is the spec. Where things live:
