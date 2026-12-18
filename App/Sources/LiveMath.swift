@@ -63,7 +63,7 @@ struct EditRecords: Equatable {
     private(set) var sequence = 0
     /// Grows with every edit the pedal did not take.
     private(set) var failures = 0
-    private var lastSentAt: Date?, lastReportAt: Date?
+    private var lastSentAt: Date?, lastReportAt: Date?, reported = 0
 
     /// An edit shows on screen. `ended` (or `cancelled`) closes it.
     mutating func began(_ key: String) -> Token {
@@ -88,7 +88,7 @@ struct EditRecords: Equatable {
     /// Turned or switched on the pedal itself: nothing is under way, but a save that has gone out doesn't cover it.
     mutating func changedOnPedal() { sequence += 1 }
     /// The pedal reported its dirty state.
-    mutating func pedalReported(at: Date) { lastReportAt = at }
+    mutating func pedalReported(at: Date) { clock += 1; reported = clock; lastReportAt = at }
     /// Another sound was loaded: what was edited before is gone.
     mutating func loaded() { epoch += 1; records = [:]; lastSentAt = nil; sequence += 1 }
     mutating func reset() { loaded(); lastReportAt = nil }
@@ -99,6 +99,8 @@ struct EditRecords: Equatable {
     mutating func seen(_ ask: Int, _ covers: (String) -> Bool) { for (k, r) in records where r.failed > 0 && ask > r.failedAt && covers(k) { records[k]!.failed = 0 } }
     /// An answer to a question asked at `ask` may not know this edit: it was made, or the pedal took it, after that.
     func newer(_ key: String, than ask: Int) -> Bool { records[key].map { $0.waiting > 0 || $0.begun > ask || $0.endedAt > ask } ?? false }
+    /// The pedal reported its dirty state after a question asked at `ask`.
+    func reported(since ask: Int) -> Bool { reported > ask }
     /// The edits a question asked at `ask` can't know.
     func newer(than ask: Int) -> [String] { records.keys.filter { newer($0, than: ask) } }
 

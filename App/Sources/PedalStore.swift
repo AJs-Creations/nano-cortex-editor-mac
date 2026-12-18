@@ -397,7 +397,8 @@ final class PedalStore {
         if loaded { live.gestures.reset(); live.edits.loaded() }   // a knob held for the old preset must not be put on this one; its edits are gone
         let held = heldValues(newerThan: asked)
         state = st
-        dirty = st.dirty
+        // An answer from before an edit doesn't take back the "unsaved" the pedal has reported since.
+        dirty = st.dirty || dirty && !loaded && (asked.map(live.edits.reported(since:)) ?? false)
         liveStateApplied(presetLoad: presetLoad)
         amp = [.gain: st.gain, .level: st.level, .bass: st.bass, .mid: st.mid, .treble: st.treble]
         captureVolumeDb = st.captureVolumeDb

@@ -197,6 +197,21 @@ final class SaveQuestionTests: XCTestCase {
             try await rig.settled()
         }
     }
+    /// Nor does it say "saved" again once the pedal has reported the edit, also with the lists (Refresh).
+    func testAnOlderAnswerDoesNotTakeTheMarkAway() async throws {
+        for refresh in [false, true] {
+            try await StoreRig.with { rig in
+                let store = rig.store, from = await rig.sent(); XCTAssertFalse(store.dirty); await rig.pedal.setReplyDelay(700)
+                let read = store.log.count; if refresh { store.refresh() } else { store.requestState() }
+                try await rig.until("the question") { await rig.types(since: from).contains(1) }; await rig.pedal.setReplyDelay(2)
+                store.setAmp(.gain, 77, commit: true); try await rig.until("the pedal's report") { store.dirty }
+                let end = Date() + 1.2; while Date() < end { XCTAssertTrue(store.dirty, "refresh \(refresh)"); if !store.dirty { break }; try await Task.sleep(for: .milliseconds(2)) }
+                try await rig.settled(); XCTAssertTrue(store.dirtyForPrompt, "refresh \(refresh)"); XCTAssertGreaterThan(store.log.count, read)
+                store.dirty = false; store.setAmp(.gain, 78, commit: true); try await rig.settled(); _ = await store.refreshState(); XCTAssertTrue(store.dirty, "an answer to a later question counts")
+                let saved = await store.save(); XCTAssertTrue(saved.ok); _ = await store.refreshState(); XCTAssertFalse(store.dirty)
+            }
+        }
+    }
     /// The save's answer doesn't take the mark off an edit that isn't in it, also when the pedal's own report is missing.
     func testTheMarkStaysForAnEditAfterTheSave() async throws {
         for late in [false, true] {
