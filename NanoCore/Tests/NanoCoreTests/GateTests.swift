@@ -171,6 +171,103 @@ final class PresetChangeQueueTests: XCTestCase {
         await fulfillment(of: [back], timeout: 2)
         asking.cancel(); await pedal.setHooks(.init())
     }
+    // MARK: reads of an effect's values (137): one of an effect that was off crashed a pedal
+
+    /// A read of Pre FX 1, which is on, waits behind a write that doesn't come back; then something happens, and the write does.
+    private func waitingRead(_ happens: (FakePedal, Session) async throws -> Void) async throws -> (reads: Int, ofEffectsThatWereOff: Int) {
+        let (pedal, session) = try await connected()
+        var h = FakePedal.Hooks(); h.stallCabReads = true; await pedal.setHooks(h)
+        await session.refreshCab(slot: 1); await session.readFXParams([.pre1])
+        try await happens(pedal, session)
+        await pedal.setHooks(.init())
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        return (await pedal.writes.filter { Frame.type(of: $0) == 137 }.count, await pedal.bypassedReads)
+    }
+    private func pressed(_ pedal: FakePedal, _ index: Int) async {
+        await pedal.mutate { $0.presetIndex = index; $0.fxOn[.pre1] = false }
+        await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, UInt64(index)).build())
+    }
+    func testAWaitingEffectReadEndsWithItsPreset() async throws {
+        let r = try await waitingRead { pedal, session in
+            await self.pressed(pedal, 5)
+            while await session.fxReads.pending != nil { await Task.yield() }
+        }
+        XCTAssertEqual(r.ofEffectsThatWereOff, 0); XCTAssertEqual(r.reads, 0)
+    }
+    func testACancelledOrTimedOutEffectReadNeverGoesOut() async throws {
+        let cancelled = try await waitingRead { _, session in await session.cancelFXParamReads() }
+        XCTAssertEqual(cancelled.reads, 0)
+        let late = try await waitingRead { _, session in while await session.fxReads.pending != nil { try await Task.sleep(for: .milliseconds(20)) } }
+        XCTAssertEqual(late.reads, 0)
+    }
+    func testAnEffectSwitchedOffIsNotRead() async throws {
+        let here = try await waitingRead { _, session in Task { await session.setFX(.pre1, on: false) }; try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(here.ofEffectsThatWereOff, 0); XCTAssertEqual(here.reads, 0)
+        let onThePedal = try await waitingRead { pedal, _ in
+            await pedal.mutate { $0.fxOn[.pre1] = false }
+            await pedal.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, Slot.pre1.enableSlot).int(4, 1).build()); try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(onThePedal.ofEffectsThatWereOff, 0); XCTAssertEqual(onThePedal.reads, 0)
+    }
+    /// Asked for between the editor's own preset change and the state that says what is on there.
+    func testNoEffectIsReadBeforeTheNewPresetsStateIsIn() async throws {
+        let (pedal, session) = try await connected()
+        await session.setFX(.pre2, on: true)   // not saved, so loading a preset switches it off again
+        await slow(pedal, 60)
+        async let switched = session.selectPreset(index: 5)
+        while await !session.isBusy { await Task.yield() }
+        await session.readFXParams([.pre2])
+        _ = try await switched
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0)
+    }
+    /// The answer to a question from before the preset change doesn't say what is on in the new one, whatever number it names.
+    func testAnOlderStateDoesNotAllowARead() async throws {
+        for index in [5, nil] {   // another preset, and the same one loaded again
+            let (pedal, session) = try await connected(), same = await pedal.state.presetIndex
+            await pedal.setReplyDelay(150)
+            async let old = session.requestState()
+            while await pedal.writes.last != Writes.stateRequest { await Task.yield() }
+            await pedal.setReplyDelay(1)
+            var h = FakePedal.Hooks(); h.dropStateReads = true; await pedal.setHooks(h)
+            await pressed(pedal, index ?? same)
+            _ = try await old
+            await session.readFXParams([.pre1])
+            while await session.fxReads.pending != nil { try await Task.sleep(for: .milliseconds(5)) }
+            let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0, "\(String(describing: index))")
+        }
+    }
+    /// And an effect that is on is still read: right after the pedal or the editor switched it on, and after a preset change.
+    func testAnEffectThatIsOnIsStillRead() async throws {
+        let (pedal, session) = try await connected()
+        func read(_ slot: Slot, _ n: Int, _ what: String) async throws {
+            await session.readFXParams([slot])
+            while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+            let sent = await pedal.writes.filter { $0 == Writes.fxParamRefresh(slot) }.count; XCTAssertEqual(sent, n, what)
+        }
+        try await read(.pre1, 1, "after connecting")
+        async let state = session.requestState()   // asked before the switch, so its "off" is not news
+        async let on: Void = session.setFX(.pre2, on: true)
+        _ = try await state; await on
+        try await read(.pre2, 1, "switched on here")
+        await pedal.mutate { $0.fxOn[.post1] = true }
+        await pedal.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, Slot.post1.enableSlot).int(4, 0).build()); try await Task.sleep(for: .milliseconds(50))
+        try await read(.post1, 1, "switched on on the pedal")
+        _ = try await session.selectPreset(index: 5); try await read(.pre1, 2, "after a preset change here")
+        await pedal.mutate { $0.presetIndex = 7 }
+        await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 7).build())
+        while await pedal.writes.last != Writes.stateRequest { await Task.yield() }
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        try await read(.pre1, 3, "after one on the pedal")
+        _ = try await session.selectPreset(index: 5); try await read(.pre1, 4, "and back")
+        _ = try await session.assignFootswitch(slot: .ia, presetIndex: 5); try await read(.pre1, 5, "after a footswitch assignment")
+        _ = try await session.request(PresetMove.frame(from: 5, to: 9), label: "move", expecting: PresetMove.reply); _ = try await session.requestState(); try await read(.pre1, 6, "after it was moved")
+        _ = try await session.deletePreset(index: 30); try await read(.pre1, 7, "after another preset was emptied")
+        let loaded = try await session.requestState().presetIndex
+        _ = try await session.deletePreset(index: loaded); try await read(.pre1, 7, "the loaded one was emptied: not before its state is in")
+        let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0)
+    }
+
     func testAnEditWhoseWriteFailsIsCounted() async throws {
         let pedal = FakePedal(); await pedal.setReplyDelay(1)
         let session = Session(transport: pedal); _ = try await session.connect()

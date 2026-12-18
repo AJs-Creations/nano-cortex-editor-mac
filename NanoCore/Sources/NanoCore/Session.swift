@@ -57,7 +57,7 @@ public actor Session {
     // Typed-reply waiters
     /// Replies carry no number, but come in the order of the questions: one answers the oldest question that has gone out,
     /// never one still in the queue. `c` nil: a question of the session's own, its answer goes to the event stream.
-    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var sent = false }
+    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var sent = false; var at = 0 }
     private var waiters: [UInt32: [Waiter]] = [:]
     private var nextWaiterId: UInt64 = 0
     // FX parameter reads (137 → 138), one at a time: a reply doesn't say which slot it answers (`readFXParams`).
@@ -67,6 +67,15 @@ public actor Session {
     private var fxTimer: Task<Void, Never>?
     private var fxDrainTimer: Task<Void, Never>?
     private var fxGeneration: UInt64 = 0
+    /// Which effects the loaded preset has on, by the pedal's own word since it was loaded and the switches written after
+    /// that. Not in it: not known. A read (137) only leaves for an effect that is on here: one of an effect that was off
+    /// crashed a pedal (DECISIONS #52).
+    private var fxOn: [Slot: Bool] = [:]
+    /// Counts preset loads and effect switches, ours and the pedal's. A state counts for `fxOn` only as far as it was asked
+    /// for after the last of them: `loadedAt` for all effects, `switchedAt` for one.
+    private var clock = 0, loadedAt = 0, switchedAt: [Slot: Int] = [:]
+    /// The preset the last load named; a state of another one doesn't count either.
+    private var loadedIndex: Int?
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
     public private(set) var footswitch: Footswitches?
 
@@ -115,7 +124,7 @@ public actor Session {
         queue.removeAll()
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
         waiters.removeAll()
-        resetFXReads()
+        resetFXReads(); fxOn = [:]; loadedIndex = nil
         emit.yield(.disconnected)
     }
 
@@ -125,12 +134,15 @@ public actor Session {
         tap?(.rx, packet, nil)
         guard let (body, type) = reassembler.feed(packet) else { return }
         if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
-        if let i = waiters[type]?.firstIndex(where: \.sent), let c = takeWaiter(type, i).c {
+        let asked = waiters[type]?.firstIndex(where: \.sent).map { takeWaiter(type, $0) }
+        if type == 2, let asked { heardEffects(StateDump.parse(body), askedAt: asked.at) }
+        if let c = asked?.c {
             c.resume(returning: body)
             if type == 2 || type == 77 || type == 145 { return }   // the requester applies these; events are for unsolicited traffic
             if LiveReport.types.contains(type) { return }          // a reply (a settings read), not a report
         }
         if let report = LiveReport.parse(type: type, body: body) {
+            if case .fxEnabled(let slot, let on) = report { switched(slot, on) }
             // The pedal answers an expression read (60) with a `{1:1 3:2}` 64 before its 61: that is not a position.
             if case .expression = report, waiters[61] != nil { return }
             emit.yield(.live(report))
@@ -147,7 +159,7 @@ public actor Session {
             let index = Int(f.int(4) ?? 0)
             let slots = Footswitches.fromPresetSlots(f)
             footswitch = slots
-            cancelFXParamReads()
+            presetLoads(index)
             dropWaitingEdits()
             emit.yield(.presetChangedOnDevice(index: index, footswitch: slots))
             enqueue(Messages.presetChangeAck, key: nil, label: "Preset change ack")
@@ -196,7 +208,7 @@ public actor Session {
         return w
     }
     private func markSent(_ request: UInt64) {
-        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; return } }
+        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; waiters[type]![i].at = clock; return } }
     }
     /// An edit the editor did not hand over, because the preset it was made for is gone.
     public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
@@ -214,6 +226,7 @@ public actor Session {
     private static func isEdit(_ bytes: [UInt8]) -> Bool { Frame.type(of: bytes).map(presetEdits.contains) ?? false }
 
     private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil) {
+        if let (slot, on) = Self.effectSwitch(bytes), !on { dropFXRead(of: slot) }
         if presetUnread, Self.isEdit(bytes) { unsentEdits += 1; emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
         if let key, let i = queue.firstIndex(where: { $0.key == key }) {
             if queue[i].assistant, !Self.forAssistant { replacedEdits += 1 }
@@ -234,6 +247,10 @@ public actor Session {
         while !queue.isEmpty {
             let job = queue.removeFirst()
             var ok = false
+            if Frame.type(of: job.bytes) == Self.fxRead, !mayReadEffect(job.bytes) { job.waiters.forEach { $0.resume(returning: false) }; continue }
+            let effect = Self.effectSwitch(job.bytes)
+            if let effect { switched(effect.slot, false) }   // on only once that write is through
+            noteLoad(job.bytes)
             if connected {
                 emit.yield(.log("TX " + job.label))
                 tap?(.tx, job.bytes, job.label)
@@ -241,6 +258,7 @@ public actor Session {
                 do { try await transport.write(job.bytes); ok = true }
                 catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
             }
+            if ok, let effect { switched(effect.slot, effect.on) }
             if !ok, Self.isEdit(job.bytes) { unsentEdits += 1 }
             job.waiters.forEach { $0.resume(returning: ok) }
         }
@@ -286,12 +304,63 @@ public actor Session {
     /// the first reply in that time is dropped, so it can't land on the next block or preset (Electron #31's drain).
     public static let fxCancelHold: Duration = .milliseconds(1200), fxTimeoutHold: Duration = .milliseconds(300)
 
-    /// Drops the queued reads; a read in flight is given up and its late reply drained (`fxCancelHold`).
+    /// Drops the queued reads, also the one waiting among the other writes; a read that went out is given up and its late
+    /// reply drained (`fxCancelHold`).
     public func cancelFXParamReads() {
         fxQueue.removeAll()
-        let hadPending = fxPending != nil
+        giveUpFXRead(hold: Self.fxCancelHold)
+    }
+    private static let fxRead: UInt32 = 137
+    private func giveUpFXRead(hold: Duration) {
+        guard fxPending != nil else { return }
         fxPending = nil; fxTimer?.cancel(); fxTimer = nil
-        if hadPending { holdFXReads(Self.fxCancelHold) }
+        let waiting = queue.count
+        queue.removeAll { Frame.type(of: $0.bytes) == Self.fxRead }
+        if queue.count == waiting { holdFXReads(hold) } else { nextFXRead() }   // one that never went out has no late reply
+    }
+    /// An effect is being switched off: what was asked about it must not go out any more.
+    private func dropFXRead(of slot: Slot) {
+        fxQueue.removeAll { $0 == slot }
+        if fxPending == slot { giveUpFXRead(hold: Self.fxCancelHold) }
+    }
+    private func switched(_ slot: Slot, _ on: Bool) { clock += 1; switchedAt[slot] = clock; fxOn[slot] = on; if !on { dropFXRead(of: slot) } }
+    /// Another preset is loading, or the same one again: nothing is known about its effects until its state has been read.
+    private func presetLoads(_ index: Int?) {
+        clock += 1; loadedAt = clock; switchedAt = [:]; fxOn = [:]; loadedIndex = index
+        cancelFXParamReads()
+    }
+    /// The same for what the editor is about to write.
+    private func noteLoad(_ bytes: [UInt8]) {
+        let f = Frame.body(of: bytes).map(ProtoFields.parse)
+        switch Frame.type(of: bytes) {
+        case MessageType.setPresetSlots.rawValue:   // a preset change, or a footswitch assignment (-1), which reloads the same one
+            let i = Int32(truncatingIfNeeded: f?.int(4) ?? 0); presetLoads(i < 0 ? loadedIndex : Int(i))
+        case 50 where Int(f?.int(3) ?? 0) == loadedIndex: presetLoads(loadedIndex)   // the loaded preset is emptied
+        case PresetMove.request: loadedIndex = nil   // the loaded preset may get another number
+        default: break
+        }
+    }
+    private func heardEffects(_ d: StateDump, askedAt: Int) {
+        guard askedAt >= loadedAt, loadedIndex == nil || loadedIndex == d.presetIndex else { return }
+        loadedIndex = d.presetIndex
+        for slot in Slot.allCases where askedAt >= switchedAt[slot] ?? 0 {
+            let on = d.fx[slot.rawValue]?.on == true
+            fxOn[slot] = on; if !on { dropFXRead(of: slot) }
+        }
+    }
+    /// The slot and the direction of an effect's on/off write.
+    private static func effectSwitch(_ bytes: [UInt8]) -> (slot: Slot, on: Bool)? {
+        guard Frame.type(of: bytes) == 31, let body = Frame.body(of: bytes), case .fxEnabled(let slot, let on)? = LiveReport.parse(type: 31, body: body) else { return nil }
+        return (slot, on)
+    }
+    /// The last look before a read goes out: the preset and the switch may have changed while it waited.
+    private func mayReadEffect(_ bytes: [UInt8]) -> Bool {
+        let n = Frame.body(of: bytes).flatMap { ProtoFields.parse($0).int(3) }
+        if let slot = Slot.allCases.first(where: { $0.modelSlot == n }), fxOn[slot] == true { return true }
+        emit.yield(.log("FX parameter refresh not sent: the effect is off, or its preset has not been read yet"))
+        fxPending = nil; fxTimer?.cancel(); fxTimer = nil
+        nextFXRead()
+        return false
     }
     /// The FX read in flight, the queue behind it and whether a late reply is being drained (tests, the dev remote).
     public var fxReads: (pending: Slot?, queued: [Slot], draining: Bool) { (fxPending, fxQueue, fxDraining) }
@@ -332,8 +401,7 @@ public actor Session {
     private func fxReadTimedOut(_ generation: UInt64) {
         guard generation == fxGeneration, let slot = fxPending else { return }
         emit.yield(.log("FX parameter refresh timed out for \(slot.title)"))
-        fxPending = nil; fxTimer = nil
-        holdFXReads(Self.fxTimeoutHold)
+        giveUpFXRead(hold: Self.fxTimeoutHold)
     }
     private func fxReplied(_ floats: [Float]) {
         if let slot = fxPending {
@@ -356,7 +424,8 @@ public actor Session {
     public func selectPreset(index: Int) async throws -> StateDump {
         cancelFXParamReads()   // a read for the old preset must not land on the new one
         presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
-        _ = try await request(Messages.presetChange(index: index, footswitch: footswitch), label: "Preset change \(index + 1)", expecting: 30)
+        do { _ = try await request(Messages.presetChange(index: index, footswitch: footswitch), label: "Preset change \(index + 1)", expecting: 30) }
+        catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
         return try await requestState()
     }
     /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state.
