@@ -65,6 +65,7 @@ final class PresetListTests: XCTestCase {
         XCTAssertTrue(s.openSaveAs(into: 30)); s.openDelete(3); let first = s.firstRead.number; XCTAssertNil(s.presetListRefusal(since: first))
         await s.sessionLost(); XCTAssertNil(s.firstRead.number); XCTAssertFalse(s.saveAsOpen); XCTAssertNil(s.deleteTarget); XCTAssertNotNil(s.metadata, "still shown")
         await pedal.mutate { $0.presetNames.removeLast() }; await s.startSession()
+        XCTAssertNil(s.metadata); XCTAssertNil(s.state, "the connect card, with Try again"); XCTAssertNil(s.footswitch)
         await nothingGoes(s, b, pedal, "reconnected, not read", says: "Press Refresh"); await assistantGetsNothing(b, "reconnected, not read")
         await pedal.mutate { $0.presetNames.append("") }; s.refresh(); try await until("the lists") { s.presetListRefusal == nil }
         XCTAssertTrue(s.presetListRefusal(since: first)?.contains("connected again") == true)
@@ -90,6 +91,49 @@ final class PresetListTests: XCTestCase {
             let done = await acting.value; XCTAssertFalse(done, what)
             let sent = await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) }; XCTAssertTrue(Self.byTheList.isDisjoint(with: sent), "\(what): \(sent)"); await s.disconnect()
         }
+    }
+    /// Another pedal answers after the link was lost: other names, another preset, other footswitches. Nothing of the first one is
+    /// told or written any more, from the moment the link is gone.
+    func testNothingOfTheLastPedalIsUsedForTheNext() async throws {
+        let s = store(), b = try bridge(s); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal)
+        _ = await s.ensureLibrary(); s.slotChooser = .init(kind: .cab, name: "x", factory: true, index: 0); let old = s.presetNames
+        await s.sessionLost(); XCTAssertNil(s.library); XCTAssertNil(s.slotChooser)
+        await pedal.mutate { $0.presetNames = (0..<64).map { "Other \($0 + 1)" }; $0.presetIndex = 20; $0.footswitch[.ia] = 33 }
+        await pedal.setReplyDelay(250); let back = Task { await s.startSession() }; try await until("the new session") { s.session != nil }
+        let saved = await s.save(); XCTAssertFalse(saved)
+        async let presets = b.call("list_presets", args: .object([:]), client: "test"), status = b.call("get_status", args: .object([:]), client: "test"), current = b.call("get_current_preset", args: .object([:]), client: "test")
+        for (what, o) in [("list_presets", await presets), ("get_status", await status), ("get_current_preset", await current)] {
+            guard case .success(let v) = o else { continue }   // a refusal tells nothing
+            let text = String(decoding: try JSONEncoder().encode(v), as: UTF8.self); for name in old where name.count > 4 { XCTAssertFalse(text.contains("\"\(name)\""), "\(what) tells \(name)") }
+        }
+        await back.value; XCTAssertEqual(s.presetIndex, 20); XCTAssertEqual(s.footswitch?[.ia], 33); await pedal.setReplyDelay(2)
+        let again = await s.save(); XCTAssertTrue(again); let names = await pedal.writes.filter { Frame.type(of: $0) == 3 }.compactMap { Frame.body(of: $0).flatMap { ProtoFields.parse($0).string(5) } }
+        XCTAssertEqual(names, ["Other 21"]); await s.disconnect()
+    }
+    /// A footswitch is pressed while the preview is being stopped: the other preset is still loading when the stop is confirmed
+    /// (`slow` the writes), or has been read by then (`slow` the stop's answer).
+    func testAFootswitchDuringTheStopEndsIt() async throws {
+        for what in ["save", "save as", "delete", "rename", "assign"] { for slowWrites in [true, false] {   // (a move goes by the list alone, whatever plays)
+            let s = store(), how = "\(what), slow writes \(slowWrites)"; await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal)
+            let ir = try await XCTUnwrapAsync(await s.ensureLibrary()).factoryIRs[0]; let playing = await s.startIRPreview(IRRef(factory: true, index: ir.index, name: ir.name)); XCTAssertTrue(playing)
+            while await s.session!.isBusy { try await Task.sleep(for: .milliseconds(3)) }
+            var h = FakePedal.Hooks(); if slowWrites { h.writeDelayMs = 120; await pedal.setHooks(h) } else { await pedal.setReplyDelay(500) }
+            let from = await pedal.writes.count
+            let acting = Task { () -> Bool in
+                switch what {
+                case "save": return await s.save()
+                case "save as": return await s.saveAs(index: 30, name: "Too late") == nil
+                case "delete": return await s.deletePreset(index: 3) == nil
+                case "rename": return await s.rename("Too late") == nil
+                default: return await s.assignFootswitch(.ia, index: 3)
+                }
+            }
+            if slowWrites { try await Task.sleep(for: .milliseconds(40)) } else { try await until("the stop") { await pedal.writes.dropFirst(from).contains { Frame.type(of: $0) == 148 } }; await pedal.setReplyDelay(2) }
+            await pedal.mutate { $0.presetIndex = 9; $0.dirty = false }; await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 9).build())
+            let done = await acting.value; XCTAssertFalse(done, how)
+            let sent = await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) }; XCTAssertTrue(Self.byTheList.isDisjoint(with: sent.filter { $0 != 29 }), "\(how): \(sent)")
+            await s.disconnect()
+        } }
     }
     func testAnAssistantsDialogOpensOnlyWithTheList() async throws {
         let rig = try await StoreRig(), saving = Task { await rig.call("save_as", ["name": "From outside", "number": 40]) }

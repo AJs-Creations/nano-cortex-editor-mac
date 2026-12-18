@@ -403,7 +403,7 @@ final class AgentBridge {
     // MARK: - state as JSON
 
     func status() -> JSONValue {
-        let connected = store.connected && store.state != nil
+        let connected = store.connected && store.state != nil && store.firstRead.number != nil   // else it is the last connection's
         let a = store.auditions
         let audition: JSONValue = a.capture.phase != .idle ? ["kind": "capture", "name": .string(a.capture.name)]
             : a.ir.active.map { ["kind": "cab", "name": .string($0.name)] } ?? .null

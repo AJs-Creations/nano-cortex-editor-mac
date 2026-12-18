@@ -29,10 +29,9 @@ extension PedalStore {
     func presetListRefusal(since number: Int?) -> String? {
         presetListRefusal ?? (number == nil || number != firstRead.number ? "The pedal was connected again meanwhile. Nothing was changed." : nil)
     }
-    /// Before an action that goes by the list: the list, then the stop of a preview that plays, then the list once more, because
-    /// that stop takes a moment. nil: it may go out now, for the preset that was current when it began.
+    /// Before an action that goes by the list: stops a preview that plays, and looks at the list after that, because the stop
+    /// takes a moment. nil: it may go out now, with the list and for the preset that were there when it began.
     func beginByTheList(_ action: String) async -> String? {
-        if let why = presetListRefusal { return why }
         let list = firstRead.number, from = presetIndex
         if let why = await auditionRefusal(action) { return why }
         return presetListRefusal(since: list) ?? (presetIndex == from ? nil : "The pedal went to another preset. Nothing was changed.")
@@ -58,15 +57,17 @@ extension PedalStore {
         renameRequested = true
         return true
     }
-    /// The link is gone: what these show is from the last connection.
+    /// The link is gone: what these show, and the library's item numbers, are from the last connection. The next one may be to
+    /// another pedal.
     func closePresetSheets() {
+        library = nil; usage = nil; slotChooser = nil; offerSlot = nil; libraryTarget = nil
         saveAsOpen = false; deleteTarget = nil; renameOpen = false; renameRequested = false
         pendingAssignment = nil; footswitchPicker = nil; pendingPreset = nil
     }
 
     /// Reads the lists and the current preset for the first time on this connection, `read` being how.
     func readFirst(_ s: Session, _ read: () async throws -> (Metadata, StateDump)) async {
-        let load = loads.began(expecting: nil)
+        loads.began(expecting: nil)
         firstRead = .reading; error = nil
         do {
             let (meta, st) = try await read()
@@ -84,7 +85,7 @@ extension PedalStore {
             guard session === s else { return }
             firstRead = .failed(Self.why(error))
             self.error = "The presets could not be read from the pedal. " + Self.why(error)
-            if state != nil { finishLoad(load) }   // a reconnect: the last link's values are still on screen
+            state = nil; metadata = nil   // a reconnect: the last link's preset and names are not this one's
         }
     }
     /// After a first read that failed: the connect card's "Try again", and Refresh.

@@ -557,9 +557,7 @@ struct StatusBar: View {
             if let fw = store.state?.firmware { Text("Firmware \(fw)").foregroundStyle(Theme.faint).lineLimit(1).fixedSize() }
             if showsLastAction { Text(store.lastAction).foregroundStyle(Theme.faint).lineLimit(1).truncationMode(.tail) }
             Spacer(minLength: 0)
-            if store.state != nil, store.link == .connected, case .failed = store.firstRead {
-                Text("The pedal was not read again. Refresh to try again.").foregroundStyle(Theme.warn).lineLimit(1).fixedSize().accessibilityIdentifier("notSynced")
-            } else if store.state != nil, store.reorder.knowledge.unknown {
+            if store.state != nil, store.reorder.knowledge.unknown {
                 Text(PresetKnowledge.status).foregroundStyle(Theme.warn).lineLimit(1).fixedSize().accessibilityIdentifier("presetUnknown")
             } else if store.state != nil {
                 Text(store.dirty ? "Unsaved edits. Press ⌘S to commit them to the preset." : "Preset matches the pedal.").foregroundStyle(store.dirty ? Theme.warn : Theme.faint).lineLimit(1).fixedSize()
