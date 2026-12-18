@@ -237,6 +237,19 @@ final class PresetChangeQueueTests: XCTestCase {
             let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0, "\(String(describing: index))")
         }
     }
+    /// An answer that comes after its time limit is taken for the answer to the next question; the preset it names gives it away.
+    func testALateStateOfThePresetBeforeDoesNotAllowARead() async throws {
+        let (pedal, session) = try await connected()
+        await pedal.setReplyDelay(300)
+        do { _ = try await session.requestState(timeout: 0.1); XCTFail("answered in time") } catch {}
+        var h = FakePedal.Hooks(); h.dropStateReads = true; await pedal.setHooks(h)
+        await pedal.setReplyDelay(1); await pressed(pedal, 5)
+        while await pedal.writes.filter({ $0 == Writes.stateRequest }).count < 2 { try await Task.sleep(for: .milliseconds(5)) }   // the session asks about the new one
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }   // the late answer took the place of the one that never comes
+        await session.readFXParams([.pre1])
+        while await session.fxReads.pending != nil { try await Task.sleep(for: .milliseconds(5)) }
+        let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0)
+    }
     /// And an effect that is on is still read: right after the pedal or the editor switched it on, and after a preset change.
     func testAnEffectThatIsOnIsStillRead() async throws {
         let (pedal, session) = try await connected()
@@ -246,9 +259,11 @@ final class PresetChangeQueueTests: XCTestCase {
             let sent = await pedal.writes.filter { $0 == Writes.fxParamRefresh(slot) }.count; XCTAssertEqual(sent, n, what)
         }
         try await read(.pre1, 1, "after connecting")
+        await pedal.setReplyDelay(100)
         async let state = session.requestState()   // asked before the switch, so its "off" is not news
-        async let on: Void = session.setFX(.pre2, on: true)
-        _ = try await state; await on
+        while await pedal.writes.last != Writes.stateRequest { await Task.yield() }
+        await pedal.setReplyDelay(1)
+        await session.setFX(.pre2, on: true); _ = try await state
         try await read(.pre2, 1, "switched on here")
         await pedal.mutate { $0.fxOn[.post1] = true }
         await pedal.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, Slot.post1.enableSlot).int(4, 0).build()); try await Task.sleep(for: .milliseconds(50))
