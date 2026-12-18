@@ -29,6 +29,14 @@ extension PedalStore {
     func presetListRefusal(since number: Int?) -> String? {
         presetListRefusal ?? (number == nil || number != firstRead.number ? "The pedal was connected again meanwhile. Nothing was changed." : nil)
     }
+    /// Before an action that goes by the list: the list, then the stop of a preview that plays, then the list once more, because
+    /// that stop takes a moment. nil: it may go out now, for the preset that was current when it began.
+    func beginByTheList(_ action: String) async -> String? {
+        if let why = presetListRefusal { return why }
+        let list = firstRead.number, from = presetIndex
+        if let why = await auditionRefusal(action) { return why }
+        return presetListRefusal(since: list) ?? (presetIndex == from ? nil : "The pedal went to another preset. Nothing was changed.")
+    }
     private func told(_ refusal: String?) -> Bool { if let refusal { append("Refused: " + refusal); toast(refusal) }; return refusal != nil }
 
     /// Every way to these sheets: the buttons, the menu, the keyboard, an assistant. True when it opens.

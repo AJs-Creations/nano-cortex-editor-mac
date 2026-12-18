@@ -533,9 +533,7 @@ final class PedalStore {
     /// (`requestAssignment`). Only from an explicit user action. True once the pedal took it.
     @discardableResult
     func assignFootswitch(_ slot: FootswitchSlot, index: Int) async -> Bool {
-        let list = firstRead.number
-        guard await stopAnyAudition("the footswitch assignment") else { return false }
-        if let why = presetListRefusal(since: list) { toast(why); return false }
+        if let why = await beginByTheList("the footswitch assignment") { toast(why); return false }
         guard let session else { return false }
         abandonTempo()   // the pedal reloads the preset
         let load = loads.began(expecting: nil); defer { finishLoad(load) }
@@ -571,11 +569,8 @@ final class PedalStore {
     }
     func saveAndSwitch(_ index: Int) { Task { if await save() { switchPreset(index) } else { pendingPreset = nil; toast("Save failed; staying on this preset.") } } }
     func save() async -> Bool {
-        if let why = presetListRefusal { toast(why); return false }   // its name comes from the list too
-        let list = firstRead.number, from = presetIndex
-        guard await stopAnyAudition("Save") else { return false }
-        if let why = presetListRefusal(since: list) { toast(why); return false }
-        guard let session, let st = state, st.presetIndex == from else { toast("The pedal went to another preset. Nothing was saved."); return false }
+        if let why = await beginByTheList("Save") { toast(why); return false }   // its name comes from the list too
+        guard let session, let st = state else { return false }
         await flushTempo()   // 2.3+: the pending tempo write and the screen's close go out before the save frame
         do {
             let ok = try await session.save(index: st.presetIndex, name: presetName(st.presetIndex) == "Empty" ? "Preset \(st.presetIndex + 1)" : presetName(st.presetIndex))
@@ -587,14 +582,11 @@ final class PedalStore {
     /// Writes the live state into another preset slot under `name`, then switches to it. The original keeps
     /// its saved state (the pedal drops the unsaved edits on the switch). Only ever from an explicit user action.
     func saveAs(index: Int, name: String) async -> String? {
-        if let why = presetListRefusal { return why }
-        let list = firstRead.number, from = presetIndex
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         if trimmed.count < 4 { return "Preset name must have at least 4 characters." }
         if trimmed.utf8.count > 64 { return "Preset name is too long." }
-        if let refusal = await auditionRefusal("Save as") { return refusal }
-        if let why = presetListRefusal(since: list) { return why }
-        guard let session, presetIndex == from else { return "The pedal went to another preset. Nothing was saved." }
+        if let why = await beginByTheList("Save as") { return why }
+        guard let session else { return "Not connected" }
         do {
             guard try await session.save(index: index, name: trimmed) else { return "The pedal refused to save." }
             metadata?.presetNames[index] = trimmed
@@ -617,10 +609,7 @@ final class PedalStore {
 
     /// Empties a preset slot on the pedal (type 50, PROTOCOL-NOTES §9). Confirmed by the user in a sheet first.
     func deletePreset(index: Int) async -> String? {
-        if let why = presetListRefusal { return why }
-        let list = firstRead.number
-        if let refusal = await auditionRefusal("Delete") { return refusal }
-        if let why = presetListRefusal(since: list) { return why }
+        if let why = await beginByTheList("Delete") { return why }
         guard let session else { return "Not connected" }
         do {
             guard try await session.deletePreset(index: index) else { return "The pedal refused to delete preset \(index + 1)." }
@@ -634,15 +623,11 @@ final class PedalStore {
     }
 
     func rename(_ name: String) async -> String? {
-        if let why = presetListRefusal { return why }
-        guard let st = state else { return "Not connected" }
-        let list = firstRead.number
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         if trimmed.count < 4 { return "Preset name must have at least 4 characters." }
         if trimmed.utf8.count > 64 { return "Preset name is too long." }
-        if let refusal = await auditionRefusal("Rename") { return refusal }
-        if let why = presetListRefusal(since: list) { return why }
-        guard let session, presetIndex == st.presetIndex else { return "The pedal went to another preset. Nothing was renamed." }
+        if let why = await beginByTheList("Rename") { return why }
+        guard let session, let st = state else { return "Not connected" }
         do {
             guard try await session.rename(index: st.presetIndex, name: trimmed) else { return "The pedal refused the new name." }
             metadata?.presetNames[st.presetIndex] = trimmed

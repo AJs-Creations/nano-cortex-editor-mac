@@ -11,6 +11,7 @@ final class StoreRig {
 
     /// `firmware` "2.2.1": the tempo frames from before 2.3.
     init(firmware: String = "2.3.0") async throws {
+        UserDefaults.standard.set(true, forKey: "ai.noActivate")   // of the test runner, not the app's
         log = FileManager.default.temporaryDirectory.appending(path: "nano-store-\(UUID().uuidString)/activity.log")
         store = PedalStore(logFile: log)
         await store.connect(demo: true, firmware: firmware, demoReplyMs: 5)

@@ -25,6 +25,7 @@ final class PresetListTests: XCTestCase {
         let saveAs = await s.saveAs(index: 1, name: "Over something"), delete = await s.deletePreset(index: 1), rename = await s.rename("Another name")
         for why in [saveAs, delete, rename] { XCTAssertTrue(why?.contains(says) == true, "\(what): \(why ?? "done")") }
         let saved = await s.save(), moved = await s.movePreset(from: 3, to: 7), assigned = await s.assignFootswitch(.ia, index: 3)
+        s.notice = nil; _ = await s.movePreset(from: 3, to: 7); XCTAssertTrue(s.notice?.contains(says) == true, "\(what), move: \(s.notice ?? "no notice")")
         XCTAssertFalse(saved, what); XCTAssertFalse(moved, what); XCTAssertFalse(assigned, what)
         XCTAssertFalse(s.saveAsOpen, what); XCTAssertNil(s.deleteTarget, what); XCTAssertFalse(s.renameRequested, what); XCTAssertNil(s.pendingAssignment, what)
         let sent = await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) }
@@ -61,11 +62,12 @@ final class PresetListTests: XCTestCase {
     /// The screen still shows the last connection's names while the pedal comes back, and after that went wrong.
     func testTheNamesOfTheLastConnectionDontCount() async throws {
         let s = store(), b = try bridge(s); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal)
-        XCTAssertTrue(s.openSaveAs(into: 30)); s.openDelete(3)
-        await s.sessionLost(); XCTAssertFalse(s.saveAsOpen); XCTAssertNil(s.deleteTarget); XCTAssertNotNil(s.metadata, "still shown")
+        XCTAssertTrue(s.openSaveAs(into: 30)); s.openDelete(3); let first = s.firstRead.number; XCTAssertNil(s.presetListRefusal(since: first))
+        await s.sessionLost(); XCTAssertNil(s.firstRead.number); XCTAssertFalse(s.saveAsOpen); XCTAssertNil(s.deleteTarget); XCTAssertNotNil(s.metadata, "still shown")
         await pedal.mutate { $0.presetNames.removeLast() }; await s.startSession()
         await nothingGoes(s, b, pedal, "reconnected, not read", says: "Press Refresh"); await assistantGetsNothing(b, "reconnected, not read")
         await pedal.mutate { $0.presetNames.append("") }; s.refresh(); try await until("the lists") { s.presetListRefusal == nil }
+        XCTAssertTrue(s.presetListRefusal(since: first)?.contains("connected again") == true)
         let why = await s.saveAs(index: 30, name: "Now it may"); XCTAssertNil(why); try await until("the switch") { s.presetIndex == 30 && !s.loads.loading }; await s.disconnect()
     }
     /// The connection is lost and made again between the click and the save: while a preview is being stopped.
