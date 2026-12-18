@@ -190,11 +190,11 @@ import XCTest
 
         // Opening the value and leaving it without typing sends nothing; a typed number does; so does a drag.
         let value = app.staticTexts["raw 82"].firstMatch
-        XCTAssertTrue(clickSettled(value, until: app.textFields.matching(NSPredicate(format: "value == 'raw 82'")).firstMatch), "the value field opens")
-        app.typeKey(.return, modifierFlags: [])
+        let field = app.textFields.matching(NSPredicate(format: "value == 'raw 82'")).firstMatch
+        XCTAssertTrue(clickSettled(value, until: field), "the value field opens")
+        field.click(); field.typeKey(.return, modifierFlags: [])   // it opens without the keyboard focus
         XCTAssertTrue(value.waitForExistence(timeout: 5), "still the pedal's value")
         XCTAssertTrue(app.staticTexts["Raw value 82"].firstMatch.exists)
-        let field = app.textFields.matching(NSPredicate(format: "value == 'raw 82'")).firstMatch
         XCTAssertTrue(clickSettled(value, until: field))
         field.click(); field.typeKey("a", modifierFlags: .command); field.typeText("40%\r")
         XCTAssertTrue(app.staticTexts["Reduction 40%"].firstMatch.waitForExistence(timeout: 5), "a typed value is sent")
