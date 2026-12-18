@@ -19,6 +19,7 @@ The release workflow copies the section of a version into its GitHub Release not
   When an answer of the pedal is late, effect values are not read until it has come and the pedal was asked once more, or it was
   connected again. A question that could not be sent no longer keeps them from being read, and after a footswitch assignment
   the preset is always read again: the pedal then plays the saved version.
+  If an answer never comes, effect values stay unread until the next connection, and the editor says so.
 - **Refresh** keeps the preset, capture and cab names when the pedal's answer is not complete, and says that it failed. It could
   show used presets as empty when another read crossed it.
 - **AI assistants** wait while a preset loads or the editor has just connected, instead of working with the old values. A

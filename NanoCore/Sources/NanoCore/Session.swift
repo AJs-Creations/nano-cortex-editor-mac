@@ -13,6 +13,9 @@ public enum SessionEvent: Sendable {
     case dirty(Bool)
     case presetChangedOnDevice(index: Int, footswitch: Footswitches)
     case fxParams(Slot, [Float])
+    /// No effect values are read any more, for longer than an answer takes: one to a question about the state never came. Until
+    /// the pedal is connected again, as a rule; `false` when they are read again after all.
+    case effectReadsStopped(Bool)
     case cab(CabSettings)
     case tuner(TunerReading?)
     case tunerMode(on: Bool)
@@ -83,13 +86,27 @@ public actor Session {
     /// answer, or a new link, allows reads again.
     private var statesAsked: [(number: Int, clock: Int)] = [], stateNumber = 0
     private enum StateAnswers { case certain, doubtful, checking }
-    private var stateAnswers = StateAnswers.certain
+    private var stateAnswers = StateAnswers.certain { didSet { watchDoubt() } }
+    private var doubtTimer: Task<Void, Never>?, saidStopped = false
+    /// How long reads may wait for an overdue state before the editor says so.
+    public static let doubtPatience: Duration = .seconds(10)
+    private let doubtPatience: Duration
+    private func watchDoubt() {
+        guard stateAnswers == .certain else {
+            if doubtTimer == nil { doubtTimer = Task { [doubtPatience] in try? await Task.sleep(for: doubtPatience); if !Task.isCancelled { sayStopped(true) } } }
+            return
+        }
+        doubtTimer?.cancel(); doubtTimer = nil
+        if saidStopped { sayStopped(false) }
+    }
+    private func sayStopped(_ stopped: Bool) { saidStopped = stopped; emit.yield(.effectReadsStopped(stopped)) }
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
     public private(set) var footswitch: Footswitches?
 
     /// `tap` sees every raw packet in both directions (session recording); it must not block.
-    public init(transport: any NanoTransport, tap: PacketTap? = nil) {
+    public init(transport: any NanoTransport, tap: PacketTap? = nil, doubtPatience: Duration = Session.doubtPatience) {
         self.transport = transport
+        self.doubtPatience = doubtPatience
         self.tap = tap
         var c: AsyncStream<SessionEvent>.Continuation!
         events = AsyncStream { c = $0 }

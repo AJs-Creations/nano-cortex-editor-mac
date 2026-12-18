@@ -440,6 +440,27 @@ final class PresetChangeQueueTests: XCTestCase {
             let n = await reads(pedal), bad = await pedal.bypassedReads; XCTAssertEqual(n, 1, "own too \(ownToo)"); XCTAssertEqual(bad, 0)
         }
     }
+    /// An answer that never comes: effect values stay unread, and the session says so, once; also when they are read again.
+    func testALostAnswerIsTold() async throws {
+        let pedal = FakePedal(), session = Session(transport: pedal, doubtPatience: .milliseconds(150))
+        let told = Told(), listening = Task { for await e in session.events { if case .effectReadsStopped(let s) = e { await told.add(s) } } }
+        _ = try await session.connect(); var h = FakePedal.Hooks(); h.dropStateReads = true; await pedal.setHooks(h)
+        do { _ = try await session.requestState(timeout: 0.05); XCTFail("answered") } catch {}
+        try await Task.sleep(for: .milliseconds(60)); let early = await told.all; XCTAssertEqual(early, [], "it may only be late")
+        let end = Date() + 5; while await told.all.isEmpty, Date() < end { try await Task.sleep(for: .milliseconds(5)) }
+        await pedal.setHooks(.init()); _ = try await session.requestState(); try await Task.sleep(for: .milliseconds(300))
+        let once = await told.all, n = await reads(pedal); XCTAssertEqual(once, [true]); XCTAssertEqual(n, 0)
+        await pedal.notifyAsPedal(type: 2, body: StateEncoder.dump(await pedal.state, withLists: false))   // it comes after all
+        while await told.all.count < 2, Date() < end + 5 { try await Task.sleep(for: .milliseconds(5)) }
+        let both = await told.all; XCTAssertEqual(both, [true, false]); await session.disconnect(); listening.cancel()
+    }
+    private actor Told { var all: [Bool] = []; func add(_ b: Bool) { all.append(b) } }
+    func testTheNoteOfAnEffectThatCannotBeRead() {
+        var b = FXSlotState(model: Models.byId("1B", in: "pre1"), on: true); XCTAssertNotNil(b.model)
+        XCTAssertEqual(b.readNote(stopped: true), FXSlotState.stoppedNote); XCTAssertEqual(b.readNote(stopped: false), b.readNote)
+        b.on = false; XCTAssertEqual(b.readNote(stopped: true), b.readNote, "an effect that is off is never read")
+        b.on = true; b.applyRead([0.5, 0.5, 0.5], preset: 0); XCTAssertNil(b.readNote(stopped: true), "its values are known")
+    }
     /// The link said it failed, and the pedal got it all the same: that answer is from before the same preset was loaded again.
     func testTheAnswerToARefusedQuestionAllowsNoRead() async throws {
         for (old, new) in [(300, 1), (150, 400)] as [(UInt64, UInt64)] {

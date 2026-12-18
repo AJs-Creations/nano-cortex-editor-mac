@@ -49,6 +49,8 @@ final class PedalStore {
     /// The pedal's dirty report (115, state field 41): the unsaved-changes mark, Save and Discard. The prompts also count
     /// an edit still on its way (`dirtyForPrompt`, PedalStore+Live.swift).
     var dirty = false
+    /// The session reads no effect values: an answer of the pedal never came (DECISIONS #52).
+    var effectReadsStopped = false
     /// Live pedal sync and the in-flight edit guard, monitoring, preset moves (PedalStore+Live, +Monitoring, PresetReorder).
     let live = LiveSync()
     let monitor = MonitoringState()
@@ -448,6 +450,10 @@ final class PedalStore {
         case .dirty(let d): applyDirtyReport(d)
         case .presetChangedOnDevice(let i, let slots): append("Preset changed on the pedal: \(i + 1)"); abandonTempo(); livePresetChangedOnDevice(); pedalChangedPreset(to: i); state?.footswitch = slots; endAuditionsAfterPedalPresetChange()
         case .library(let l): library = l
+        case .effectReadsStopped(let stopped):
+            effectReadsStopped = stopped
+            append(stopped ? "Effect values are not read: an answer of the pedal never came" : "Effect values are read again")
+            if stopped { toast("Effect values can’t be read now. Disconnect and connect again to read them.") }
         case .fxParams(let slot, let floats):
             guard var b = blocks[slot], b.model != nil, b.unknownId == nil else { return }
             let held = heldValues()

@@ -164,7 +164,7 @@ struct InspectorView: View {
         return VStack(alignment: .leading, spacing: 0) {
             if let model, let block {
                 // pro/ui.js `.fx-read-status`: the values aren't a live read (saved values, or not read yet).
-                if let note = block.readNote {
+                if let note = block.readNote(stopped: store.effectReadsStopped) {
                     Text(note).font(Theme.font(13)).foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
                         .padding(.bottom, 13).accessibilityIdentifier("fxReadStatus")
                 }

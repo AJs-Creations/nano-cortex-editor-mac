@@ -106,6 +106,9 @@ public struct FXSlotState: Equatable, Sendable {
     public func valuesKnown(preset: Int) -> Bool { model == nil || (loaded && !fromSaved && self.preset == preset) }
     /// The values to keep for later (`FXSavedValues.save`): only once they were read or restored.
     public var floatsToSave: [Float]? { loaded ? model?.wireFloats(values) : nil }
+    public static let stoppedNote = "The pedal left a question of the editor unanswered, so the values of effects can’t be read now. Disconnect and connect again to read them."
+    /// `readNote` while the session reads no values (`SessionEvent.effectReadsStopped`).
+    public func readNote(stopped: Bool) -> String? { readNote.map { stopped && on ? Self.stoppedNote : $0 } }
     /// The note above the parameters while they aren't a live read (pro/ui.js `.fx-read-status`); nil once they are.
     public var readNote: String? {
         guard model != nil, unknownId == nil, fromSaved || !loaded else { return nil }
