@@ -116,10 +116,13 @@ default: print(usage); exit(["help", "--help"].contains(command) ? 0 : 64)
 }
 
 func summary(_ r: TrialResult) -> Int32 {
-    if let s = r.stopped { print("\nThe test stopped early: \(s)") }
-    print(r.restored ? "\nThe pedal is as it was before." : r.accepted ? "\nThe pedal is as it was before, apart from your own changes. The run is closed." : "\nThe pedal is NOT confirmed as it was before. See above, then run: nano-pedal-kit restore")
+    if !r.findings.isEmpty || r.stopped != nil {
+        let no = r.findings.filter { $0.ok == false }.count
+        print("\nTest: " + (r.stopped.map { "stopped early. \($0)" } ?? (no == 0 ? "passed, every observation was as hoped." : "NOT passed, \(no) observation\(no == 1 ? " was" : "s were") not as hoped (the lines with NO).")))
+    }
+    print(r.restored ? "Pedal: as it was before." : r.accepted ? "Pedal: as it was before, apart from your own changes. The run is closed." : "Pedal: NOT confirmed as it was before. See above, then run: nano-pedal-kit restore")
     print("The folder is private: it holds your preset names and the pedal's serial number.")
-    return r.restored || r.accepted ? (r.stopped == nil ? 0 : 1) : 2
+    return r.restored || r.accepted ? (r.passed ? 0 : 1) : 2
 }
 
 do {
@@ -134,7 +137,8 @@ do {
         if let test {
             let build = try folder.runs().first?.record().pedal?.build ?? ""
             let r = try await Trial(pedal, folder, DryPerson(), reviewed: [build], presets: presets, pace: 0, echo: echo).run(test)
-            ok = ok && r.restored && r.stopped == nil
+            _ = summary(r)
+            ok = ok && r.restored && r.stopped == nil   // about the kit: what the made-up pedal "answers" is no result
         }
         try FileManager.default.removeItem(at: root)
         print("\nDry run finished; nothing was kept.")

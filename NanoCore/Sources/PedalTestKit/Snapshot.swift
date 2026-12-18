@@ -31,8 +31,9 @@ public struct PresetState: Codable, Equatable, Sendable {
         if f.first(31)?.bytes?.count != Slot.allCases.count { out.append("the state has no on/off list of the 5 effects (field 31)") }
         let d = dump
         if d.cabOn, !d.cabFromLibrary {
-            let tone = cab.flatMap { ProtoFields.whole(Hex.bytes($0)) }?.message(8)
-            if tone == nil { out.append("the cab's settings are missing") }
+            let reply = cab.flatMap { ProtoFields.whole(Hex.bytes($0)) }, tone = reply?.message(8)
+            if ![1, 2, 3].contains(where: { tone?.first($0)?.float32 != nil }) { out.append("the cab's settings are missing") }
+            if (reply?.message(5)?.string(2) ?? "").isEmpty { out.append("the answer about the cab doesn't say which cab it is") }
         }
         if let effects {
             for slot in Slot.allCases {
@@ -61,18 +62,36 @@ public struct Snapshot: Codable, Equatable, Sendable {
 
     public var activePreset: Int { preset.dump.presetIndex }
     public var muted: Bool { DeviceSettings.parse(Hex.bytes(settings)).muteOutputs }
+    /// Expected fields that the pedal left out. It leaves out zeros, so each may be a zero, or missing.
+    public var leftOut: [String] {
+        let s = ProtoFields.parse(Hex.bytes(settings))
+        return Self.settingsFields.filter { s.first($0) == nil }.map { "the settings have no field \($0)" + (Compare.settingNames[$0].map { " (\($0))" } ?? "") }
+    }
+    /// What both recorded answers to 65 hold besides their status and name. Not the two mutes and field 12: those are left
+    /// out when off (PROTOCOL-NOTES, "Global settings").
+    static let settingsFields = [6, 7, 8, 13, 14, 17]
     public var footswitches: Footswitches { preset.dump.footswitch }
     /// The list entry of a preset nobody has saved to, as recorded from a pedal: no name, an empty author, nothing else.
     static let emptyRecord: [UInt8] = ProtoWriter().message(4, ProtoWriter().string(1, "").string(2, "")).build()
+    static func isEmpty(_ entry: [UInt8]) -> Bool { entry == emptyRecord }
+    /// The name in a list entry that can be read to its end; nil for a damaged one and one without a name.
+    static func name(in entry: [UInt8]) -> String? { ProtoFields.whole(entry)?.string(1).flatMap { $0.isEmpty ? nil : $0 } }
     /// Presets that are certainly empty by their entry, not loaded and on no footswitch.
     var freePresets: [Int] {
-        records(18).enumerated().filter { $0.element == Self.emptyRecord }.map(\.offset).filter { i in i != activePreset && !FootswitchSlot.allCases.contains { footswitches[$0] == i } }
+        records(18).enumerated().filter { Self.isEmpty($0.element) }.map(\.offset).filter { i in i != activePreset && !FootswitchSlot.allCases.contains { footswitches[$0] == i } }
     }
     func records(_ field: Int) -> [[UInt8]] { ProtoFields.parse(Hex.bytes(lists))[field].compactMap(\.bytes) }
     public var presetNames: [String] { records(18).map { ProtoFields.parse($0).string(1) ?? "" } }
 
     /// Why this snapshot can't be relied on; empty = complete.
     public var gaps: [String] {
+        var out = listGaps
+        if StateDump.parse(Hex.bytes(lists)).presetIndex != activePreset { out.append("the lists and the state name different loaded presets") }
+        if pedal.serial.isEmpty || !pedal.build.hasPrefix(preset.dump.firmware ?? "?") { out.append("the firmware in the state is not the one the pedal gave with its serial number") }
+        return out + preset.gaps
+    }
+    /// The same for the lists and the settings alone.
+    var listGaps: [String] {
         guard let l = ProtoFields.whole(Hex.bytes(lists)) else { return ["the lists can't be read to their end"] }
         var out: [String] = []
         for (field, count, what) in [(18, Self.presetCount, "presets"), (17, Self.captureCount, "capture slots"), (19, Self.cabCount, "cab slots")] {
@@ -80,10 +99,8 @@ public struct Snapshot: Codable, Equatable, Sendable {
             for (i, r) in l[field].enumerated() where (r.bytes.flatMap(ProtoFields.whole)?.fields.isEmpty ?? true) { out.append("entry \(i + 1) of the \(what) is empty or damaged") }
         }
         let s = ProtoFields.whole(Hex.bytes(settings))
-        if s?.int(1) != 1 || s?.string(5) == nil { out.append("the settings are missing") }
-        if StateDump.parse(Hex.bytes(lists)).presetIndex != activePreset { out.append("the lists and the state name different loaded presets") }
-        if pedal.serial.isEmpty || !pedal.build.hasPrefix(preset.dump.firmware ?? "?") { out.append("the firmware in the state is not the one the pedal gave with its serial number") }
-        return out + preset.gaps
+        if s?.int(1) != 1 || s?.int(3) != 1 || (s?.string(5) ?? "").isEmpty { out.append("the settings are missing") }
+        return out
     }
 }
 

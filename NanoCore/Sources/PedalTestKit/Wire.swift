@@ -9,6 +9,8 @@ public enum KitError: Error, Equatable, CustomStringConvertible {
     case refused(String)
     case unexpected(String)
     case linkLost
+    /// The pedal confirmed a save or a delete of another preset than the one asked for. Nothing is written after that.
+    case wrongPreset(String)
     /// Not the pedal this run belongs to.
     case anotherPedal
     /// The kit decided not to go on.
@@ -18,6 +20,7 @@ public enum KitError: Error, Equatable, CustomStringConvertible {
         switch self {
         case .refused(let why): "The kit's own last check kept back a message (\(why)). It was not sent."
         case .unexpected(let what): "Unexpected: \(what)."
+        case .wrongPreset(let what): "The pedal answered for another preset: \(what). Nothing more was saved or emptied."
         case .linkLost: "The connection to the pedal was lost."
         case .anotherPedal: "This is not the pedal of this run."
         case .stopped(let why): why

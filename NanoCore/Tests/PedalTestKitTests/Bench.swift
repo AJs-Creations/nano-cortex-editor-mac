@@ -13,6 +13,8 @@ final class TestLink: KitConnector, @unchecked Sendable {
     var change: (@Sendable (UInt32, [UInt8]) -> [UInt8]?)?
     /// Runs, and is waited for, before the pedal gets packet n (1-based, over all connections).
     var before: (@Sendable (Int, [UInt8]) async -> Void)?
+    /// Runs, and is waited for, while connection n (1-based) is being made: nobody is listening to the pedal then.
+    var connecting: (@Sendable (Int) async -> Void)?
     /// Packet n: the link drops, or the write never comes back.
     var cutAt: Int?, hangAt: Int?
     /// The pedal still gets the packet the link drops at.
@@ -31,6 +33,7 @@ final class TestLink: KitConnector, @unchecked Sendable {
 
     func connect(only: String?) async throws -> (transport: any NanoTransport, link: String) {
         if lock.withLock({ away }) { throw TransportError.notConnected }
+        await connecting?(connections + 1)
         for p in pedals { while await p.repliesInFlight > 0 { await Task.yield() } }   // what the last link missed stays missed
         let n = lock.withLock { () -> Int in _asked.append(only); defer { _connections += 1 }; return _connections }
         let wire = OneLink(Inner(self, pedals[min(n, pedals.count - 1)]))
@@ -142,7 +145,20 @@ extension Bench {
         let build = try build()
         return try await Trial(link, RunFolder(root), person, interrupt, reviewed: [build], presets: presets, pace: 0, scan: 4).run(HardwareTest.find(test)!)
     }
-    func restore(_ link: TestLink, _ person: Script) async throws -> TrialResult? { try await Trial(link, RunFolder(root), person, pace: 0).restore() }
+    func restore(_ link: TestLink, _ person: Script) async throws -> TrialResult? {
+        let build = await pedal.state.firmware + "+demo"
+        return try await Trial(link, RunFolder(root), person, reviewed: [build], pace: 0).restore()
+    }
+    /// A run cut off after its first save, the pedal out of reach: what `restore` is for.
+    static func cutOff(_ test: String = "empty") async throws -> (Bench, TestLink) {
+        let b = try await Bench.ready(), link = TestLink(b.pedal), pedal = b.pedal
+        link.staysAway = true
+        link.before = { [weak link] n, p in if Frame.type(of: p) == 3, await pedal.state.muteOutputs { link?.cutAt = n + 8 } }
+        _ = try await b.run(test, link, Script(b.pedal))
+        XCTAssertTrue(try b.open()); let names = await pedal.state.presetNames; XCTAssertTrue(names.contains { $0.hasPrefix("KIT ") })
+        link.before = nil; link.cutAt = nil; link.backInReach()
+        return (b, link)
+    }
     func open() throws -> Bool { try RunFolder(root).runs().contains { try $0.record().isOpen } }
 
     /// Everything on the pedal a run must leave alone.

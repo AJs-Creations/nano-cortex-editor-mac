@@ -43,7 +43,7 @@ extension Trial {
     private func slotInUse(_ field: Int, _ name: Int) -> Int? { before.records(field).firstIndex { !(ProtoFields.parse($0).string(name) ?? "").isEmpty }.map { $0 + 1 } }
     private var capture: Int? { slotInUse(17, 2) }
     private var cab: Int? { slotInUse(19, 1) }
-    private func readAgain(_ i: Int) async throws -> PresetState { try await load(i); return try await read() }
+    private func readAgain(_ i: Int) async throws -> PresetState { try await load(i); return try await readWhole() }
 
     // MARK: 1
 
@@ -51,7 +51,10 @@ extension Trial {
         let t = tests[0]
         try await load(t)
         try await change(.gateOn(true))
-        func raw() async throws -> Float { (ProtoFields.parse(Hex.bytes(try await read().state)).first(53)?.float32 ?? 0) * 255 }
+        func raw() async throws -> Float {
+            guard let v = ProtoFields.parse(Hex.bytes(try await readWhole().state)).first(53)?.float32 else { throw KitError.unexpected("the state has no gate amount") }
+            return v * 255
+        }
         await wire.setHandsOn(true)
         await person.wait("On the pedal: hold CAPTURE for 2 seconds, then turn AMOUNT all the way DOWN (0 %). Don't touch anything else.")
         let low = try await raw()
@@ -89,11 +92,11 @@ extension Trial {
             try await load(t)
             let first = Tone.sample(round: round, captureSlot: capture, cabSlot: cab)
             try await edit(first)
-            compare(first, try await read(), "written and read back")
+            compare(first, try await readWhole(), "written and read back")
             try await save(t)
             let export = try await readAgain(t)
             try await edit(Tone.sample(round: round, captureSlot: capture, cabSlot: cab, shift: 0.11))
-            if Compare.presets(export, try await read(), "").isEmpty { find(false, "the change did not arrive at the pedal") }
+            if Compare.presets(export, try await readWhole(), "").isEmpty { find(false, "the change did not arrive at the pedal") }
             let (again, lost) = Tone.from(export)
             lost.forEach { find(false, "can't be written back: \($0)") }
             try await edit(again)
@@ -127,7 +130,7 @@ extension Trial {
         let stored = try await readAgain(t)
         guard stored.effects == [:] else { throw KitError.unexpected("the two effects of the test preset are not stored as off") }
         _ = await person.ask("The output is muted. Start playing and keep playing while two effects switch on (Return to begin).")
-        func readBoth() async throws -> PresetState { for s in slots { try await change(.effectOn(s, true), pause: 250) }; return try await read() }
+        func readBoth() async throws -> PresetState { for s in slots { try await change(.effectOn(s, true), pause: 250) }; return try await readWhole() }
         let on = try await readBoth()
         for s in slots {
             let sent = tone.effects[s]!.values, got = on.values(s) ?? [], same = sent.count == got.count && zip(sent, got).allSatisfy { abs($0 - $1) <= 0.0005 }
@@ -204,7 +207,7 @@ extension Trial {
         let clock = ContinuousClock()
         func ms(_ start: ContinuousClock.Instant) -> Double { let d = clock.now - start; return Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15 }
         var times: [Double] = []
-        for i in 0..<scan { let start = clock.now; _ = try await readAgain(i); times.append(ms(start)) }
+        for i in 0..<scan { let start = clock.now; try await load(i); _ = try await read(); times.append(ms(start)) }
         let sorted = times.sorted()
         find(nil, String(format: "one preset, loaded and read: %.0f ms (middle value), %.0f to %.0f", sorted[sorted.count / 2], sorted.first!, sorted.last!))
         find(nil, String(format: "%d presets: %.1f s", times.count, times.reduce(0, +) / 1000))
@@ -218,7 +221,8 @@ extension Trial {
         try await reconnect()
         let left = try await state()
         find(nil, "after reconnecting, preset \(left.presetIndex + 1) is loaded and the half-written edits are \(left.dirty ? "still there, unsaved" : "gone")")
-        find(Compare.presets(stored, try await readAgain(t), "stored preset after the dropped connection"), same: "the stored preset is untouched by the half-written one")
+        try await readUnchanged(t, since: stored)
+        find(true, "the stored preset is untouched by the half-written one")
         let start = clock.now
         try await edit(second); try await save(t)
         find(nil, String(format: "writing and saving one full preset: %.1f s, with the kit asking for the state and the mute before every message", ms(start) / 1000))

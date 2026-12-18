@@ -17,12 +17,16 @@ public struct LookResult: Sendable {
     public var findings: [Finding]
     /// Why it ended early, if it did.
     public var stopped: KitError?
-    public var passed: Bool
+    /// Every answer came, could be read to its end and was the same the second time.
+    public var collected: Bool
+    /// And nothing in them is left to interpretation: what a review has to settle before anything may be written.
+    public var open: [String]
+    public var passed: Bool { collected && open.isEmpty }
 }
 
 public actor Look {
     private let connector: any KitConnector, folder: RunFolder, show: @Sendable (String) -> Void, echo: (@Sendable (String) -> Void)?
-    private var findings: [Finding] = [], report: [String] = []
+    private var findings: [Finding] = [], report: [String] = [], open: [String] = []
 
     /// `show` prints a line for the person at the keyboard, `echo` every packet (the dry run).
     public init(_ connector: any KitConnector, _ folder: RunFolder, show: @escaping @Sendable (String) -> Void, echo: (@Sendable (String) -> Void)? = nil) {
@@ -32,7 +36,7 @@ public actor Look {
     private func find(_ ok: Bool?, _ text: String) { let f = Finding(ok: ok, text: text); findings.append(f); say(f.line) }
 
     public func run() async throws -> LookResult {
-        let run = try folder.create("look"), log = try PacketLog(url: run.url("packets.log"), echo: echo)
+        let run = try folder.create("look"), log = try folder.log(of: run, echo: echo)
         var record = try run.record()
         say("Read-only session. Nothing is changed on the pedal.")
         say("Folder: \(run.folder.path)")
@@ -43,12 +47,15 @@ public actor Look {
             await wire.close()
         } catch { stopped = error as? KitError ?? .stopped("\(error)") }
         if let stopped { say("Stopped. \(stopped)") }
-        record.finished = true
-        record.passed = stopped == nil && !findings.contains { $0.ok == false }
-        say(record.passed ? "Everything the kit relies on was there. The snapshot is complete." : "Not complete: see the lines with NO\(stopped == nil ? "" : " and the reason it stopped").")
+        if let why = log.failure { find(false, "packets.log is not complete, writing it failed: \(why)") }
+        let collected = stopped == nil && !findings.contains { $0.ok == false }
+        say("\nCollected: " + (collected ? "yes. Every answer came in full, twice the same." : "NO. See the lines with NO\(stopped == nil ? "" : " and the reason it stopped")."))
+        say("Verified: " + (!collected ? "no, there is nothing to verify yet." : open.isEmpty ? "yes. The answers have the form the kit expects. Only you can compare them with the pedal." : "NO. The review has to settle:"))
+        if collected { open.forEach { say("  - " + $0) } }
+        record.passed = collected && open.isEmpty; record.phase = .closed
         try run.save(report, as: "report.txt")
         try run.save(record)
-        return LookResult(folder: run.folder, findings: findings, stopped: stopped, passed: record.passed)
+        return LookResult(folder: run.folder, findings: findings, stopped: stopped, collected: collected, open: open)
     }
 
     private func look(_ wire: Wire, _ run: Run, _ record: inout RunRecord) async throws {
@@ -60,16 +67,21 @@ public actor Look {
         try run.save(first)
         try await captureHash(first, wire)
         let second = try await Self.read(wire)
+        let who = PedalIdentity(try await wire.ask(.identity), link: pedal.link)
+        find(who == pedal, who == pedal ? "the serial number and the firmware were the same at the end" : "the pedal gave another serial number, firmware or name at the end")
 
         let again = Compare.all(first, second)
         if again.isEmpty { find(true, "read twice, the same both times") } else { again.forEach { find(false, "differs when read again: " + $0.description) } }
         let gaps = Array(Set(first.gaps + second.gaps)).sorted()
         if gaps.isEmpty { find(true, "64 presets, 25 capture slots, 5 cab slots, the settings and the loaded preset were read in full") } else { gaps.forEach { find(false, $0) } }
+        open += first.leftOut.map { $0 + ": a zero, or missing" }
         let d = first.preset.dump
         if d.dirty { find(false, "the loaded preset has unsaved edits: save or discard them and run this again") }
         if !first.muted { find(nil, "Mute Guitar Output is off") } else { find(nil, "Mute Guitar Output is ON") }
 
         let empty = first.records(18).filter { ProtoFields.parse($0).string(1) == nil }
+        let known = empty.filter(Snapshot.isEmpty).count
+        if known != empty.count { open.append("\(empty.count - known) of \(empty.count) list entries without a name are not the empty one the kit knows") }
         find(nil, "\(first.presetNames.count - empty.count) presets have a name; the \(empty.count) without one " + (Set(empty).count <= 1 ? "all have the same list entry" : "have \(Set(empty).count) different list entries"))
         for (type, n) in await wire.notices.sorted(by: { $0.key < $1.key }) { find(nil, "sent by the pedal without being asked: \(Incoming.name(type)), \(n) times") }
         let slowest = await wire.slowest
@@ -101,9 +113,12 @@ public actor Look {
     /// Test 7: is field 32.3 of the state the whole hash of the capture?
     private func captureHash(_ s: Snapshot, _ wire: Wire) async throws {
         let d = s.preset.dump
-        guard !d.captureName.isEmpty, !d.captureId.isEmpty else { find(false, "capture hash: the loaded preset has no capture; load one that has and run this again"); return }
+        guard !d.captureName.isEmpty, !d.captureId.isEmpty else { open.append("the capture hash: the loaded preset has no capture; load one that has and run this again"); return }
+        var compared = 0
         find(nil, "capture hash: field 32.3 is \(d.captureId.count) characters long")
         func judge(_ hash: String, _ what: String) {
+            if hash.isEmpty { find(nil, "capture hash: nothing in \(what)"); return }
+            compared += 1
             let how: String? = d.captureId == hash ? "the whole of" : !hash.isEmpty && hash.hasPrefix(d.captureId) ? "the first \(d.captureId.count) characters of" : !hash.isEmpty && d.captureId.hasPrefix(hash) ? "longer than, but starts with," : nil
             find(nil, "capture hash: \(how ?? "NOT") \(what)")
         }
@@ -117,6 +132,7 @@ public actor Look {
         let library = Library.parse(try await wire.ask(.library)), hits = (library.factoryCaptures + library.userCaptures).filter { $0.name == d.captureName }
         if hits.isEmpty { find(nil, "capture hash: no capture in the library has this name") }
         for h in hits { judge(h.hash, "the library's hash") }
+        if compared == 0 { open.append("the capture hash: no other answer had one to compare with") }
     }
 
     // MARK: against the fake pedal
@@ -125,7 +141,8 @@ public actor Look {
     /// the fake pedal gives it, for the review that has to come before any writing test. Free of personal data.
     private func shapes(_ s: Snapshot, _ run: Run) async throws {
         let fake = try await Self.read(Wire.open(FakeConnector(), expecting: nil, check: LastCheck(mayWrite: false), log: PacketLog(url: nil)))
-        var lines = ["The form of the pedal's answers against the fake pedal's. Field numbers, kinds and counts only: no names, ids or values.", "Firmware \(s.pedal.build)"]
+        var lines = ["The form of the pedal's answers against the fake pedal's. Field numbers, kinds and counts only: no names, ids or values.", "Firmware \(s.pedal.build.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".+-_".contains($0)) } ? s.pedal.build : "(has unusual characters, left out)")",
+                     "List entries without a name: \(s.records(18).filter { Snapshot.name(in: $0) == nil }.count), exactly the known empty one: \(s.records(18).filter(Snapshot.isEmpty).count)"]
         for (what, real, made) in [("lists", s.lists, fake.lists), ("settings", s.settings, fake.settings), ("state", s.preset.state, fake.preset.state),
                                    ("cab", s.preset.cab, fake.preset.cab), ("expression", s.preset.expression, fake.preset.expression)] {
             let a = Shape.of(real), b = Shape.of(made)

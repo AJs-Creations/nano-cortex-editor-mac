@@ -11,14 +11,40 @@ public struct RunRecord: Codable, Equatable, Sendable {
     public var what: String
     public var startedAt: String
     public var pedal: PedalIdentity?
-    /// The run came to its end.
-    public var finished = false
+    public enum Phase: String, Codable, Sendable {
+        /// Nothing has been changed on the pedal.
+        case reading
+        /// The pedal may not be as it was: `changes` says what may be left there.
+        case changing
+        /// The run came to its end, and the pedal is as it was.
+        case closed
+    }
+    public var phase = Phase.reading
+    public var finished: Bool { phase == .closed }
     /// Everything it looked for was there: a writing test may build on it.
     public var passed = false
-    /// nil: the run has changed nothing.
+    /// Only from a writing test, once it begins to change things.
     public var changes: Changes?
     /// The pedal may not be as it was before this run.
-    public var isOpen: Bool { changes != nil && !finished }
+    public var isOpen: Bool { phase == .changing }
+    /// nil: a read-only session.
+    var test: HardwareTest? { HardwareTest.all.first { $0.key == what } }
+    init(id: String, what: String, startedAt: String) { self.id = id; self.what = what; self.startedAt = startedAt }
+    private enum Keys: String, CodingKey { case id, what, startedAt, pedal, phase, passed, changes, finished }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: Keys.self)
+        id = try c.decode(String.self, forKey: .id); what = try c.decode(String.self, forKey: .what); startedAt = try c.decode(String.self, forKey: .startedAt)
+        pedal = try c.decodeIfPresent(PedalIdentity.self, forKey: .pedal); changes = try c.decodeIfPresent(Changes.self, forKey: .changes)
+        passed = try c.decode(Bool.self, forKey: .passed)
+        if what == "look", !c.contains(.phase) {   // from the first version (4b03be6), which asked less of an answer: it doesn't count as passed
+            phase = try c.decode(Bool.self, forKey: .finished) ? .closed : .reading; passed = false
+        } else { phase = try c.decode(Phase.self, forKey: .phase) }
+    }
+    public func encode(to e: Encoder) throws {
+        var c = e.container(keyedBy: Keys.self)
+        try c.encode(id, forKey: .id); try c.encode(what, forKey: .what); try c.encode(startedAt, forKey: .startedAt); try c.encodeIfPresent(pedal, forKey: .pedal)
+        try c.encode(phase, forKey: .phase); try c.encode(passed, forKey: .passed); try c.encodeIfPresent(changes, forKey: .changes)
+    }
     static func name(_ id: String, _ preset: Int) -> String { "KIT \(id) \(preset + 1)" }
 }
 
@@ -40,6 +66,8 @@ public struct Changes: Codable, Equatable, Sendable {
 public final class RunFolder: @unchecked Sendable {
     public let root: URL
     private let lock: Int32
+    /// How a packet log writes (the tests make it fail).
+    var logWrite: @Sendable (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }
 
     /// `~/Library/Application Support/nano-pedal-kit`: outside any repository, since a run holds the owner's preset names.
     public static var standard: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/nano-pedal-kit") }
@@ -63,12 +91,14 @@ public final class RunFolder: @unchecked Sendable {
         }
     }
     /// A new run. Its folder appears under its name only once the record is in it.
+    func log(of run: Run, echo: (@Sendable (String) -> Void)?) throws -> PacketLog { try PacketLog(url: run.url("packets.log"), echo: echo, write: logWrite) }
     public func create(_ what: String, now: Date = Date()) throws -> Run {
         _ = try runs()
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd-HHmmss-SSS"   // in order, whatever the clock on the wall does
         let id = String(UUID().uuidString.prefix(8)), name = "\(f.string(from: now))-\(what)-\(id)", draft = root.appendingPathComponent("." + name)
         try FileManager.default.createDirectory(at: draft, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try Run(folder: draft).save(RunRecord(id: id, what: what, startedAt: now.formatted(.iso8601)))
+        try Run(folder: draft).save([], as: "packets.log")
         let run = Run(folder: root.appendingPathComponent(name))
         try FileManager.default.moveItem(at: draft, to: run.folder)
         return run
@@ -90,8 +120,17 @@ public struct Run: Sendable {
     /// Throws unless everything the record speaks of is there, whole, and fits together.
     func verify(_ r: RunRecord) throws {
         func need(_ ok: Bool) throws { if !ok { throw KitError.stopped("The files of this run don't fit together.") } }
-        if r.passed { try need(try snapshot().gaps.isEmpty && r.pedal != nil) }
-        guard let c = r.changes else { return }
+        func has(_ name: String) throws { try need(FileManager.default.fileExists(atPath: url(name).path)) }
+        try has("packets.log")
+        if r.phase == .closed { try has("report.txt") }
+        guard let test = r.test else {
+            try need(r.what == "look" && r.phase != .changing && r.changes == nil)
+            if r.passed { try need(r.phase == .closed && r.pedal != nil); let s = try snapshot(); try need(s.gaps.isEmpty && s.leftOut.isEmpty && s.pedal == r.pedal); try has("shapes.txt") }
+            return
+        }
+        try need(!r.passed && (r.phase == .closed || (r.changes != nil) == (r.phase == .changing)))
+        guard let c = r.changes else { try need(!FileManager.default.fileExists(atPath: url("presets.json").path)); return }
+        try need(c.names.count == test.presets && r.pedal != nil)
         let before = try snapshot()
         try need(try digest("snapshot.json") == c.before && before.gaps.isEmpty && before.pedal == r.pedal)
         try need(Set(c.names.keys).isSubset(of: before.freePresets) && c.names.allSatisfy { $0.value == RunRecord.name(r.id, $0.key) })

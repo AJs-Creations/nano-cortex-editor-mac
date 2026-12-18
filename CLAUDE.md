@@ -146,7 +146,7 @@ A hidden instance has no window (SwiftUI waits for activation); the dev remote s
 `NanoCore/Sources/PedalTestKit/`): a read-only session (`look`) and tests that write (`run`, `restore`). Never shipped,
 never linked by the app.
 - **Never run it against a pedal without Anup's go-ahead**; `--dry-run` is free. Its run folders are private (never commit).
-- Writing tests are locked until a firmware build is in `Reviewed.builds` (`Trial.swift`). Add one only after a read-only
+- Writing tests and `restore` are locked until a firmware build is in `Reviewed.builds` (`Trial.swift`). Add one only after a read-only
   session's answers have been reviewed, never to get a test running.
 - It can send only what `KitMessage.swift` lists, under the rules in `LastCheck.swift`. A new message needs a case in both and
   a test; nothing the kit can't put back gets one.

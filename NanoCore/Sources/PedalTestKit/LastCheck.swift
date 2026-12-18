@@ -22,7 +22,7 @@ public final class LastCheck: @unchecked Sendable {
     /// Something was switched off after that state.
     private var switchedOff = false
     private var muted: (on: Bool, at: ContinuousClock.Instant)?
-    private var listed: (names: [String], at: ContinuousClock.Instant)?
+    private var listed: (entries: [[UInt8]], at: ContinuousClock.Instant)?
 
     /// `mayWrite` false: a read-only session, for as long as this object lives.
     public init(mayWrite: Bool, now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }) { self.mayWrite = mayWrite; self.now = now }
@@ -67,18 +67,20 @@ public final class LastCheck: @unchecked Sendable {
         case .save(let preset, let name):
             if let why = notMuted ?? notOnTestPreset ?? notOurs(preset) { return why }
             guard name == names[preset] else { return "this run saves preset \(preset + 1) under its own name only" }
-            return listedName(preset) == "" || (saved.contains(preset) && listedName(preset) == name) ? nil : "preset \(preset + 1) is not empty"
+            return entry(preset).map(Snapshot.isEmpty) == true || holdsOurs(preset) ? nil : "preset \(preset + 1) is not certainly empty"
         case .empty(let preset):
             if let why = notMuted ?? notOurs(preset) { return why }
             if current?.presetIndex == preset { return "a preset is only emptied while another one is loaded" }
-            return saved.contains(preset) && listedName(preset) == names[preset] ? nil : "preset \(preset + 1) does not hold what this run saved"
+            return holdsOurs(preset) ? nil : "preset \(preset + 1) does not hold what this run saved"
         case .identity, .lists, .state, .settings, .library, .captureDetails, .expression, .cab, .effect: return nil
         }
     }
     private var current: StateDump? { state.flatMap { now() - $0.at <= Self.fresh ? $0.dump : nil } }
     private var notMuted: String? { muted.map { $0.on && now() - $0.at <= Self.fresh } == true ? nil : "the pedal has not just said that the output is muted" }
     private var notOnTestPreset: String? { current.map { names[$0.presetIndex] != nil } == true ? nil : "the pedal has not just said that a test preset is loaded" }
-    private func listedName(_ i: Int) -> String? { listed.flatMap { now() - $0.at <= Self.freshLists && $0.names.indices.contains(i) ? $0.names[i] : nil } }
+    private func entry(_ i: Int) -> [UInt8]? { listed.flatMap { now() - $0.at <= Self.freshLists && $0.entries.indices.contains(i) ? $0.entries[i] : nil } }
+    /// This run saved there, and the entry is whole and carries the name that only this run uses.
+    private func holdsOurs(_ i: Int) -> Bool { saved.contains(i) && entry(i).flatMap(Snapshot.name) == names[i] && names[i] != nil }
     /// Not a preset this run may use, or one that a footswitch has been put on since.
     private func notOurs(_ i: Int) -> String? {
         guard names[i] != nil else { return "preset \(i + 1) is not a test preset of this run" }
@@ -93,7 +95,8 @@ public final class LastCheck: @unchecked Sendable {
             case 2:
                 guard let f = ProtoFields.whole(body), f.first(31)?.bytes?.count == Slot.allCases.count else { state = nil; listed = nil; return }
                 state = (StateDump.parse(body), now()); switchedOff = false
-                if f[18].count == Snapshot.presetCount { listed = (f[18].map { $0.bytes.flatMap { ProtoFields.whole($0)?.string(1) } ?? "" }, now()) }
+                let entries = f[18].compactMap(\.bytes)
+                if entries.count == Snapshot.presetCount { listed = (entries, now()) } else if !f[18].isEmpty { listed = nil }
             case 66: muted = ProtoFields.whole(body).map { _ in (DeviceSettings.parse(body).muteOutputs, now()) }
             case 31: if let f = ProtoFields.whole(body), f.int(3) != nil, f.int(4) ?? 0 != 0 { switchedOff = true }
             case 29: state = nil; muted = nil; listed = nil

@@ -75,7 +75,7 @@ final class LookTests: XCTestCase {
             ("no presets", 2, { without(18, $0) }, "0 presets"), ("no captures", 2, { without(17, $0) }, "0 capture slots"), ("no cabs", 2, { without(19, $0) }, "0 cab slots"),
             ("a preset too many", 2, { ProtoFields.parse($0)[18].isEmpty ? $0 : $0 + ProtoWriter().message(18, ProtoWriter().string(1, "x")).build() }, "65 presets"),
             ("an empty entry", 2, { ProtoFields.parse($0)[18].isEmpty ? $0 : without(19, $0) + [0, 1, 2, 3, 4].flatMap { _ in ProtoWriter().bytes(19, []).build() } }, "entry 1 of the cab slots"),
-            ("no settings", 66, { _ in [] }, "settings"), ("no cab settings", 96, { without(8, $0) }, "cab's settings"), ("a state cut short", 2, { Array($0.dropLast()) }, "end"),
+            ("no settings", 66, { _ in [] }, "settings"), ("settings cut down", 66, { without(13, $0) }, "field 13"), ("no cab settings", 96, { without(8, $0) }, "cab's settings"), ("a state cut short", 2, { Array($0.dropLast()) }, "end"),
         ]
         for (what, type, change, reason) in cases {
             let b = await Bench(); defer { b.clean() }

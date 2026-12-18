@@ -207,16 +207,6 @@ final class TrialTests: XCTestCase {
 
     // MARK: restore
 
-    /// A run cut off after its first save, the pedal out of reach: what `restore` is for.
-    private func cutOff(_ test: String = "empty") async throws -> (Bench, TestLink) {
-        let b = try await Bench.ready(), link = TestLink(b.pedal), pedal = b.pedal
-        link.staysAway = true
-        link.before = { [weak link] n, p in if Frame.type(of: p) == 3, await pedal.state.muteOutputs { link?.cutAt = n + 8 } }
-        _ = try await b.run(test, link, Script(b.pedal))
-        XCTAssertTrue(try b.open()); let names = await pedal.state.presetNames; XCTAssertTrue(names.contains { $0.hasPrefix("KIT ") })
-        link.before = nil; link.cutAt = nil; link.backInReach()
-        return (b, link)
-    }
     func testAFinishedRunIsNotPutBackAgain() async throws {
         let b = try await Bench.ready(); defer { b.clean() }
         _ = try await b.run("empty", TestLink(b.pedal), Script(b.pedal))
@@ -224,13 +214,13 @@ final class TrialTests: XCTestCase {
         XCTAssertNil(r); XCTAssertEqual(link.connections, 0)
     }
     func testWhileARunIsOpenNoOtherStarts() async throws {
-        let (b, _) = try await cutOff(); defer { b.clean() }
+        let (b, _) = try await Bench.cutOff(); defer { b.clean() }
         let link = TestLink(b.pedal)
         do { _ = try await b.run("empty", link, Script(b.pedal)); XCTFail() } catch {}
         XCTAssertEqual(link.connections, 0)
     }
     func testSayingNoChangesNothingNotEvenTheMute() async throws {
-        let (b, _) = try await cutOff(); defer { b.clean() }
+        let (b, _) = try await Bench.cutOff(); defer { b.clean() }
         await b.pedal.mutate { $0.muteOutputs = false }
         let link = TestLink(b.pedal), person = Script(b.pedal); person.refuse = ["Put the pedal back"]
         let before = await b.image(), r = try await b.restore(link, person)
@@ -239,7 +229,7 @@ final class TrialTests: XCTestCase {
     }
     func testFilesThatDontBelongTogetherAreNotUsed() async throws {
         for what in ["another snapshot", "no snapshot", "no presets", "another name", "more presets"] {
-            let (b, _) = try await cutOff(); defer { b.clean() }
+            let (b, _) = try await Bench.cutOff(); defer { b.clean() }
             let run = try RunFolder(b.root).runs().first { try $0.record().isOpen }!, fm = FileManager.default
             switch what {
             case "another snapshot": var s = try run.snapshot(); s.takenAt = "other"; try run.save(s)
@@ -256,7 +246,7 @@ final class TrialTests: XCTestCase {
     /// What the owner has put there since is theirs: another name, the same name on a preset the kit never saved, a footswitch.
     func testWhatTheOwnerPutThereSinceStays() async throws {
         for what in ["renamed", "footswitch"] {
-            let (b, _) = try await cutOff(); defer { b.clean() }
+            let (b, _) = try await Bench.cutOff(); defer { b.clean() }
             let i = await b.pedal.state.presetNames.firstIndex { $0.hasPrefix("KIT ") }!
             await b.pedal.mutate { if what == "renamed" { $0.presetNames[i] = "Mine" } else { $0.footswitch[.ia] = i } }
             let stored = await b.pedal.storedPresets()[i], link = TestLink(b.pedal), person = Script(b.pedal); person.refuse = ["your own changes"]
