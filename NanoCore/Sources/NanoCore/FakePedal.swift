@@ -16,7 +16,7 @@ public struct DemoState: Sendable {
     public var cabSlot = 1                // 1–5, 0 = bypassed
     public var cabLevelDb = -10.0, cabHighPassHz = 20.0, cabLowPassHz = 20000.0
     public var cabMic = "Dynamic 57", cabPosition = 3
-    public var gateOn = true, gateReduction = 50
+    public var gateOn = true, gateReduction = 50   // raw − 108, so outside 0…100 for a value we show as raw
     public var fxModel: [Slot: [UInt8]?] = [.pre1: Models.pre1.first { $0.name == "Green 808" }!.id, .pre2: nil, .post1: nil, .post2: Models.post2.first { $0.name == "Analog Delay" }!.id, .post3: Models.post3.first { $0.name == "Mind Hall" }!.id]
     public var fxOn: [Slot: Bool] = [.pre1: true, .pre2: false, .post1: false, .post2: true, .post3: true]
     public var fxParams: [Slot: [Float]] = [:]
@@ -280,7 +280,7 @@ public actor FakePedal: NanoTransport {
         switch control {
         case .amp(let k): state.amp[k] = v; id = Int(k.writeId)
         case .captureVolume: state.captureVolumeRaw = v; id = 10
-        case .gateReduction: state.gateReduction = max(0, min(100, v - 108)); id = 11
+        case .gateReduction: state.gateReduction = v - 108; id = 11   // outside 0–100 too, as the official app writes it
         }
         reply(body: Self.report26(id: id, raw: v), type: 26)
         edited(); flush()

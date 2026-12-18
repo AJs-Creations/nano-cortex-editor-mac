@@ -90,7 +90,7 @@ extension PedalStore {
         var out: [String: Double] = [:]
         for k in AmpKnob.allCases where held("amp:\(k.rawValue)") { out["amp:\(k.rawValue)"] = Double(amp[k] ?? 0) }
         if held("capture-volume") { out["capture-volume"] = captureVolumeDb }
-        if held("gate-reduction") { out["gate-reduction"] = Double(gateReduction) }
+        if held("gate-reduction") { out["gate-reduction"] = Double(gate.value) }
         for (slot, b) in blocks { for i in b.values.indices where held("fx:\(slot.rawValue):\(i)") { out["fx:\(slot.rawValue):\(i)"] = b.values[i] } }
         return out
     }
@@ -100,7 +100,7 @@ extension PedalStore {
             switch parts[0] {
             case "amp": if let k = AmpKnob(rawValue: parts[1]) { amp[k] = Int(v) }
             case "capture-volume": captureVolumeDb = v
-            case "gate-reduction": gateReduction = Int(v)
+            case "gate-reduction": gate = GateReduction(value: Float(v))
             case "fx": if let s = Slot(rawValue: parts[1]), let i = Int(parts[2]), var b = blocks[s], i < b.values.count { b.values[i] = v; blocks[s] = b }
             default: break
             }
@@ -139,8 +139,7 @@ extension PedalStore {
             captureVolumeDb = Capture.rawToDb(raw); state?.captureVolumeRaw = raw
         case .gateReduction:
             guard !held("gate-reduction") else { return }
-            let pct = max(0, min(100, raw - 108))
-            gateReduction = pct; state?.gateReductionPercent = pct
+            gate = GateReduction(raw: raw); state?.gate = gate
         }
     }
 
@@ -197,7 +196,7 @@ extension PedalStore {
             case .level:
                 if !skip("capture-volume") { captureVolumeDb = Capture.rawToDb(Int((n * 255).rounded())) }
             case .gate:
-                if !skip("gate-reduction") { gateReduction = Int((n * 100).rounded()) }
+                if !skip("gate-reduction") { gate = GateReduction(percent: Int((n * 100).rounded())) }
             default:
                 guard let slot = target.slot, var b = blocks[slot], let i = expressionAmountIndex(slot), let m = b.model, !skip("fx:\(slot.rawValue):\(i)") else { continue }
                 if b.values.count < m.params.count { b.values = m.params.map(\.defaultValue) }

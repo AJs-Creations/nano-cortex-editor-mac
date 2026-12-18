@@ -28,7 +28,9 @@ final class PedalStore {
     var blocks: [Slot: Block] = [:]
     var cab = CabState(on: false, slot: 0, name: "", mic: "Dynamic 57", position: 1, libraryIndex: nil, levelDb: 0, highPassHz: 20, lowPassHz: 20000, loaded: false)
     var gateOn = false
-    var gateReduction = 50
+    /// As the pedal holds it; outside the range the editor knows it has no percentage and shows its raw value.
+    var gate = GateReduction(percent: 50)
+    var gateReduction: Int? { gate.percent }
     var amp: [AmpKnob: Int] = [:]
     var captureVolumeDb = 0.0
     var captureOn = false
@@ -237,6 +239,8 @@ final class PedalStore {
                 let hex = value.first.map(String.init) ?? ""
                 if let model = Models.byId(hex, in: slot.rawValue), let id = model.id { s.fxModel[slot] = .some(id); s.fxOn[slot] = value.last != "off" }
             }
+            // `-demo.gateRaw 82`: the gate value the official app can store outside the range we show as 0–100 %.
+            if let raw = UserDefaults.standard.string(forKey: "demo.gateRaw").flatMap(Int.init), (0...255).contains(raw) { s.gateReduction = raw - 108 }
             if let stage = UserDefaults.standard.string(forKey: "demo.stage").flatMap(Stage.init(rawValue:)) { selectedStage = stage }
             // NanOS 2.3+ tempo hooks: `-demo.tempoGlobal YES` (the pedal in Global mode), `-demo.midiClock YES` (an external
             // MIDI clock runs: the tempo is read-only).
@@ -361,7 +365,7 @@ final class PedalStore {
         captureFromLibrary = st.captureFromLibrary
         captureName = st.captureName
         gateOn = st.gateOn
-        if let g = st.gateReductionPercent { gateReduction = g }
+        gate = st.gate   // always: a value we can't show as a percentage must not leave the last preset's on screen
         if tempo23 {
             // NanOS 2.3+: fields 55 / 56 / 60 / 61; a change of ours under way keeps the tempo and mode shown.
             runTempo(tempoScreen.dump(tempo: st.tempo, global: st.tempoIsGlobal, externalClock: st.externalMidiClock, screenActive: st.tempoScreenActive, now: Date()))
@@ -821,7 +825,7 @@ final class PedalStore {
     }
     func setGate(on: Bool) { guard session != nil else { return }; gateOn = on; editWrite { await $0.setGate(on: on) } }
     func setGateReduction(_ pct: Int, commit: Bool) {
-        gateReduction = pct
+        gate = GateReduction(percent: pct)
         guard session != nil else { return }
         noteGesture("gate-reduction", commit: commit); editWrite { await $0.setGateReduction(percent: pct) }
     }

@@ -175,6 +175,21 @@ import XCTest
         app.terminate()
     }
 
+    /// A preset whose gate value lies outside the range the editor shows as 0–100 % (the official app stores such values):
+    /// the chain and the knob show the raw value, never the 50 % that was on screen before, and the inspector says why.
+    func testGateOutsideTheKnownRange() {
+        let app = XCUIApplication()
+        app.launchArguments = Self.base + ["-ui.devTools", "NO", "-demo.gateRaw", "82", "-demo.stage", "gate"]
+        app.launch()
+        app.activate()
+        XCTAssertTrue(app.descendants(matching: .any)["node-capture"].firstMatch.waitForExistence(timeout: 40), "demo pedal should sync")
+        XCTAssertTrue(app.staticTexts["Unknown: raw 82"].firstMatch.waitForExistence(timeout: 10), "the chain's gate node")
+        XCTAssertTrue(app.staticTexts["raw 82"].firstMatch.exists, "the knob's value")
+        XCTAssertTrue(app.descendants(matching: .any)["gateOutsideRange"].firstMatch.exists, "the inspector's explanation")
+        XCTAssertFalse(app.staticTexts["Reduction 50%"].firstMatch.exists, "no left-over percentage")
+        app.terminate()
+    }
+
     /// Ported from the Electron edition's #14: the header's Mute (Mute Input) turns on and off, Settings → Device has
     /// both Monitoring switches, and a preset row dragged onto another moves that preset there (the demo pedal answers
     /// 143 with 144, and the list is read back from it).

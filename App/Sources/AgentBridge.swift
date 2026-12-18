@@ -227,7 +227,7 @@ final class AgentBridge {
             MCPTone.planGate(a, into: &p)
             guard !p.isEmpty else { throw MCPRefusal("Give on, reduction, or both.") }
             execute(p)
-            return (["summary": .string(p.lines.joined(separator: "; ")), "gate": ["on": .bool(store.gateOn), "reduction": .number(Double(store.gateReduction))]], p.lines.joined(separator: "; "))
+            return (["summary": .string(p.lines.joined(separator: "; ")), "gate": ["on": .bool(store.gateOn), "reduction": store.gateReduction.map { .number(Double($0)) } ?? .null]], p.lines.joined(separator: "; "))
         case "set_cab_tone":
             guard store.cab.on else { throw MCPRefusal("The preset's cab/IR is off; choose a cab slot first (use_cab_slot).") }
             if a["level_db"] != nil { await loadCabLevel() }
@@ -353,7 +353,7 @@ final class AgentBridge {
                         "mic": factoryCab ? .string(c.mic) : .null, "position": factoryCab ? .number(Double(c.position)) : .null,
                         "mics": .array((factoryCab ? s.cabMicChoices : []).map(JSONValue.string)), "level_db": .number((c.levelDb * 10).rounded() / 10), "high_pass_hz": .number(c.highPassHz.rounded()),
                         "low_pass_hz": .number(c.lowPassHz.rounded()), "fromLibrary": .bool(c.fromLibrary)],
-                "gate": ["on": .bool(s.gateOn), "reduction": .number(Double(s.gateReduction))],
+                "gate": ["on": .bool(s.gateOn), "reduction": s.gateReduction.map { .number(Double($0)) } ?? .null],
                 "effects": .array(Slot.allCases.map { MCPResults.effect(slot: $0, block: s.blocks[$0], preset: i) }),
                 "tempo": ["bpm": s.presetTempo.map(JSONValue.number) ?? .null]]
     }

@@ -4,7 +4,7 @@
 // 12 cab slot (0 = bypass), 13 preset index, 14/15/38/39 footswitch presets,
 // 24 firmware, 31 FX bypass bytes, 32/33 current capture/IR, 41 dirty,
 // 44 capture volume raw, 46 tuner reference (f32), 48–52 FX model ids,
-// 53 gate reduction (f32, (percent+108)/255), 54 gate bypassed, 55 tempoIsGlobal, 56 preset tempo (f32 BPM),
+// 53 gate reduction (f32, (percent+108)/255 inside the range we know: Gate.swift), 54 gate bypassed, 55 tempoIsGlobal, 56 preset tempo (f32 BPM),
 // 60 tempoScreenActive, 61 externalMidiClockRunning, 63 tuner muted. 55, 60 and 61 are read on NanOS 2.3+ (DECISIONS
 // #41). The pedal metronome's settings are not in the dump (probed 2026-11-18).
 
@@ -57,7 +57,9 @@ public struct StateDump: Equatable, Sendable {
     public var irShortName: String
     public var irFullName: String
     public var gateOn: Bool
-    public var gateReductionPercent: Int?
+    /// Field 53 as the pedal holds it, inside the range we show as a percentage or not (a left-out field is 0).
+    public var gate: GateReduction
+    public var gateReductionPercent: Int? { gate.percent }
     public var fx: [String: FXBlock]       // pre1, pre2, post1, post2, post3
     public var footswitch: Footswitches
     public var tunerReference: Float?
@@ -102,8 +104,6 @@ public struct StateDump: Equatable, Sendable {
             let id = f.first(field)?.varint.map { Varint.encode($0).map { String(format: "%02X", $0) }.joined() }
             fx[key] = FXBlock(modelIdHex: id, on: i < bypass.count ? bypass[i] == 0 : false)
         }
-        var gate: Int? = nil
-        if let g = f.first(53)?.float32 { let pct = Int((g * 255).rounded()) - 108; if (0...100).contains(pct) { gate = pct } }
         return StateDump(
             presetIndex: v(13), dirty: v(41) != 0, firmware: f.string(24),
             gain: v(3), level: v(4), bass: v(5), mid: v(6), treble: v(7),
@@ -111,7 +111,7 @@ public struct StateDump: Equatable, Sendable {
             captureName: capture?.string(2) ?? "", captureId: capture?.string(3) ?? "",
             captureVolumeRaw: v(44),
             cabSlot: v(12), irShortName: ir?.string(2) ?? "", irFullName: ir?.string(3) ?? "",
-            gateOn: f.first(54) == nil, gateReductionPercent: gate,
+            gateOn: f.first(54) == nil, gate: GateReduction(value: f.first(53)?.float32 ?? 0),
             fx: fx, footswitch: Footswitches(ia: v(14), ib: v(15), iia: v(38), iib: v(39)),
             tunerReference: f.first(46)?.float32, tunerMuted: v(63) != 0,
             tempo: f.first(56)?.float32.map(Double.init) ?? Tempo.defaultBPM,

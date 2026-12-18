@@ -55,7 +55,7 @@ extension DevRemote {
                 let commit = q("release") == "1"
                 switch k {
                 case "capvol": store.setCaptureVolume(v ?? store.captureVolumeDb, commit: commit)
-                case "gate": store.setGateReduction(Int(v ?? Double(store.gateReduction)), commit: commit)
+                case "gate": store.setGateReduction(Int(v ?? Double(store.gateReduction ?? 0)), commit: commit)
                 default: if let a = AmpKnob(rawValue: k) { store.setAmp(a, Int(v ?? Double(store.amp[a] ?? 0)), commit: commit) }
                 }
             }
@@ -170,7 +170,7 @@ extension DevRemote {
                 "presetUnknown": store.reorder.knowledge.unknown, "presetIndex": store.presetIndex,
                 "expressionPosition": store.live.expressionPosition ?? -1, "applied": store.live.applied, "refreshes": store.live.refreshes,
                 "amp": Dictionary(uniqueKeysWithValues: store.amp.map { ($0.key.rawValue, $0.value) }), "captureVolumeDb": store.captureVolumeDb,
-                "gateReduction": store.gateReduction, "gateOn": store.gateOn, "captureOn": store.captureOn, "cabOn": store.cab.on, "blocks": blocks,
+                "gateReduction": store.gateReduction.map { $0 as Any } ?? NSNull(), "gateText": store.gate.text, "gateOn": store.gateOn, "captureOn": store.captureOn, "cabOn": store.cab.on, "blocks": blocks,
                 "expression": store.expression.map { set in set.ranges.keys.map(\.key) + set.bypasses.keys.map { "on:" + $0.key } } ?? [],
                 "readbackSlots": store.expressionReadbackSlots().map(\.rawValue)]
     }

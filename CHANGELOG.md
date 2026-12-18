@@ -3,6 +3,14 @@
 All notable changes to Nano Cortex Editor for Mac. Versions follow [Semantic Versioning](https://semver.org).
 The release workflow copies the section of a version into its GitHub Release notes and into the update alert.
 
+## [Unreleased]
+
+### Fixed
+
+- **Input gate:** a preset whose gate value lies outside the range the editor shows as 0–100 % (the official app can
+  store one) kept showing the previous preset's percentage. It now shows the pedal's raw value ("raw 82") in the chain
+  and on the knob, with a note in the gate's inspector. AI assistants get no percentage for it instead of a wrong one.
+
 ## [1.3.0] - 2026-11-24
 
 ### Added
