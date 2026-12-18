@@ -80,7 +80,10 @@ actor Wire {
     private let transport: any NanoTransport, check: LastCheck, log: PacketLog
     private var reader: Task<Void, Never>?
     private var fault: KitError?
-    private var waiting: (number: Int, reply: UInt32?, answer: CheckedContinuation<[UInt8], Error>)?
+    /// The question that is open. It is settled when its packet has gone out and its answer is in, in whichever order the Mac
+    /// hears of the two: an answer doesn't make up for a write that failed.
+    private struct Question { let number: Int, reply: UInt32?, answer: CheckedContinuation<[UInt8], Error>; var written = false, body: [UInt8]? }
+    private var waiting: Question?
     private var number = 0
     /// Who answered on this connection.
     private(set) var pedal: PedalIdentity!
@@ -144,9 +147,9 @@ actor Wire {
         number += 1
         let n = number, clock = ContinuousClock(), start = clock.now
         let body: [UInt8] = try await withCheckedThrowingContinuation { c in
-            waiting = (n, message.reply, c)
+            waiting = Question(number: n, reply: message.reply, answer: c, body: message.reply == nil ? [] : nil)
             Task {
-                do { try await send(message); if message.reply == nil { done(n) } } catch { end(n, error as? KitError ?? .linkLost) }
+                do { try await send(message); written(n) } catch { end(n, error as? KitError ?? .linkLost) }
             }
             Task {
                 try? await Task.sleep(for: .seconds(message.patience))
@@ -168,11 +171,12 @@ actor Wire {
     }
 
     private static func control(_ type: UInt32, _ body: [UInt8]) -> [UInt64] { let f = ProtoFields.parse(body); return [UInt64(type), f.int(3) ?? 0, f.int(4) ?? 0] }
-    private func done(_ n: Int) { if let w = waiting, w.number == n { waiting = nil; w.answer.resume(returning: []) } }
+    private func written(_ n: Int) { if waiting?.number == n { waiting?.written = true; settle() } }
+    private func settle() { if let w = waiting, w.written, let body = w.body { waiting = nil; w.answer.resume(returning: body) } }
 
     private func heard(_ type: UInt32, _ body: [UInt8]) {
         check.heard(type, body)
-        if let w = waiting, w.reply == type { waiting = nil; w.answer.resume(returning: body); return }
+        if let w = waiting, w.reply == type, w.body == nil { waiting?.body = body; settle(); return }
         if Incoming.replies.contains(type) { end(.unexpected("the pedal sent \"\(Incoming.name(type))\", which nobody asked for")) }
         else if handsOn, type != 29 { notices[type, default: 0] += 1 }
         else if check.changing, Incoming.follows.contains(type), type != 31 || ProtoFields.parse(body).int(3) == nil { notices[type, default: 0] += 1 }   // follows the kit's own loads and edits

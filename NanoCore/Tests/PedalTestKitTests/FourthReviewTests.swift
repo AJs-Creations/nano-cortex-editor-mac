@@ -8,10 +8,10 @@ final class FourthReviewTests: XCTestCase {
     private static func settled(_ p: FakePedal) async { while await p.repliesInFlight > 0 { await Task.yield() } }
     private static func edit(_ p: FakePedal) async { await p.mutate { $0.gateReduction = 42; $0.gateFraction = nil; $0.dirty = true } }
     private static func kept(_ p: FakePedal) async -> Bool { let s = await p.state; return s.dirty && s.gateReduction == 42 }
-    /// The first mute reaches the pedal and the link drops before its answer. The settings the kit reads after that are
+    /// The first mute reaches the pedal and its write fails; the answer is in by then, the order in which the kit once went on. The settings the kit reads after that are
     /// changed by `settings` (nil: no answer).
     private static func cutAtTheMute(_ b: Bench, settings: @escaping @Sendable (_ connection: Int, [UInt8]) -> [UInt8]?) -> TestLink {
-        let link = TestLink(b.pedal); link.cutAfter = true
+        let link = TestLink(b.pedal); link.cutAfter = true; link.answerFirst = true
         link.before = { [weak link] n, p in if link?.cutAt == nil, Frame.type(of: p) == 67 { link?.cutAt = n } }
         link.change = { [weak link] type, body in
             guard type == 66, let link, link.cutAt != nil else { return body }
@@ -82,6 +82,27 @@ final class FourthReviewTests: XCTestCase {
             }
         } }
     }
+    /// The answer to the mute can be in before the Mac hears that the write failed (a busy machine). The connection ends all the same:
+    /// the run goes on with nothing, and what follows is as above.
+    func testAnAnswerDoesNotMakeUpForAFailedWrite() async throws {
+        for answerFirst in [true, false] {
+            let b = try await Bench.ready(); defer { b.clean() }
+            let link = Self.cutAtTheMute(b) { $0 <= 7 ? [] : $1 }, person = Script(b.pedal); link.answerFirst = answerFirst
+            let r = try await b.run("empty", link, person), types = link.packets.compactMap { Frame.type(of: $0) }
+            let mute = try XCTUnwrap(types.firstIndex(of: 67)); XCTAssertEqual(types[mute + 1], 91, "the next thing sent is a new connection's question")
+            XCTAssertTrue(r.loadedNothing); XCTAssertFalse(types.contains(29)); XCTAssertNotNil(r.stopped)
+        }
+    }
+    /// A question of which only one half is done stays open, whichever half that is.
+    func testAQuestionNeedsItsWriteAndItsAnswer() async throws {
+        for lost in ["the write never comes back, its answer does", "the answer never comes"] {
+            let b = await Bench(), link = TestLink(b.pedal); defer { b.clean() }
+            let wire = try await Wire.open(link, expecting: nil, check: LastCheck(mayWrite: false), log: try PacketLog(url: nil))
+            if lost.hasPrefix("the write") { link.hangAt = link.packets.count + 1; link.cutAfter = true } else { link.change = { $0 == 2 ? nil : $1 } }
+            do { _ = try await wire.ask(.state); XCTFail(lost) } catch { XCTAssertEqual(error as? KitError, .unexpected("no answer to \"\(KitMessage.state.text)\" within \(Int(KitMessage.state.patience)) s"), lost) }
+            await wire.close()
+        }
+    }
     /// And the last check lets no load through then, whatever the code above it does.
     func testTheLastCheckRefusesALoadForSuchARun() async throws {
         let b = try await Bench.ready(); defer { b.clean() }
@@ -132,6 +153,6 @@ final class FourthReviewTests: XCTestCase {
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/PedalTestKit")
         var all = Data(); for f in ["Look", "Snapshot", "Wire", "KitMessage"] { all += try Data(contentsOf: dir.appendingPathComponent(f + ".swift")) }
         let digest = SHA256.hash(data: all).prefix(6).map { String(format: "%02x", $0) }.joined()
-        XCTAssertEqual("\(Look.checks) \(digest)", "3 670a2dbdb258", "The code of the read-only session has changed. If it checks anything else now, give Look.checks a new number; then put the new digest here.")
+        XCTAssertEqual("\(Look.checks) \(digest)", "4 6bde116285db", "The code of the read-only session has changed. If it checks anything else now, give Look.checks a new number; then put the new digest here.")
     }
 }

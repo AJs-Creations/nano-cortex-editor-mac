@@ -17,8 +17,10 @@ final class TestLink: KitConnector, @unchecked Sendable {
     var connecting: (@Sendable (Int) async -> Void)?
     /// Packet n: the link drops, or the write never comes back.
     var cutAt: Int?, hangAt: Int?
-    /// The pedal still gets the packet the link drops at.
+    /// The pedal still gets the packet the link drops at, or the one whose write never comes back.
     var cutAfter = false
+    /// And its answer is in before the Mac hears that the write failed.
+    var answerFirst = false
     /// After the cut no connection succeeds until `backInReach()`.
     var staysAway = false
     private var away = false
@@ -45,10 +47,11 @@ final class TestLink: KitConnector, @unchecked Sendable {
         func write(_ bytes: [UInt8]) async throws {
             let n = owner.lock.withLock { () -> Int in owner._packets.append(bytes); return owner._packets.count }
             await owner.before?(n, bytes)
-            if n == owner.hangAt { try await Task.sleep(for: .seconds(3600)) }
+            if n == owner.hangAt { if owner.cutAfter { try? await pedal.write(bytes) }; try await Task.sleep(for: .seconds(3600)) }
             if n == owner.cutAt {
                 owner.lock.withLock { if owner.staysAway { owner.away = true } }
                 if owner.cutAfter { try? await pedal.write(bytes) }
+                if owner.answerFirst { while await pedal.repliesInFlight > 0 { await Task.yield() }; try? await Task.sleep(for: .milliseconds(100)) }
                 throw TransportError.notConnected
             }
             try await pedal.write(bytes)

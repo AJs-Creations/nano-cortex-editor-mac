@@ -27,7 +27,7 @@ public struct LookResult: Sendable {
 public actor Look {
     /// The version of what a read-only session checks. A writing test builds only on one made with the same. Any change to what
     /// is asked, compared or required gets a new number (`FourthReviewTests` notices a change to the code).
-    public static let checks = 3
+    public static let checks = 4
     private let connector: any KitConnector, folder: RunFolder, show: @Sendable (String) -> Void, echo: (@Sendable (String) -> Void)?
     private var findings: [Finding] = [], report: [String] = [], open: [String] = []
 

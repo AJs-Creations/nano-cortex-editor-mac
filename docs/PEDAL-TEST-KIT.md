@@ -80,7 +80,8 @@ About the answers:
   encodes to the very same bytes as a message of the list. In this session the check refuses everything that is not a
   read, the mute included, and nothing can switch that off while the session lasts.
 - It doesn't read the values of effects. That read once crashed a pedal when the effect was off.
-- One question at a time, each with a time limit that covers the sending. The first thing that goes wrong, or that is
+- One question at a time, each with a time limit that covers the sending. A question is only settled when its packet has gone
+  out and its answer is in: an answer doesn't make up for a write that failed. The first thing that goes wrong, or that is
   changed on the pedal meanwhile, ends the connection. It never reconnects by itself.
 
 ### Run sheet: the read-only session
