@@ -77,8 +77,8 @@ public actor Session {
     /// The preset the last load named; a state of another one doesn't count either.
     private var loadedIndex: Int?
     /// `clock` at each state question that went out and may still be answered, oldest first. Answers carry no number. Once
-    /// one is overdue (`stateOverdue`), an answer could be anybody's: no effect is read and no answer tells what is on,
-    /// until only one question is left for it, or the link is made again.
+    /// one is overdue (`stateOverdue`), an answer could be anybody's: no effect is read until every answer has come, or the
+    /// link is made again.
     private var statesAsked: [Int] = []
     private var stateOverdue = false
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
@@ -143,7 +143,7 @@ public actor Session {
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst()
             if statesAsked.isEmpty { stateOverdue = false }
-            if !stateOverdue { heardEffects(StateDump.parse(body), askedAt: at) }
+            heardEffects(StateDump.parse(body), askedAt: at)   // if one before it got lost, this is too early a time: then it only counts for less
         }
         if let c = asked?.c {
             c.resume(returning: body)
@@ -271,7 +271,7 @@ public actor Session {
                 catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")); if asksState { stateOverdue = true } }
             }
             // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
-            if let effect, !effect.on || (ok && switchedAt[effect.slot] == begun && loadedAt < begun) { switched(effect.slot, effect.on) }
+            if let effect, !effect.on || (ok && switchedAt[effect.slot] == begun) { switched(effect.slot, effect.on) }
             if !ok, Self.isEdit(job.bytes) { unsentEdits += 1 }
             job.waiters.forEach { $0.resume(returning: ok) }
         }
