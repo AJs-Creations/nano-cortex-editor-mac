@@ -195,7 +195,9 @@ final class PedalStore {
     static let logFile: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appending(path: "Logs/Nano Cortex Editor/activity.log")
     /// Written for every user, Developer tools or not; rotates to `activity.1.log` past ~2 MB (DECISION #21).
     /// Help → Show Log File and Settings → Advanced reveal it (`revealLogFile`, Settings.swift).
-    @ObservationIgnored let logWriter = RotatingLogFile(url: PedalStore.logFile)
+    @ObservationIgnored let logWriter: RotatingLogFile
+    /// `logFile`: the tests write to one of their own.
+    init(logFile: URL = PedalStore.logFile) { logWriter = RotatingLogFile(url: logFile) }
     private var noticeTask: Task<Void, Never>?
     func toast(_ text: String) {
         notice = text; noticeTask?.cancel()
