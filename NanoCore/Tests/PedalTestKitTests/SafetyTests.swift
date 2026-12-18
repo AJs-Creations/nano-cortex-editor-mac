@@ -37,6 +37,17 @@ final class SafetyTests: XCTestCase {
         }
     }
 
+    /// With the output already muted by the owner, only the missing release holds a preset load or a mute write back.
+    func testNothingButReadsBeforeTheRunIsReleased() {
+        for (what, frame) in [("load", Messages.presetChange(index: 62)), ("mute", Writes.monitoring(.outputs, on: true)), ("unmute", Writes.monitoring(.outputs, on: false))] {
+            XCTAssertNotNil(ready(armed: false).clear(tx: frame), what)
+            XCTAssertNil(ready().clear(tx: frame), "\(what), released")
+        }
+        for read in [Writes.metadataRequest, Writes.stateRequest, Writes.settingsRequest, Writes.libraryRequest, Writes.expressionRead(index: 3), Writes.captureDetails(slot: 1)] {
+            XCTAssertNil(ready(armed: false).clear(tx: read))
+        }
+    }
+
     func testNothingElseEverGoesOut() {
         let never: [(String, [UInt8])] = [
             ("save over a preset in use", Writes.save(index: 3, name: "KIT TEST 63")), ("save under another name", Writes.save(index: 62, name: "Mine")),
