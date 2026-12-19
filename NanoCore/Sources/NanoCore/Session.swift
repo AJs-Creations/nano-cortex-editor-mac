@@ -110,6 +110,8 @@ public actor Session {
         if saidStopped { sayStopped(false) }
     }
     private func sayStopped(_ stopped: Bool) { saidStopped = stopped; emit.yield(.effectReadsStopped(stopped)) }
+    /// Tempo frames that failed.
+    private var lostTempos = 0
     /// `clock` at each question for the lists that may still be answered, and at the last message that can change them.
     private var listsAsked: [Int] = [], listChangedAt = 0
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
@@ -370,6 +372,7 @@ public actor Session {
             // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
             if let effect, !effect.on || (ok && switchedAt[effect.slot] == begun) { switched(effect.slot, effect.on) }
             if !ok, Self.isEdit(job.bytes) { unsentEdits += 1 }
+            if !ok, Frame.type(of: job.bytes) == MessageType.tempo.rawValue { lostTempos += 1 }
             job.waiters.forEach { $0.resume(returning: ok) }
         }
         pumping = false
@@ -711,15 +714,17 @@ public actor Session {
     /// The preset tempo (type 145, PROTOCOL-NOTES §11). `live`: the pedal plays it, the preset stays clean; same-key
     /// writes coalesce like knobs. Not live: the final value goes out as a live write and then a scope-0 write into the
     /// preset (the pedal reports dirty; Save commits it), the order the official app uses. Later live writes queue
-    /// behind the commit instead of overtaking it.
-    @discardableResult public func setTempo(bpm: Double, live: Bool) async -> Bool {
+    /// behind the commit instead of overtaking it. `play` false: only into the preset, whatever plays goes on. True once
+    /// both frames have gone out.
+    @discardableResult public func setTempo(bpm: Double, live: Bool, play: Bool = true) async -> Bool {
         let v = Tempo.clamp(bpm), shown = v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
         if live {
             return await send(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)")
         } else {
-            enqueue(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)")
+            if play { enqueue(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)") }
             seal(key: "tempo")
-            return await send(Writes.tempo(bpm: v, live: false), label: "Preset tempo \(shown) BPM")
+            let lost = lostTempos, kept = await send(Writes.tempo(bpm: v, live: false), label: "Preset tempo \(shown) BPM")
+            return kept && lostTempos == lost
         }
     }
     /// Asks for the current tempo (the pedal answers with a 145 echo).

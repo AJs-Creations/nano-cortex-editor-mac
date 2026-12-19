@@ -60,6 +60,15 @@ The release workflow copies the section of a version into its GitHub Release not
 - **The same knob on the pedal:** a knob or switch turned on the pedal right after it was changed in the editor counted as no change,
   so "Save and switch" and the like could lose it, and the editor kept showing its own value. Now it counts, and the pedal's is shown.
 - **Edits the pedal did not take** no longer stay on screen as if they had arrived: the editor reads the pedal again.
+- **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before another
+  preset loads, or before the same one is loaded again, are dropped instead of changing the new sound's tempo, and Return in a tempo field you didn't type into sends
+  nothing. A step or a tap is no longer undone when the editor happens to read the same preset before it is written, and a
+  tempo the pedal did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer or a tap
+  on the pedal no longer takes the place of the preset's tempo. Deleting the loaded preset counts as loading one: until the pedal
+  has said what it plays now, nothing is changed or saved, and an AI assistant is not told that a tempo is set that the pedal
+  doesn't have. A step, a tap or a drag that was still waiting when a preset was moved, switched, assigned or deleted was dropped
+  without a word before NanOS 2.3. It counts as an unsaved edit now: it goes into its preset first, and the editor asks. While a
+  preset loads or a move is read back, a new one is refused with the same note as other edits.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and

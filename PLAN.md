@@ -100,6 +100,11 @@ a first sync that failed can be repeated. The app unit tests compile `App/Source
 **Found:** Save as was open to the keyboard during the first sync, also in the released versions.
 **Decisions:** #57. **Next:** which presets count as empty.
 
+### 2026-12-18 — The tempo stays with its preset (older problems, 2 of 3)
+**Did:** before 2.3 the tempo that only plays is kept apart from the preset's; the tempo fields use `KnobEntry` like the knobs; a
+failed tempo is sent again and the pedal is asked what it plays. Electron's #52 is the reference.
+**Decisions:** #56. **Next:** which presets count as empty.
+
 ### 2026-12-18 — One record per edit, and what saves first (older problems, 1 of 3)
 **Did:** `EditRecords` replaces the guard that only counted writes under way; Save, Save as, Save and switch / assign /
 reorder, the unsaved-changes questions and the assistants read it. `PedalStore+Save.swift` holds every save. The cab's level and

@@ -130,7 +130,7 @@ final class DevRemote {
             if q("flush") == "1" { await store.flushTempo() }
             try? await Task.sleep(for: .milliseconds(Int(q("wait") ?? "150") ?? 150))
             let ts = store.tempoScreen
-            var out: [String: Any] = ["presetTempo": store.presetTempo ?? 0, "stateTempo": store.state?.tempo ?? 0, "edited": store.dirtyForPrompt, "dirty": store.dirty,
+            var out: [String: Any] = ["presetTempo": store.presetTempo ?? 0, "playingTempo": store.playingTempo ?? 0, "stateTempo": store.state?.tempo ?? 0, "edited": store.dirtyForPrompt, "dirty": store.dirty,
                                       "metroBpm": metro.bpm, "metroFollows": metro.tempoFollowsPreset, "effectiveTempo": metro.effectiveTempo,
                                       "tempo23": store.tempo23, "locked": store.tempoLocked, "global": ts.global, "screen": ts.phase.rawValue,
                                       "pending": ts.pending, "held": ts.held, "timers": ts.timers.map(\.rawValue).sorted()]

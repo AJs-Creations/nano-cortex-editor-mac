@@ -115,7 +115,9 @@ extension PedalStore {
             defer { if live.recovering == load { live.recovering = nil } }
             let asked = live.edits.asked()
             if failed.contains("expression") { await readExpression() }
+            let plays = failed.contains("tempo") && !tempo23 ? try? await session.requestTempo() : nil   // before 2.3 a state names only the preset's
             guard await refreshState(), loads.load == load else { return }
+            if let plays, !live.edits.newer("tempo", than: asked) { pedalPlays(plays) }
             var effects: [Slot] = [], unreadable: Set<String> = []
             for key in failed where key.hasPrefix("param:") {
                 guard let slot = Slot(rawValue: String(key.split(separator: ":")[1])), var b = blocks[slot] else { continue }

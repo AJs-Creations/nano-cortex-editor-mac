@@ -233,13 +233,14 @@ struct InspectorView: View {
 /// the pedal's Global | Preset switch beside it, and read-only with "Following MIDI clock" while an external clock runs.
 struct PresetTempoControl: View {
     @Environment(PedalStore.self) private var store
-    @State private var text = ""
-    @State private var dragFrom: Double?
+    /// Open while something is typed (KnobEntry).
+    @State private var entry: KnobEntry?
+    @State private var drag: (from: Double, scope: Int)?
     @State private var cursorPushed = false
     @FocusState private var focused: Bool
     var body: some View {
         let v23 = store.tempo23, locked = store.tempoLocked, range = store.tempoRange
-        let value = store.presetTempo ?? 120, enabled = store.connected && store.presetTempo != nil
+        let value = store.shownTempo ?? 120, scope = store.loads.scope, enabled = store.connected && store.presetTempo != nil
         HStack(spacing: 8) {
             SectionLabel(text: "Tempo")
                 .contentShape(Rectangle())
@@ -250,17 +251,19 @@ struct PresetTempoControl: View {
                 .gesture(DragGesture(minimumDistance: 2)
                     .onChanged { g in
                         guard enabled, !locked else { return }
-                        let from = dragFrom ?? value; dragFrom = from
+                        let now = drag ?? (value, scope); drag = now
+                        guard now.scope == scope else { return }   // another preset was loaded under the drag
+                        let from = now.from
                         let v = max(range.lowerBound, min(range.upperBound, from + (g.translation.width / 4).rounded()))
-                        if v != store.presetTempo { store.dragTempo(v) }
+                        if v != store.shownTempo { store.dragTempo(v) }
                     }
-                    .onEnded { _ in if dragFrom != nil { store.endTempoDrag() }; dragFrom = nil })
+                    .onEnded { _ in if drag != nil { store.endTempoDrag() }; drag = nil })
                 .help("Drag sideways to change the preset tempo")
                 .accessibilityIdentifier("tempoScrub")
             HStack(spacing: 0) {
                 Button { store.nudgeTempo(value - 1) } label: { Image(systemName: "minus") }.buttonStyle(StepButton()).disabled(!enabled || locked || value <= range.lowerBound)
                     .accessibilityIdentifier("tempoMinus")
-                TextField("", text: $text)
+                TextField("", text: Binding(get: { entry?.text ?? shown(store.shownTempo) }, set: { if entry == nil { entry = KnobEntry(text: shown(store.shownTempo), scope: scope) }; entry?.type($0) }))
                     .textFieldStyle(.plain).font(Theme.font(13, .semibold)).monospacedDigit().multilineTextAlignment(.center)
                     .foregroundStyle(locked ? Theme.dim : Theme.text)
                     .frame(width: v23 ? 44 : 36, height: 22)
@@ -269,10 +272,9 @@ struct PresetTempoControl: View {
                     .focused($focused)
                     .disabled(locked)   // read-only while an external MIDI clock sets the tempo
                     .onSubmit { commitText(); focused = false }
-                    .onExitCommand { text = shown(store.presetTempo); focused = false }
+                    .onExitCommand { entry = nil; focused = false }
                     .onChange(of: focused) { _, f in if !f { commitText() } }
-                    .onAppear { text = shown(store.presetTempo) }
-                    .onChange(of: store.presetTempo) { _, v in if !focused { text = shown(v) } }
+                    .onChange(of: scope) { entry = nil }
                     .accessibilityIdentifier("tempoField")
                 Button { store.nudgeTempo(value + 1) } label: { Image(systemName: "plus") }.buttonStyle(StepButton()).disabled(!enabled || locked || value >= range.upperBound)
                     .accessibilityIdentifier("tempoPlus")
@@ -292,14 +294,7 @@ struct PresetTempoControl: View {
     }
     /// "120"; on 2.3+ "120.5" when the tempo isn't whole; "–" until read.
     private func shown(_ v: Double?) -> String { v.map(Tempo23.format) ?? "–" }
-    private func commitText() {
-        let v: Double?
-        if store.tempo23 { v = TypedNumber.commitDecimal(text, range: Tempo23.range) }
-        else { v = TypedNumber.commit(text, range: 30...300).map(Double.init) }
-        guard let v, !store.tempoLocked else { text = shown(store.presetTempo); return }
-        if v != store.presetTempo { store.setTempo(v, live: false) }
-        text = shown(v)
-    }
+    private func commitText() { let typed = entry; entry = nil; store.typedTempo(typed) }
 }
 
 /// The pedal's Global | Preset switch (NanOS 2.3+), a small segmented control: in the inspector next to the tempo and in

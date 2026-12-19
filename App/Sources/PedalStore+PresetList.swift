@@ -81,7 +81,15 @@ extension PedalStore {
     func changeBegins() -> Int { listChanges += 1; positions = .changing; return listChanges }
     /// Right before a move or the delete of the loaded preset goes out. It is a load (DECISIONS #59): the list settles the places
     /// only. The number of the loaded preset, its sound and the assignments are known again with a state asked for after it.
-    func shiftBegins() -> Int { reorder.knowledge.changeBegins(); return loads.began(expecting: nil) }
+    /// Nothing known of the sound before counts, the waiting tempo, the values of the effects and the assignments of the expression
+    /// pedal included (DECISIONS #56).
+    func shiftBegins() -> Int {
+        abandonTempo()
+        for slot in blocks.keys { blocks[slot]?.preset = nil }
+        expressionPreset = nil
+        reorder.knowledge.changeBegins()
+        return loads.began(expecting: nil)
+    }
     /// Reads that state. When it doesn't come, it stays unknown until Refresh, or until the tries of every load bring one.
     func shiftEnds(_ load: Int) async -> Bool {
         defer { finishLoad(load) }

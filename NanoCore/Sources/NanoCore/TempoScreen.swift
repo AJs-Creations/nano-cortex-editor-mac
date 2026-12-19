@@ -230,11 +230,11 @@ public struct TempoScreen: Sendable {
         if phase == .opening { closeWhenOpen = true } else { close(now: now, reread: true, &a) }
         return a
     }
-    /// A preset change: pending writes belong to the old preset. Drop them and close (no state read: the preset
+    /// A load: pending writes and a drag under way belong to the sound before it. Drop them and close (no state read: the preset
     /// change reads the state anyway).
     public mutating func abandon(now: Date) -> [Action] {
         var a: [Action] = []
-        pending = false
+        pending = false; dragging = false
         cancel(.send, &a); cancel(.reread, &a)
         if phase == .open { close(now: now, reread: false, &a) } else if phase == .opening { closeWhenOpen = true }
         return a

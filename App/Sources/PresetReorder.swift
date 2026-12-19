@@ -69,6 +69,7 @@ extension PedalStore {
         reorder.moving = true
         reorder.last = ["from": from, "to": to]
         defer { reorder.moving = false; reorder.awaitingMove = false }
+        settleTempoStep()   // a step or a tap that waits is an edit of this preset
         guard await prepareForPresetChange("the reorder"), await askBeforeReorder(from: from, to: to), connected, presetListRefusal(since: seen) == nil, let session = self.session else {
             reorder.last["result"] = "cancelled"
             return false
@@ -118,6 +119,7 @@ extension PedalStore {
         case "discard":
             guard stillOn(sound) else { toast("The pedal went to another preset, so \(Self.notMoved)."); return false }
             guard let session else { return false }
+            abandonTempo()   // before the load: a step that is still waiting must not go out behind it
             let load = loads.began(expecting: current); defer { finishLoad(load) }
             do {
                 let st = try await session.selectPreset(index: current)
