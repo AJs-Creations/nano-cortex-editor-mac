@@ -294,7 +294,8 @@ final class SaveQuestionTests: XCTestCase {
                 try await rig.until("the question") { await rig.types(since: from).contains(1) }
                 await rig.pedal.setReplyDelay(2); kind.make(store)
                 try await Task.sleep(for: .milliseconds(400)); try await rig.until("quiet") { !store.live.refreshPending }; try await rig.settled()
-                let s = await rig.pedal.state; XCTAssertTrue(kind.on(s), kind.name); XCTAssertTrue(kind.shown(store), "\(kind.name): the screen shows the value from before")
+                let s = await rig.pedal.state; XCTAssertTrue(kind.on(s), kind.name)
+                try await rig.until("\(kind.name) on screen, not the value from before") { kind.shown(store) }   // the fresh answer may be in and not drawn yet
             }
         }
     }

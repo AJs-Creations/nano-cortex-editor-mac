@@ -35,11 +35,11 @@ final class TempoMoveTests: XCTestCase {
     func testNoTempoEditWhileAMoveIsReadBack() async throws {
         for firmware in Self.firmwares { for (how, settle, edit) in Self.edits {
             try await StoreRig.with(firmware: firmware) { rig in
-                let s = rig.store, own = s.presetTempo!, what = "\(firmware), \(how)"; await rig.pedal.setReplyDelay(120); let from = await rig.sent()
+                let s = rig.store, own = s.presetTempo!, what = "\(firmware), \(how)"; await rig.pedal.holdStates(true); let from = await rig.sent()
                 let moving = Task { await s.movePreset(from: s.presetIndex, to: 24) }
                 try await rig.until("the question about the state: \(what)") { await rig.pedal.writes.dropFirst(from).contains(Writes.stateRequest) }
                 s.notice = nil; edit(s, own + 1); let begun = Date(); XCTAssertEqual(s.notice, PedalStore.loadingNotice, what); XCTAssertEqual(s.shownTempo, own, what); s.endTempoDrag()
-                let moved = await moving.value; XCTAssertTrue(moved, what); try await pass(settle, since: begun); try await rig.settled()
+                await rig.pedal.holdStates(false); let moved = await moving.value; XCTAssertTrue(moved, what); try await pass(settle, since: begun); try await rig.settled()
                 let sent = await rig.types(since: from), now = await rig.pedal.state; XCTAssertFalse(sent.contains(145), "\(what): \(sent)")
                 XCTAssertEqual(now.liveTempo, own, what); XCTAssertEqual(now.tempo, own, what); XCTAssertEqual(s.shownTempo, own, what); XCTAssertFalse(s.dirtyForPrompt, what)
                 edit(s, own + 2); s.endTempoDrag(); s.settleTempo(); try await rig.until("and then it works: \(what)") { await rig.pedal.state.tempo == own + 2 }
