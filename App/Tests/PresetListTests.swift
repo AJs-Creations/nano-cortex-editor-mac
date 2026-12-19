@@ -180,6 +180,8 @@ final class PresetListTests: XCTestCase {
             let ir = IRRef(factory: false, index: 0, name: "x"), plays = await s.startIRPreview(ir); XCTAssertFalse(plays); s.requestIRDelete(ir); await s.deleteLibraryIR(ir); XCTAssertNil(s.auditions.irDelete)
             let live = await s.startCapturePreview(fetch: { XCTFail("fetched"); throw CancellationError() }); XCTAssertNotNil(live)
             do { _ = try await s.uploadCapture(cns: [1], record: CaptureRecord(hash: "", name: "x", cloudUUID: "", authorId: "", authorName: "", description: "", deviceType: "", tags: [], gainType: 0, instrumentType: "")) { _, _ in }; XCTFail("sent") } catch {}
+            let mode = s.tempoIsGlobal, metronome = s.pedalMetronome.muted; s.setTempoMode(global: !mode); s.togglePedalMetronome(); s.setPedalTabShown(true); XCTAssertEqual(s.tempoIsGlobal, mode); XCTAssertEqual(s.pedalMetronome.muted, metronome)
+            let cloudIR = await s.receiveCloudIR(CloudIRBundle(wav: [1], productId: "x", name: "x", filename: "x.wav")); XCTAssertFalse(cloudIR.ok); XCTAssertTrue(cloudIR.error.contains("still reading"), cloudIR.error)
             s.showCaptureInfo(slot: 3, anchor: .slot(3)); try await Task.sleep(for: .milliseconds(60))
             XCTAssertEqual(s.amp, shown.0); XCTAssertEqual(s.captureVolumeDb, shown.1); XCTAssertEqual(s.gateOn, shown.2); XCTAssertEqual(s.captureSlot, shown.3); XCTAssertEqual(s.cab.slot, shown.4); XCTAssertEqual(s.cab.levelDb, shown.5)
             XCTAssertEqual(s.blocks[.pre1]?.on, shown.6); XCTAssertEqual(s.presetTempo, shown.7, "nothing shows that did not happen")
