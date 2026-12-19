@@ -122,7 +122,7 @@ footswitch assignment, …).
 | Tool | Dialog | Result |
 | --- | --- | --- |
 | `save` | "Save changes to preset N “Name”?" · Cancel / **Save** | `{ saved: true, number, name }` |
-| `save_as` | the Save as dialog with `name` and `number` preselected (no `number`: the editor's usual first empty preset) | `{ sent: true, number, name }` as the user left them; the pedal does not confirm this save |
+| `save_as` | the Save as dialog with `name` and `number` preselected (no `number`: the editor's usual first empty preset) | `{ sent: true, number, name }` as the user left them, once the pedal has confirmed the save. When it refuses, or does not confirm it, `ok:false` with the reason, and nothing is sent again |
 | `rename` | the Rename dialog with `name` | `{ renamed: true, number, name }` |
 | `load_capture_into_slot`, `load_cab_into_slot` | "Load “X” into capture slot N?" naming what the slot holds now and, when known from the last scan, which presets use it · Cancel / **Load** | `{ loaded: true, slot, name }` |
 | `set_cab_mic` | "Change the mic of cab slot N?" with old → new mic and position · Cancel / **Change** | `{ mic, position }` |
