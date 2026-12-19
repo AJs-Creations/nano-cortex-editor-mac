@@ -53,7 +53,7 @@ final class TempoEditTests: XCTestCase {
         for firmware in ["2.2.1", "2.3.0"] { for by in ["a footswitch", "the editor"] {
             try await StoreRig.with(firmware: firmware) { rig in
                 let store = rig.store, next = 9, what = "\(firmware), \(by)", theirs = try await XCTUnwrapAsync(await rig.pedal.state.presetTempos[next]); XCTAssertNotEqual(theirs, 133)
-                store.dragTempo(133); try await rig.until("it has landed: \(what)") { await rig.pedal.state.liveTempo == 133 }; try await rig.settled()
+                store.dragTempo(133); try await rig.until("it has landed: \(what)") { await rig.pedal.state.liveTempo == 133 && (!store.tempo23 || store.tempoScreen.phase == .open && !store.tempoScreen.pending) }
                 if by == "the editor" { _ = store.switchPreset(next) } else { await rig.pedal.mutate { $0.tempo = theirs; $0.liveTempo = theirs }; await rig.footswitch(next) }
                 try await rig.until("preset 10: \(what)") { store.presetIndex == next && !store.loads.loading }; try await rig.settled()
                 XCTAssertEqual(store.presetTempo, theirs, "\(what), still held"); store.endTempoDrag(); try await rig.settled()

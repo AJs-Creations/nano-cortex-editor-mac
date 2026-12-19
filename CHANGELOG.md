@@ -34,7 +34,7 @@ The release workflow copies the section of a version into its GitHub Release not
   so "Save and switch" and the like could lose it, and the editor kept showing its own value. Now it counts, and the pedal's is shown.
 - **Edits the pedal did not take** no longer stay on screen as if they had arrived: the editor reads the pedal again.
 - **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before another
-  preset loads are dropped instead of changing the new preset's tempo, and Return in a tempo field you didn't type into sends
+  preset loads, or before the same one is loaded again, are dropped instead of changing the new sound's tempo, and Return in a tempo field you didn't type into sends
   nothing. A step or a tap is no longer undone when the editor happens to read the same preset before it is written, and a
   tempo the pedal did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer or a tap
   on the pedal no longer takes the place of the preset's tempo.
