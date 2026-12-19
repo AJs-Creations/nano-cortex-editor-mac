@@ -88,6 +88,12 @@ needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
 
+### 2026-12-19 — 1.3.1 prepared
+**Step:** release · **Model:** Opus
+**Did:** version and a changelog section for users (it becomes the release notes and the update window's text). Fixes only since
+1.3.0, so 1.3.1. To change the number: `MARKETING_VERSION` in `project.yml` and the heading in `CHANGELOG.md`, nothing else.
+**Next:** one test session on a real pedal with both editors, then `staging` → `main` and the tag.
+
 ### 2026-12-18 — Small follow-ups to the older problems
 **Step:** older problems, after the five reviewed fixes · **Model:** Opus
 **Did:** The metronome's slider, held while a footswitch loads another preset, no longer writes into that one; nor does a tempo typed

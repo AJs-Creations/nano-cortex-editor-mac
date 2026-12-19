@@ -693,8 +693,15 @@ final class PedalStore {
         if saving { return Self.saveRunning }
         saving = true; defer { saving = false }
         if let why = await beginByTheList("Save as") { return why }
+        // From here an assistant's call ends with what becomes of the save, also when the sheet is closed or the link goes.
+        if agentWait?.kind == .saveAs { agentWait?.confirmed = true }
         let saved = await sendSave(sound, to: index, name: trimmed, seen: listSeen)
-        guard saved.ok else { if session == nil || !connected { toast(saved.text) }; return saved.text }   // the sheet has closed with the link
+        guard saved.ok else {
+            let forAgent = agentWait?.kind == .saveAs
+            if forAgent || session == nil || !connected { toast(saved.text) }   // the sheet closes with the call, or has closed with the link
+            if forAgent { resolveAgent(.saveAs, .failed(saved.text)) }
+            return saved.text
+        }
         append("Saved the live state as preset \(index + 1) \"\(trimmed)\"")
         let told = "Saved as preset \(index + 1), \(trimmed)."
         let stay = !stillOn(sound) ? " The pedal went to another preset meanwhile, so the editor stays there."
@@ -704,7 +711,6 @@ final class PedalStore {
         // An assistant's save_as: its call answers once the pedal is on the new preset (so the next call reads that
         // one), and the sheet is closed first so a queued call doesn't find it open (review #4).
         if agentWait?.kind == .saveAs {
-            agentWait?.confirmed = true
             saveAsOpen = false
             _ = await switching?.value
             resolveAgent(.saveAs, .saved(index + 1, trimmed))
@@ -722,21 +728,27 @@ final class PedalStore {
         let change = changeBegins(); usage = nil
         let lost = index == presetIndex && live.edits.open("tempo"), load = index == presetIndex ? shiftBegins() : nil
         do {
-            guard try await session.deletePreset(index: index) else {
+            let answer: Bool?
+            do { answer = try await session.deletePreset(index: index) } catch TransportError.otherAnswer { answer = nil }   // the list decides
+            if answer == false {
                 changeUnsure(change)
                 let why = "The pedal refused to delete preset \(index + 1)."
                 if let load { _ = await shiftEnds(load) }
                 return why + (lost ? Self.tempoDropped : "")
             }
-            append("Deleted preset \(index + 1)")
             let listed = await readTheList()   // free again only when the list says so
+            let deleted = answer == true || listed && self.session === session && presetIsEmpty(index)
             if let load { _ = await shiftEnds(load) }
+            guard deleted else {
+                return notConfirmed(session, "that preset \(index + 1) was deleted", TransportError.otherAnswer) + (lost ? Self.tempoDropped : "")
+            }
+            append("Deleted preset \(index + 1)")
             toast("Preset \(index + 1) deleted" + (listed ? "." : ", but the preset list could not be read after it. Press Try again."))
             return nil
         } catch {
-            let gone = toldLinkLost(session, "that preset \(index + 1) was deleted")
+            let why = notConfirmed(session, "that preset \(index + 1) was deleted", error)
             changeUnsure(change); if let load { _ = await shiftEnds(load) }
-            return (gone ?? "Delete failed: \(error)") + (lost ? Self.tempoDropped : "")
+            return why + (lost ? Self.tempoDropped : "")
         }
     }
     private static let tempoDropped = " The tempo you had just set was not kept."
@@ -752,9 +764,13 @@ final class PedalStore {
         do {
             guard try await session.rename(index: st.presetIndex, name: trimmed) else { changeUnsure(change); return "The pedal refused the new name." }
             changeConfirmed(change, preset: st.presetIndex, name: trimmed)
-            resolveAgent(.rename, .renamed(st.presetIndex + 1, trimmed))
-            return nil
-        } catch { changeUnsure(change, preset: st.presetIndex); return toldLinkLost(session, "the new name of preset \(st.presetIndex + 1)") ?? "Rename failed: \(error)" }
+        } catch TransportError.otherAnswer {
+            guard await listShows(session, { storedName(st.presetIndex) == trimmed }) else {
+                return notConfirmed(session, "the new name of preset \(st.presetIndex + 1)", TransportError.otherAnswer)
+            }
+        } catch { changeUnsure(change, preset: st.presetIndex); return notConfirmed(session, "the new name of preset \(st.presetIndex + 1)", error) }
+        resolveAgent(.rename, .renamed(st.presetIndex + 1, trimmed))
+        return nil
     }
     /// Re-reads everything from the pedal (names and the current state), like the initial sync. Read-only.
     func refresh() {

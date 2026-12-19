@@ -53,8 +53,12 @@ extension PedalStore {
         if let why = await editsDone(sound) { return no(why) }   // and nothing else runs between its last look and the save
         guard let session else { return no(Self.linkLostUnsaved) }
         if let why = presetListRefusal(since: seen) { return no(why) }
-        let change = changeBegins(); usage = nil   // the preset may play from other slots now
+        let was = storedName(index), change = changeBegins(); usage = nil   // the preset may play from other slots now
         let sequence = live.edits.sequence, n = sound.preset + 1   // an edit made after this is not in it
+        func unconfirmed(_ what: String = "The pedal did not answer") -> SaveResult {
+            let why = self.session == nil || !connected ? "The connection to the pedal was lost, so " : stillOn(sound) ? what + ", so " : "The pedal went to another preset, so "
+            return no(why + "the editor could not confirm the save of preset \(index + 1).")
+        }
         do {
             guard try await session.save(index: index, name: name) else { changeUnsure(change); return no("The pedal refused the save.") }
             changeConfirmed(change, preset: index, name: name)
@@ -65,11 +69,25 @@ extension PedalStore {
         } catch TransportError.notSent {
             changeUnsure(change)
             return no(self.session == nil || !connected ? Self.linkLostUnsaved : stillOn(sound) ? "The save did not go out, so nothing was saved." : "The pedal went to another preset, so preset \(n) was not saved.")
+        } catch TransportError.otherAnswer {
+            append("Save: no clear answer about preset \(index + 1). Reading what the pedal has.")
+            // Another preset has the name now, and had not before. The one that plays keeps its name: it must have no unsaved edit left.
+            guard await listShows(session, { storedName(index) == name && (index == sound.preset || was != name) }) else { return unconfirmed(Self.unclear) }
+            if index == sound.preset, await !isSaved(sound, sequence, session) { return unconfirmed(Self.unclear) }
+            return SaveResult(ok: true, text: "", sequence: sequence, sound: sound)
         } catch {
             append("Save: \(error)"); changeUnsure(change, preset: index)
-            let why = self.session == nil || !connected ? "The connection to the pedal was lost, so " : stillOn(sound) ? "The pedal did not answer, so " : "The pedal went to another preset, so "
-            return no(why + "the editor could not confirm the save of preset \(index + 1).")
+            return unconfirmed()
         }
+    }
+    /// The pedal says, asked on that connection from now on, that this sound has no unsaved edit. Its mark may go a moment after the save.
+    private func isSaved(_ sound: Sound, _ sequence: Int, _ s: Session) async -> Bool {
+        for wait in [0, 150, 300] {
+            try? await Task.sleep(for: .milliseconds(wait))
+            guard let now = try? await s.stateFromNow(), session === s, stillOn(sound), live.edits.sequence == sequence, now.presetIndex == sound.preset else { return false }
+            if !now.dirty { return true }
+        }
+        return false
     }
     private static let linkLostUnsaved = "The connection to the pedal was lost, so nothing was saved."
 

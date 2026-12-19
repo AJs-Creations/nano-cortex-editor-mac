@@ -110,16 +110,18 @@ public enum PresetMove {
         Frame.single(body: ProtoWriter().int(1, 4).int(3, UInt64(max(0, from))).int(4, UInt64(max(0, to))).build(), type: request)
     }
 
-    /// Type 144 `{1: 6, 3: from, 4: to, 5: status}`; status 1 = moved. A left-out field reads 0.
+    /// Type 144 `{1: 6, 3: from, 4: to, 5: status}`; status 1 = moved. A position left out is nil, not preset 1 (DECISIONS #60).
     public struct Reply: Equatable, Sendable {
-        public var from: Int, to: Int, status: Int
-        public init(from: Int, to: Int, status: Int) { self.from = from; self.to = to; self.status = status }
+        public var from: Int?, to: Int?, status: Int
+        public init(from: Int?, to: Int?, status: Int) { self.from = from; self.to = to; self.status = status }
         public static func parse(_ body: [UInt8]) -> Reply {
             let f = ProtoFields.parse(body)
-            return Reply(from: Int(f.int(3) ?? 0), to: Int(f.int(4) ?? 0), status: Int(f.int(5) ?? 0))
+            return Reply(from: f.int(3).map { Int($0) }, to: f.int(4).map { Int($0) }, status: Int(f.int(5) ?? 0))
         }
         /// The pedal moved exactly what was asked.
         public func confirms(from: Int, to: Int) -> Bool { status == 1 && self.from == from && self.to == to }
+        /// It leaves a position out, and what it names fits: the order in the list tells.
+        public func isOpen(from: Int, to: Int) -> Bool { (self.from == nil || self.to == nil) && (self.from ?? from) == from && (self.to ?? to) == to }
     }
 
     /// The order after moving `from` to `to` (an insertion), for any list (names, the fake pedal's per-preset data).
