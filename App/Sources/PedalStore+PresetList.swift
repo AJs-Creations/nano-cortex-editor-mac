@@ -134,6 +134,13 @@ extension PedalStore {
             }
         }
     }
+    /// The name the pedal has stored there, by its own list; nil for a free preset, whatever label that has on screen.
+    func storedName(_ i: Int) -> String? {
+        guard positions == .known, let m = metadata, m.presetNames.indices.contains(i), !m.emptyPresets.contains(i) else { return nil }
+        return m.presetNames[i]
+    }
+    /// After an answer that decides nothing (DECISIONS #60): whether the list, asked for now on the same connection, shows `what`.
+    func listShows(_ s: Session, _ what: () -> Bool) async -> Bool { await readTheList() && session === s && what() }
     /// A moment for a change that is on its way, so that a click right after it is not lost.
     func changeEnds(within seconds: Double = 2) async {
         let end = Date() + seconds
@@ -188,6 +195,17 @@ extension PedalStore {
         toast(text)
         return text
     }
+    /// For a change that was sent and not confirmed: what the user is told.
+    func notConfirmed(_ s: Session, _ what: String, _ error: Error? = nil) -> String {
+        if let error { append("Not confirmed, \(what): \(error)") }
+        if let gone = toldLinkLost(s, what) { return gone }
+        switch error as? TransportError {
+        case .notSent?: return "The message did not go out, so nothing was changed."
+        case .otherAnswer?: return Self.unclear + ", so the editor could not confirm \(what)."
+        default: return "The pedal did not answer, so the editor could not confirm \(what)."
+        }
+    }
+    static let unclear = "The pedal gave no clear answer"
     /// The link is gone: what these show, and the library's item numbers, are from the last connection. The next one may be to
     /// another pedal.
     func closePresetSheets() {
@@ -235,6 +253,7 @@ extension PedalStore {
         case .notConnected?: "The connection was lost."
         case .notSent?, .presetChanged?: "The question did not reach it."
         case .refused(let what)?: "Its answer could not be used: \(what)."
+        case .otherAnswer?: "Its answer was not clear."
         case nil: "\(e)"
         }
     }

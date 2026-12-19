@@ -357,7 +357,13 @@ public actor FakePedal: NanoTransport {
 
     // Replies are queued during write() and emitted later, in order, like the real pedal's notifications.
     private var pending: [(body: [UInt8], type: UInt32)] = []
-    private func reply(body: [UInt8], type: UInt32) { if !lostReplies.contains(type) { pending.append((body, type)) } }
+    private func reply(body: [UInt8], type: UInt32) {
+        if !lostReplies.contains(type) { pending.append((oddAnswers.values.first { $0.done && $0.type == type }?.body ?? body, type)) }
+    }
+    /// A message of type `request` is answered with exactly this, whether the pedal does what it says (`done`) or not.
+    public func setOddAnswer(to request: UInt32, _ body: [UInt8], type: UInt32, done: Bool) { oddAnswers[request] = (body, type, done) }
+    public func noOddAnswers() { oddAnswers = [:] }
+    private var oddAnswers: [UInt32: (body: [UInt8], type: UInt32, done: Bool)] = [:]
     /// A delete is answered with a status that isn't 1, and nothing is deleted.
     public func refuseDeletes(_ on: Bool) { refusesDeletes = on }
     private var refusesDeletes = false
@@ -521,6 +527,7 @@ public actor FakePedal: NanoTransport {
         }
         guard let type = Frame.type(of: bytes), let body = Frame.body(of: bytes) else { return }
         let f = ProtoFields.parse(body)
+        if let odd = oddAnswers[type], !odd.done { reply(body: odd.body, type: odd.type); return }
         switch type {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }

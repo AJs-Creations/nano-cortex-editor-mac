@@ -11,7 +11,7 @@ final class LateAnswerTests: XCTestCase {
             let s = rig.store, begun = await rig.sent(); await rig.pedal.rememberPresets(); await rig.pedal.setLostReplies([4]); rig.gate.hold(1)
             let first = await s.saveAs(index: 40, name: "First try"); XCTAssertTrue(first?.contains("could not confirm") == true, first ?? "saved")
             let second = await s.saveAs(index: 40, name: "Second try"); XCTAssertNotNil(second, "nothing is known of the first yet")
-            await rig.pedal.notifyAsPedal(type: 4, body: ProtoWriter().int(1, 6).int(3, 40).int(4, 1).build()); rig.gate.open()   // the late answer, and the list after it
+            await rig.pedal.setLostReplies([]); await rig.pedal.notifyAsPedal(type: 4, body: ProtoWriter().int(1, 6).int(3, 40).int(4, 1).build()); await rig.pedal.setLostReplies([4]); rig.gate.open()   // the late answer, and the list after it
             try await rig.until("the list after the first") { s.presetListRefusal == nil }; XCTAssertEqual(s.presetName(40), "First try")
             rig.gate.fail(26); s.setAmp(.gain, 77, commit: true)
             let third = await s.saveAs(index: 40, name: "Third try"); XCTAssertNotNil(third, "an edit before it failed"); rig.gate.open()

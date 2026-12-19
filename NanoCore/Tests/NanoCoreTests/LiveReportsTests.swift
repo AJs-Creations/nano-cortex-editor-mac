@@ -129,8 +129,8 @@ final class LiveReportsTests: XCTestCase {
         XCTAssertTrue(r.confirms(from: 4, to: 2))
         XCTAssertFalse(r.confirms(from: 4, to: 3), "a different destination is not this move")
         XCTAssertFalse(PresetMove.Reply.parse([0x08, 0x06, 0x18, 0x04, 0x20, 0x02]).confirms(from: 4, to: 2), "no status = not moved")
-        // A from of 0 left out still reads as 0.
-        XCTAssertTrue(PresetMove.Reply.parse([0x08, 0x06, 0x20, 0x05, 0x28, 0x01]).confirms(from: 0, to: 5))
+        // A position left out says nothing, not that it was preset 1 (DECISIONS #60).
+        XCTAssertFalse(PresetMove.Reply.parse([0x08, 0x06, 0x20, 0x05, 0x28, 0x01]).confirms(from: 0, to: 5))
     }
 
     func testInsertionOrder() {

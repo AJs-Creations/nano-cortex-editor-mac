@@ -432,7 +432,7 @@
       "name": "save_as",
       "kind": "confirm",
       "title": "Save as a new preset",
-      "description": "Opens the editor's Save as dialog with this name and destination preselected (prefer an empty preset from list_presets); the user can change both and clicks to save. The current preset keeps what it had. Returns sent: true with the number and name (the pedal does not confirm this save), or cancelled. The editor then goes to the new preset, unless something changed meanwhile.",
+      "description": "Opens the editor's Save as dialog with this name and destination preselected (prefer an empty preset from list_presets); the user can change both and clicks to save. The current preset keeps what it had. Returns sent: true with the number and name once the pedal has confirmed the save, or cancelled. When the pedal does not confirm it, the call fails and says so: it may have been saved all the same, so read list_presets before you try again. The editor then goes to the new preset, unless something changed meanwhile.",
       "inputSchema": {
         "type": "object",
         "properties": {

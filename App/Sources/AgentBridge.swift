@@ -38,7 +38,7 @@ extension PedalStore {
         let id = UUID()
         let deadline = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(AgentBridge.dialogDeadline))
-            guard !Task.isCancelled, let self, self.agentWait?.id == id else { return }
+            guard !Task.isCancelled, let self, self.agentWait?.id == id, !self.agentSaveRuns else { return }
             self.expireAgentDialog()
         }
         defer { deadline.cancel() }
@@ -67,11 +67,12 @@ extension PedalStore {
     /// AI assistants turned off, or the pedal gone: the dialog an assistant's call waits on closes and the call ends
     /// with `outcome`, so no click on a stale dialog can still write, and the queue never waits for one that can't be
     /// answered. Also an unsaved-edits prompt that an assignment waits on (review #5). The user's own sheets stay.
+    /// A save_as whose save has begun ends by itself, with what the pedal said to it.
     func endAgentDialogs(_ outcome: AgentOutcome, pedalGone: Bool = false) {
-        if let w = agentWait {
+        if let w = agentWait, !agentSaveRuns {
             switch w.kind {
             case .prompt: break
-            case .saveAs: if !w.confirmed { saveAsOpen = false }
+            case .saveAs: saveAsOpen = false
             case .rename: renameOpen = false; renameRequested = false
             case .send: if !w.confirmed { pendingSend = nil }
             }
@@ -81,6 +82,7 @@ extension PedalStore {
         }
         if pendingAssignment != nil, pedalGone || agentAssigning { lastAssignmentChoice = "cancel"; pendingAssignment = nil }
     }
+    var agentSaveRuns: Bool { agentWait?.kind == .saveAs && agentWait?.confirmed == true }
     /// A sheet closed: Cancel, Escape or closing it is a cancel, unless its confirming click already went through.
     func agentSheetClosed(_ kind: AgentWaitKind) {
         guard let w = agentWait, w.kind == kind, !w.confirmed else { return }
