@@ -10,6 +10,7 @@ public enum BundleError: Error, Equatable { case badBase64, badGzip, noCns(files
 public struct CaptureBundle: Equatable, Sendable {
     public var cns: [UInt8]
     public var record: CaptureRecord
+    public init(cns: [UInt8], record: CaptureRecord) { self.cns = cns; self.record = record }
     public var sizeKB: Double { Double(cns.count) / 1024 }
 
     /// `payload` is the download reply's base64; `name` and `cloudId` fill in when the JSON lacks them.
