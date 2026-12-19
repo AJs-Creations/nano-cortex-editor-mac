@@ -56,8 +56,9 @@ extension PedalStore {
     @discardableResult
     func movePreset(from: Int, to: Int) async -> Bool {
         guard from != to, !reorder.moving else { return false }
-        guard let session, connected else { toast(ReorderRefusal.notConnected.message); return false }
+        guard connected else { toast(ReorderRefusal.notConnected.message); return false }
         if let why = presetListRefusal { toast(why); append("Preset reorder refused: \(why)"); return false }
+        guard let session else { return false }
         let list = firstRead.number
         let inFlight = await session.isBusy || uploading || pendingPreset != nil || pendingAssignment != nil || saveAsOpen || deleteTarget != nil
         if let refusal = ReorderRefusal.check(connected: true, scanning: scanning != nil, operationInFlight: inFlight) {

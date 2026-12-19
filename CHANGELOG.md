@@ -23,6 +23,9 @@ The release workflow copies the section of a version into its GitHub Release not
 - **Save as while connecting:** Shift-Command-S and Return, pressed while the editor still said "Syncing…", could save over
   preset 2 without a warning, because every preset looked empty. Save, Save as, Delete, Rename, moving presets and footswitch
   assignments now wait until the presets have been read from the pedal, also after a lost connection.
+- **After a short loss of the connection** the editor changes nothing until it has read the pedal again. Choosing another preset in
+  that moment dropped, without a question, what you had changed on the pedal meanwhile. AI assistants get no answer from before
+  the loss, and the last pedal's device settings and expression assignments are never written to another one.
 - **Empty presets:** only a preset the pedal itself lists as empty counts as free. One that is called "Empty", or whose name
   can't be read, was offered by **Save as** without the overwrite warning and could not be deleted. The slot usage scan, the
   footswitch picker and AI assistants follow the same rule. A name that can't be read no longer moves the presets after it.

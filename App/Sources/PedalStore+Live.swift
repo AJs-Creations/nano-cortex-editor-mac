@@ -58,6 +58,11 @@ extension PedalStore {
     /// False while another preset loads: an edit made now would show, and then be gone when the new preset's values come in.
     /// So it isn't made, and the user is told (review).
     func mayEdit() -> Bool {
+        if let why = firstReadRefusal {
+            if notice != why { append("Edit not made: " + why) }
+            toast(why)
+            return false
+        }
         guard loads.loading else { return true }
         if notice != Self.loadingNotice { append("Edit not made: another preset is loading") }
         toast(Self.loadingNotice)
@@ -263,7 +268,7 @@ extension PedalStore {
             try? await Task.sleep(for: .seconds(wait))
             guard let self, !Task.isCancelled else { return }
             self.live.readbackTask = nil
-            guard self.connected, let session = self.session else { return }
+            guard self.connected, let session = self.rawSession else { return }
             if await session.isBusy || self.reorder.moving { self.scheduleExpressionReadback(); return }
             let slots = self.expressionReadbackSlots()
             guard !slots.isEmpty else { return }
@@ -277,7 +282,7 @@ extension PedalStore {
     /// Several reports in a row make one read; it waits for reads and writes in flight, and a preset load (which reads
     /// the state anyway) drops it.
     func scheduleStateRefresh(keepModels: Bool) {
-        guard connected, session != nil else { return }
+        guard connected, rawSession != nil else { return }
         live.refreshKeepModels = live.refreshPending ? (live.refreshKeepModels && keepModels) : keepModels
         live.refreshPending = true
         live.refreshTask?.cancel()
@@ -288,7 +293,7 @@ extension PedalStore {
         }
     }
     private func runStateRefresh() async {
-        guard let session, connected, live.refreshPending else { return }
+        guard let session = rawSession, connected, live.refreshPending else { return }
         while await session.isBusy || reorder.moving || scanning != nil {
             try? await Task.sleep(for: .milliseconds(100))
             if Task.isCancelled || !connected || !live.refreshPending { return }
