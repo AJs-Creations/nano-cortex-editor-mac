@@ -70,6 +70,11 @@ final class PedalStore {
     private(set) var playingTempo: Double?
     /// What the tempo fields and the metronome show.
     var shownTempo: Double? { playingTempo ?? presetTempo }
+    /// What stands in the tempo fields: "120", "120.5" on 2.3+, "–" until one was read, and "…" while a preset loads. The number
+    /// known then is the sound's before it, and it stays that when the state never comes (DECISIONS #56).
+    var tempoText: String { tempoReading ? "…" : shownTempo.map(Tempo23.format) ?? "–" }
+    var tempoReading: Bool { connected && loads.loading }
+    static let tempoReadingNote = "Reading the tempo from the pedal…"
     /// NanOS 2.3+: the pedal's tempo screen (NanoCore TempoScreen.swift, DECISIONS #41): the Global | Preset mode, the
     /// external-clock lock and the open → answer → write → close sequence. Unused on older firmware.
     var tempoScreen = TempoScreen()
@@ -1017,6 +1022,7 @@ final class PedalStore {
     /// pedal's metronome, and the window's Pedal tab (2.3+).
     func attach(_ metro: Metronome) {
         metronome = metro
+        metro.editScope = { [weak self] in self?.loads.scope ?? 0 }
         metro.presetLinked = { [weak self] in self?.connected == true && self?.presetTempo != nil }
         metro.onTempoChanged = { [weak self, weak metro] v, commit in
             guard let self, self.session != nil, metro?.tempoFollowsPreset == true else { return }

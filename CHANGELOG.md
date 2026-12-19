@@ -55,8 +55,8 @@ The release workflow copies the section of a version into its GitHub Release not
   they wait. When one did not arrive, nothing is saved until the pedal has been read again. Save only reports success when
   the pedal has confirmed it, and it never saves over the preset the pedal was switched to in the meantime. **Save and
   switch**, **Save and assign** and **Save and reorder** go on only after a confirmed save. Anything changed after the save
-  went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost. AI assistants are told
-  that Save as was *sent*, not that it was saved: the pedal doesn't confirm that part.
+  went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost. **Save as**
+  too counts as done only when the pedal has confirmed it, also when an AI assistant asked for it.
 - **The same knob on the pedal:** a knob or switch turned on the pedal right after it was changed in the editor counted as no change,
   so "Save and switch" and the like could lose it, and the editor kept showing its own value. Now it counts, and the pedal's is shown.
 - **Edits the pedal did not take** no longer stay on screen as if they had arrived: the editor reads the pedal again.
@@ -69,6 +69,9 @@ The release workflow copies the section of a version into its GitHub Release not
   doesn't have. A step, a tap or a drag that was still waiting when a preset was moved, switched, assigned or deleted was dropped
   without a word before NanOS 2.3. It counts as an unsaved edit now: it goes into its preset first, and the editor asks. While a
   preset loads or a move is read back, a new one is refused with the same note as other edits.
+- **Metronome that follows the preset:** its tempo slider, still held when another preset was loaded with a footswitch, wrote its
+  tempo into the new preset. It stops at the change now; take it again to set the new one. The same goes for a tempo typed there.
+- **Tempo while a preset loads:** the tempo fields show "…" until the pedal has said the new tempo, instead of the old number.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and

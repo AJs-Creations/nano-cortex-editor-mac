@@ -123,7 +123,7 @@ extension PedalStore {
             let load = loads.began(expecting: current); defer { finishLoad(load) }
             do {
                 let st = try await session.selectPreset(index: current)
-                return await applyState(st, presetLoad: true) 
+                return await applyState(st, presetLoad: true)
             } catch { toast("The pedal did not confirm reloading the saved preset."); return false }
         default:
             return false

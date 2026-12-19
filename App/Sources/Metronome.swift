@@ -119,6 +119,15 @@ final class Metronome {
         if tempoFollowsPreset { presetTempo = v }
         onTempoChanged?(v, commit)
     }
+    /// `PedalStore.loads.scope`: another one means that another sound was loaded since. Set by `PedalStore.attach`.
+    var editScope: () -> Int = { 0 }
+    @ObservationIgnored private var heldIn: Int?
+    /// The tempo slider is taken, or let go. While it follows the preset it changes only the one it was taken for (DECISIONS #56).
+    func holdSlider(_ held: Bool) { heldIn = held ? editScope() : nil }
+    func slide(to v: Int) {
+        if tempoFollowsPreset, let heldIn, heldIn != editScope() { return }   // another preset was loaded under the pointer
+        set(bpm: v)
+    }
     /// The preset's tempo, from the store (preset load, edits, the pedal's own tap). Never writes back.
     func adopt(presetTempo v: Int?) {
         presetTempo = v

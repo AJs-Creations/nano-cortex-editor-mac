@@ -263,7 +263,7 @@ struct PresetTempoControl: View {
             HStack(spacing: 0) {
                 Button { store.nudgeTempo(value - 1) } label: { Image(systemName: "minus") }.buttonStyle(StepButton()).disabled(!enabled || locked || value <= range.lowerBound)
                     .accessibilityIdentifier("tempoMinus")
-                TextField("", text: Binding(get: { entry?.text ?? shown(store.shownTempo) }, set: { if entry == nil { entry = KnobEntry(text: shown(store.shownTempo), scope: scope) }; entry?.type($0) }))
+                TextField("", text: Binding(get: { entry?.text ?? store.tempoText }, set: { if entry == nil { entry = KnobEntry(text: store.tempoText, scope: scope) }; entry?.type($0) }))
                     .textFieldStyle(.plain).font(Theme.font(13, .semibold)).monospacedDigit().multilineTextAlignment(.center)
                     .foregroundStyle(locked ? Theme.dim : Theme.text)
                     .frame(width: v23 ? 44 : 36, height: 22)
@@ -275,6 +275,7 @@ struct PresetTempoControl: View {
                     .onExitCommand { entry = nil; focused = false }
                     .onChange(of: focused) { _, f in if !f { commitText() } }
                     .onChange(of: scope) { entry = nil }
+                    .help(store.tempoReading ? PedalStore.tempoReadingNote : "")
                     .accessibilityIdentifier("tempoField")
                 Button { store.nudgeTempo(value + 1) } label: { Image(systemName: "plus") }.buttonStyle(StepButton()).disabled(!enabled || locked || value >= range.upperBound)
                     .accessibilityIdentifier("tempoPlus")
@@ -292,8 +293,6 @@ struct PresetTempoControl: View {
         .opacity(enabled ? 1 : 0.6)
         .padding(.trailing, 8)
     }
-    /// "120"; on 2.3+ "120.5" when the tempo isn't whole; "–" until read.
-    private func shown(_ v: Double?) -> String { v.map(Tempo23.format) ?? "–" }
     private func commitText() { let typed = entry; entry = nil; store.typedTempo(typed) }
 }
 
