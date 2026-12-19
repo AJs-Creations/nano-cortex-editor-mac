@@ -17,7 +17,13 @@ The release workflow copies the section of a version into its GitHub Release not
 - **Effects:** the editor asks the pedal only for the values of effects that are on. A request that was still waiting when you changed
   the preset or switched the effect off could go out afterwards; reading an effect that is off can crash the pedal.
   When an answer of the pedal is late, effect values are not read until it has come and the pedal was asked once more, or it was
-  connected again.
+  connected again. A question that could not be sent no longer keeps them from being read, and after a footswitch assignment
+  the preset is always read again: the pedal then plays the saved version.
+  If an answer never comes, effect values stay unread until the next connection, and the editor says so.
+- **Footswitch assignment:** when the pedal's confirmation got lost, the editor said that the pedal had not taken the assignment
+  although it had. It now reads what the pedal has and says that, also to AI assistants, and never sends the assignment again by itself.
+  When the pedal doesn't say it, the footswitches show "—" and AI assistants are told that it is not known, instead of the old
+  presets, until the pedal has answered.
 - **Refresh** keeps the preset, capture and cab names when the pedal's answer is not complete, and says that it failed. It could
   show used presets as empty when another read crossed it.
 - **Save as while connecting:** Shift-Command-S and Return, pressed while the editor still said "Syncing…", could save over

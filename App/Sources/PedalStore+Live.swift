@@ -312,7 +312,7 @@ extension PedalStore {
 
     /// Disconnect (or demo exit): every timer and everything reported goes.
     func resetLive() {
-        live.reset()
+        live.reset(); effectReadsStopped = false
         resetMonitoring()
         resetReorder()
     }

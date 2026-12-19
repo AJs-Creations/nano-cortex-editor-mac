@@ -13,6 +13,9 @@ public enum SessionEvent: Sendable {
     case dirty(Bool)
     case presetChangedOnDevice(index: Int, footswitch: Footswitches)
     case fxParams(Slot, [Float])
+    /// No effect values are read any more, for longer than an answer takes: one to a question about the state never came. Until
+    /// the pedal is connected again, as a rule; `false` when they are read again after all.
+    case effectReadsStopped(Bool)
     case cab(CabSettings)
     case tuner(TunerReading?)
     case tunerMode(on: Bool)
@@ -81,15 +84,41 @@ public actor Session {
     /// come in order: once one is overdue, or a second one goes out while one is awaited, an answer could be anybody's
     /// (`.doubtful`). None of those counts. When all have come the state is asked for once more (`.checking`), and only that
     /// answer, or a new link, allows reads again.
-    private var statesAsked: [Int] = []
+    private var statesAsked: [(number: Int, clock: Int)] = [], stateNumber = 0
     private enum StateAnswers { case certain, doubtful, checking }
-    private var stateAnswers = StateAnswers.certain
+    private var stateAnswers = StateAnswers.certain { didSet { watchDoubt() } }
+    private var doubtTimer: Task<Void, Never>?, saidStopped = false
+    /// How long reads may wait for an overdue state before the editor says so.
+    public static let doubtPatience: Duration = .seconds(10)
+    private let doubtPatience: Duration
+    private func watchDoubt() {
+        guard stateAnswers == .certain else {
+            if doubtTimer == nil { doubtTimer = Task { [doubtPatience] in try? await Task.sleep(for: doubtPatience); if !Task.isCancelled { sayStopped(true) } } }
+            return
+        }
+        doubtTimer?.cancel(); doubtTimer = nil
+        if saidStopped { sayStopped(false) }
+    }
+    private func sayStopped(_ stopped: Bool) { saidStopped = stopped; emit.yield(.effectReadsStopped(stopped)) }
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
     public private(set) var footswitch: Footswitches?
+    /// Assignments that went out and no state has settled yet: the preset, and `clock` then. `index` nil: an earlier one of the
+    /// same footswitch was not settled either, so no single answer with the right preset can tell.
+    private var unsettled: [FootswitchSlot: (index: Int?, at: Int)] = [:]
+    /// The assignments the pedal has; nil while one that was sent may have been taken or not.
+    public var settledFootswitch: Footswitches? { unsettled.isEmpty ? footswitch : nil }
+    /// `asked`: when the oldest question still counted as awaited was asked; nil when there was none. Each answer takes the oldest
+    /// off that count, whichever it was for. So an answer settles what went out before `asked`: of those heard by then one at
+    /// least was asked for afterwards, and none named the new preset. One that names it settles it at once: whatever it was
+    /// for, the pedal has it.
+    private func settle(_ now: Footswitches, asked: Int?) {
+        unsettled = unsettled.filter { slot, sent in !(asked.map { $0 >= sent.at } ?? false) && now[slot] != sent.index }
+    }
 
     /// `tap` sees every raw packet in both directions (session recording); it must not block.
-    public init(transport: any NanoTransport, tap: PacketTap? = nil) {
+    public init(transport: any NanoTransport, tap: PacketTap? = nil, doubtPatience: Duration = Session.doubtPatience) {
         self.transport = transport
+        self.doubtPatience = doubtPatience
         self.tap = tap
         var c: AsyncStream<SessionEvent>.Continuation!
         events = AsyncStream { c = $0 }
@@ -139,7 +168,7 @@ public actor Session {
         queue.removeAll()
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
         waiters.removeAll()
-        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain
+        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain; unsettled = [:]
         emit.yield(.disconnected)
     }
 
@@ -148,13 +177,18 @@ public actor Session {
     private func received(_ packet: [UInt8]) {
         tap?(.rx, packet, nil)
         guard let (body, type) = reassembler.feed(packet) else { return }
-        if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
+        let isState = type == 2 && StateDump.isState(body)   // one without a state says nothing, whoever asked for it
+        if isState {
+            let now = StateDump.parse(body).footswitch
+            footswitch = now; presetUnread = false; settle(now, asked: statesAsked.map(\.clock).min())
+        }
         let lists = type == 2 && Metadata.hasLists(body)
         let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
-            let at = statesAsked.removeFirst()
-            if stateAnswers != .doubtful { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
-            else if statesAsked.isEmpty { stateAnswers = .checking; askForState() }
+            let at = statesAsked.removeFirst().clock
+            if stateAnswers == .doubtful { if statesAsked.isEmpty { stateAnswers = .checking; askForState() } }
+            else if isState { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
+            else if stateAnswers == .checking { stateAnswers = .doubtful }
         }
         if let c = asked?.c {
             c.resume(returning: body)
@@ -170,6 +204,7 @@ public actor Session {
         }
         switch type {
         case 2:
+            guard isState else { emit.yield(.log("Ignored an answer without a state")); return }
             emit.yield(.state(StateDump.parse(body)))
         case 115:
             emit.yield(.dirty((ProtoFields.parse(body).int(3) ?? 0) != 0))
@@ -222,6 +257,17 @@ public actor Session {
         enqueue(Writes.stateRequest, key: "state", label: label, request: id)
         Task { try? await Task.sleep(for: .seconds(5)); self.timedOut(id, type: 2, label: label) }
     }
+    /// The link refused a state question: no answer to it is awaited, or effect values would stay unread until the next
+    /// connection. Should it have gone out all the same, its answer must not pass for the next one's: the state counts again
+    /// after a question that came through. The session asks one itself a little later, once (`own`: that was it); after that
+    /// the next one asked by anybody will do.
+    private func stateNotAsked(_ number: Int, own: Bool) {
+        statesAsked.removeAll { $0.number == number }
+        stateAnswers = .doubtful
+        guard !own else { return }
+        Task { try? await Task.sleep(for: Self.stateRetry); if connected, stateAnswers == .doubtful, statesAsked.isEmpty { askForState() } }
+    }
+    static let stateRetry: Duration = .milliseconds(500)
     private func takeWaiter(_ type: UInt32, _ i: Int) -> Waiter {
         let w = waiters[type]!.remove(at: i)
         if waiters[type]!.isEmpty { waiters[type] = nil }
@@ -276,12 +322,16 @@ public actor Session {
                 emit.yield(.log("TX " + job.label))
                 tap?(.tx, job.bytes, job.label)
                 if let r = job.request { markSent(r) }
-                if Frame.type(of: job.bytes) == 1 {
+                let asksState = Frame.type(of: job.bytes) == 1
+                if asksState {
                     if !statesAsked.isEmpty { stateAnswers = .doubtful }
-                    statesAsked.append(clock)
+                    stateNumber += 1; statesAsked.append((stateNumber, clock))
                 }
                 do { try await transport.write(job.bytes); ok = true }
-                catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
+                catch {
+                    emit.yield(.log("ERROR: write failed for \(job.label): \(error)"))
+                    if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
+                }
             }
             // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
             if let effect, !effect.on || (ok && switchedAt[effect.slot] == begun) { switched(effect.slot, effect.on) }
@@ -320,7 +370,7 @@ public actor Session {
     private func fail(waiter id: UInt64, type: UInt32, with error: Error) {
         guard let i = waiters[type]?.firstIndex(where: { $0.id == id }) else { return }
         let w = takeWaiter(type, i)
-        if type == 2, w.sent { stateAnswers = .doubtful }   // its answer may still come
+        if type == 2, w.sent, !statesAsked.isEmpty { stateAnswers = .doubtful }   // its answer may still come
         w.c?.resume(throwing: error)
     }
 
@@ -363,6 +413,11 @@ public actor Session {
         switch Frame.type(of: bytes) {
         case MessageType.setPresetSlots.rawValue:   // a preset change, or a footswitch assignment (-1), which reloads the same one
             let i = Int32(truncatingIfNeeded: f?.int(4) ?? 0); presetLoads(i < 0 ? loadedIndex : Int(i))
+            guard i < 0, let f else { break }
+            for slot in FootswitchSlot.allCases {
+                let preset = Int32(truncatingIfNeeded: f.int(slot.presetSlotsField) ?? 0)
+                if preset >= 0 { unsettled[slot] = (unsettled[slot] == nil ? Int(preset) : nil, clock) }
+            }
         case 50 where Int(f?.int(3) ?? 0) == loadedIndex: presetLoads(loadedIndex)   // the loaded preset is emptied
         case PresetMove.request: loadedIndex = nil   // the loaded preset may get another number
         default: break
@@ -456,15 +511,23 @@ public actor Session {
     public func selectPreset(index: Int) async throws -> StateDump {
         cancelFXParamReads()   // a read for the old preset must not land on the new one
         presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
-        do { _ = try await request(Messages.presetChange(index: index, footswitch: footswitch), label: "Preset change \(index + 1)", expecting: 30) }
+        do { _ = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30) }
         catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
         return try await requestState()
     }
-    /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state.
+    /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state: only that says whether
+    /// the pedal took it. Throws when that could not be read either, or when it may be an answer from before.
     public func assignFootswitch(slot: FootswitchSlot, presetIndex: Int) async throws -> StateDump {
         cancelFXParamReads()   // the pedal reloads the preset
-        _ = try await request(Writes.assignFootswitch(slot: slot, presetIndex: presetIndex), label: "Assign preset \(presetIndex + 1) to footswitch \(slot.label)", expecting: 30)
-        return try await requestState()
+        do { _ = try await request(Writes.assignFootswitch(slot: slot, presetIndex: presetIndex), label: "Assign preset \(presetIndex + 1) to footswitch \(slot.label)", expecting: 30) }
+        catch {   // it may have done it without saying so: what it has now decides, and it is not asked to do it again
+            guard connected else { throw error }
+            emit.yield(.log("The pedal did not confirm the assignment; reading what it has"))
+        }
+        var now = try await requestState()
+        if unsettled[slot] != nil { now = try await requestState() }   // that one may have been an earlier question's
+        guard unsettled[slot] == nil else { throw TransportError.refused("it may be from before the assignment") }
+        return now
     }
     public func save(index: Int, name: String) async throws -> Bool {
         let reply = try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4)

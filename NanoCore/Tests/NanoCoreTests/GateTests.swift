@@ -402,6 +402,77 @@ final class PresetChangeQueueTests: XCTestCase {
             let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0, load ? "a load" : "a switch")
         }
     }
+    private func quiet(_ session: Session) async throws { while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) } }
+    private func reads(_ pedal: FakePedal) async -> Int { await pedal.writes.filter { Frame.type(of: $0) == 137 }.count }
+    /// An assignment makes the pedal load the preset as it is stored: an effect that was only switched on live is off then. It
+    /// is not read, neither behind the assignment, nor before the new state is in, nor when the pedal says nothing about it.
+    func testAFootswitchAssignmentIsALoadForTheEffects() async throws {
+        for silent in [false, true] {
+            let (pedal, session) = try await connected()
+            await session.setFX(.pre2, on: true); await session.readFXParams([.pre2]); try await quiet(session)
+            var n = await reads(pedal), bad = await pedal.bypassedReads; XCTAssertEqual(n, 1); XCTAssertEqual(bad, 0)
+            var h = FakePedal.Hooks(); h.stallCabReads = true; h.silentAssignment = silent; await pedal.setHooks(h); await pedal.setReplyDelay(150)
+            await session.refreshCab(slot: 1)
+            let assigning = Task { try? await session.assignFootswitch(slot: .iib, presetIndex: 12) }; try await Task.sleep(for: .milliseconds(30))
+            await session.readFXParams([.pre2])   // waits behind the assignment
+            h.stallCabReads = false; await pedal.setHooks(h)
+            let end = Date() + 3; while await pedal.state.footswitch[.iib] != 12, Date() < end { try await Task.sleep(for: .milliseconds(2)) }
+            for _ in 0..<40 { await session.readFXParams([.pre2]); try await Task.sleep(for: .milliseconds(5)) }
+            let answer = await assigning.value; XCTAssertEqual(answer?.footswitch[.iib], 12, "what the pedal has, also without its word, silent \(silent)"); try await quiet(session)
+            await session.readFXParams([.pre2, .pre1]); try await quiet(session)
+            n = await reads(pedal); bad = await pedal.bypassedReads
+            XCTAssertEqual(bad, 0, "silent \(silent)"); XCTAssertEqual(n, 2, "what is on in the stored preset is read again, silent \(silent)")
+        }
+    }
+    /// A state question the link refused is not awaited: effects are read again without a new connection.
+    func testARefusedStateQuestionIsNotAwaited() async throws {
+        for ownToo in [false, true] {
+            let (pedal, session) = try await connected()
+            func read() async throws { await session.readFXParams([.pre1]); while await session.fxReads.pending != nil { try await Task.sleep(for: .milliseconds(2)) } }
+            var h = FakePedal.Hooks(); h.stateWrites = .refused; await pedal.setHooks(h)
+            do { _ = try await session.requestState(); XCTFail("answered") } catch {}
+            if ownToo {   // the session's own question is refused as well: the next one that comes through will do
+                try await Task.sleep(for: Session.stateRetry + .milliseconds(150)); try await read()
+                let none = await reads(pedal); XCTAssertEqual(none, 0, "nothing came through yet")
+                await pedal.setHooks(.init()); _ = try await session.requestState()
+            } else { await pedal.setHooks(.init()) }
+            let end = Date() + 3; while await reads(pedal) == 0, Date() < end { try await read(); try await Task.sleep(for: .milliseconds(20)) }
+            let n = await reads(pedal), bad = await pedal.bypassedReads; XCTAssertEqual(n, 1, "own too \(ownToo)"); XCTAssertEqual(bad, 0)
+        }
+    }
+    /// An answer that never comes: effect values stay unread, and the session says so, once; also when they are read again.
+    func testALostAnswerIsTold() async throws {
+        let pedal = FakePedal(), session = Session(transport: pedal, doubtPatience: .milliseconds(150))
+        let told = Told(), listening = Task { for await e in session.events { if case .effectReadsStopped(let s) = e { await told.add(s) } } }
+        _ = try await session.connect(); var h = FakePedal.Hooks(); h.dropStateReads = true; await pedal.setHooks(h)
+        do { _ = try await session.requestState(timeout: 0.05); XCTFail("answered") } catch {}
+        try await Task.sleep(for: .milliseconds(60)); let early = await told.all; XCTAssertEqual(early, [], "it may only be late")
+        let end = Date() + 5; while await told.all.isEmpty, Date() < end { try await Task.sleep(for: .milliseconds(5)) }
+        await pedal.setHooks(.init()); _ = try await session.requestState(); try await Task.sleep(for: .milliseconds(300))
+        let once = await told.all, n = await reads(pedal); XCTAssertEqual(once, [true]); XCTAssertEqual(n, 0)
+        await pedal.notifyAsPedal(type: 2, body: StateEncoder.dump(await pedal.state, withLists: false))   // it comes after all
+        while await told.all.count < 2, Date() < end + 5 { try await Task.sleep(for: .milliseconds(5)) }
+        let both = await told.all; XCTAssertEqual(both, [true, false]); await session.disconnect(); listening.cancel()
+    }
+    private actor Told { var all: [Bool] = []; func add(_ b: Bool) { all.append(b) } }
+    func testTheNoteOfAnEffectThatCannotBeRead() {
+        var b = FXSlotState(model: Models.byId("1B", in: "pre1"), on: true); XCTAssertNotNil(b.model)
+        XCTAssertEqual(b.readNote(stopped: true), FXSlotState.stoppedNote); XCTAssertEqual(b.readNote(stopped: false), b.readNote)
+        b.on = false; XCTAssertEqual(b.readNote(stopped: true), b.readNote, "an effect that is off is never read")
+        b.on = true; b.applyRead([0.5, 0.5, 0.5], preset: 0); XCTAssertNil(b.readNote(stopped: true), "its values are known")
+    }
+    /// The link said it failed, and the pedal got it all the same: that answer is from before the same preset was loaded again.
+    func testTheAnswerToARefusedQuestionAllowsNoRead() async throws {
+        for (old, new) in [(300, 1), (150, 400)] as [(UInt64, UInt64)] {
+            let (pedal, session) = try await connected(); let same = await pedal.state.presetIndex
+            var h = FakePedal.Hooks(); h.stateWrites = .delivered; await pedal.setHooks(h); await pedal.setReplyDelay(old)
+            let asking = Task { try? await session.requestState() }
+            while await pedal.writes.filter({ $0 == Writes.stateRequest }).isEmpty { await Task.yield() }
+            await pedal.setHooks(.init()); await pedal.setReplyDelay(5); await pressed(pedal, same); await pedal.setReplyDelay(new); _ = await asking.value
+            for _ in 0..<120 { await session.readFXParams([.pre1]); try await Task.sleep(for: .milliseconds(8)) }
+            let bad = await pedal.bypassedReads; XCTAssertEqual(bad, 0, "\(old), \(new)")
+        }
+    }
     /// And an effect that is on is still read: right after the pedal or the editor switched it on, and after a preset change.
     func testAnEffectThatIsOnIsStillRead() async throws {
         let (pedal, session) = try await connected()

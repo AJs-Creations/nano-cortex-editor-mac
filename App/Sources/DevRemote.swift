@@ -484,7 +484,7 @@ final class DevRemote {
                                       "gateOn": store.gateOn, "gate": store.gateReduction.map { $0 as Any } ?? NSNull(), "gateText": store.gate.text, "tuner": store.tunerOn, "amp": Dictionary(uniqueKeysWithValues: store.amp.map { ($0.key.rawValue, $0.value) })]
             out["cab"] = ["on": store.cab.on, "slot": store.cab.slot, "name": store.cab.name, "mic": store.cab.mic, "position": store.cab.position, "libraryIndex": store.cab.libraryIndex ?? -1, "fromLibrary": store.cab.fromLibrary, "positionFromRecord": store.cabPositionFromRecord ?? -1, "fullName": store.cabFullName, "mics": store.cabMics, "level": store.cab.levelDb, "hpf": store.cab.highPassHz, "lpf": store.cab.lowPassHz, "loaded": store.cab.loaded]
             out["blocks"] = Dictionary(uniqueKeysWithValues: store.blocks.map { ($0.key.rawValue, ["model": $0.value.model?.name ?? "", "on": $0.value.on, "values": $0.value.values, "unknownId": $0.value.unknownId ?? "",
-                                                                                     "loaded": $0.value.loaded, "fromSaved": $0.value.fromSaved, "note": $0.value.readNote ?? "",
+                                                                                     "loaded": $0.value.loaded, "fromSaved": $0.value.fromSaved, "note": $0.value.readNote(stopped: store.effectReadsStopped) ?? "",
                                                                                      "known": $0.value.valuesKnown(preset: store.presetIndex)] as [String: Any]) })
             return json(out)
         case "/fxmodel":
