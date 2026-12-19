@@ -19,8 +19,7 @@ final class TempoMoveTests: XCTestCase {
             try await StoreRig.with(firmware: firmware) { rig in
                 let s = rig.store, own = s.presetTempo!, i = s.presetIndex, wanted = own + 1, what = "\(firmware), \(how), \(answer)"; await rig.pedal.setReplyDelay(40); let from = await rig.sent()
                 edit(s, wanted); let begun = Date(); try await Task.sleep(for: .milliseconds(90))
-                try await rig.until("nothing on its way: \(what)") { if let session = s.session { await !session.isBusy } else { false } }   // a move doesn't start during a write
-                let moving = Task { await s.movePreset(from: i, to: 24) }; try await rig.until("the question: \(what)") { s.reorder.prompt != nil }
+                let moving = try await rig.moveUntilAsked(from: i, to: 24, what)
                 try await rig.until("it is in the preset already: \(what)", seconds: Self.early) { await rig.pedal.state.tempo == wanted }
                 if answer == "discard" { await rig.pedal.mutate { $0.tempo = own; $0.liveTempo = own; $0.dirty = false } }   // what the fake's reload leaves
                 s.endTempoDrag(); let ended = Date(); s.reorder.resolve(answer); let moved = await moving.value; XCTAssertEqual(moved, answer != "cancel", what)

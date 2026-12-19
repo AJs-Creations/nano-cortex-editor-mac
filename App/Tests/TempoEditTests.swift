@@ -37,7 +37,7 @@ final class TempoEditTests: XCTestCase {
                 let store = rig.store, own = store.presetTempo!, what = "\(firmware), \(how)", settle = 1.0
                 store.nudgeTempo(153, settle: settle); let begun = Date(); try await rig.until("it plays: \(what)") { await rig.pedal.state.liveTempo == 153 }
                 if how == "a move" {
-                    let moving = Task { await store.movePreset(from: 20, to: 22) }; try await rig.until("the question") { store.reorder.prompt != nil }; store.reorder.resolve("discard")
+                    let moving = try await rig.moveUntilAsked(from: 20, to: 22, what); store.reorder.resolve("discard")
                     let moved = await moving.value; XCTAssertTrue(moved, what)
                 } else {
                     await rig.pedal.setReplyDelay(60); let sent = await rig.sent(), deleting = Task { await store.deletePreset(index: store.presetIndex) }

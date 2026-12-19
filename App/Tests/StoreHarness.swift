@@ -53,6 +53,20 @@ final class StoreRig {
     func types(since from: Int = 0) async -> [UInt32] { await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) } }
     func saves(since from: Int = 0) async -> Int { await types(since: from).filter { $0 == 3 }.count }
     func sent() async -> Int { await pedal.writes.count }
+    /// Moves a preset with an edit that isn't saved, until the editor asks. While a frame is being written it refuses and says so; then
+    /// it is tried again, as the user would. A move that goes ahead without the question fails the test.
+    func moveUntilAsked(from: Int, to: Int, _ what: String, file: StaticString = #filePath, line: UInt = #line) async throws -> Task<Bool, Never> {
+        let end = Date() + 8
+        while Date() < end {
+            store.notice = nil
+            let moving = Task { await store.movePreset(from: from, to: to) }; var moved: Bool?
+            let watch = Task { @MainActor in moved = await moving.value }; defer { _ = watch }
+            while moved == nil, store.reorder.prompt == nil { try await Task.sleep(for: .milliseconds(1)) }
+            if store.reorder.prompt != nil { return moving }
+            guard moved == false, store.notice == ReorderRefusal.busy.message else { XCTFail("\(what): no question, moved \(moved == true), \(store.notice ?? "no notice")", file: file, line: line); throw CancellationError() }
+        }
+        XCTFail("\(what): refused all the time", file: file, line: line); throw CancellationError()
+    }
     /// A footswitch on the pedal loads preset `index`.
     func footswitch(_ index: Int) async {
         await pedal.mutate { $0.presetIndex = index; $0.dirty = false }
