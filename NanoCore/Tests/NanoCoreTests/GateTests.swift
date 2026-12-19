@@ -80,6 +80,14 @@ final class GateTests: XCTestCase {
     }
 }
 
+/// Holds a write on its way until `open`.
+private actor HeldWrite {
+    private(set) var arrived = false
+    private var held = true
+    func open() { held = false }
+    func pass() async { arrived = true; while held { try? await Task.sleep(for: .milliseconds(2)) } }
+}
+
 /// Edits still waiting in the queue when the preset changes on the pedal belong to the old preset (review G2).
 final class PresetChangeQueueTests: XCTestCase {
     /// A write that never comes back (no completion, no disconnect) doesn't hang whoever asked, and what was still waiting
@@ -527,18 +535,20 @@ final class PresetChangeQueueTests: XCTestCase {
         await pedal.setReplyDelay(1)
         let session = Session(transport: pedal)
         _ = try await session.connect()
-        var slow = FakePedal.Hooks(); slow.writeDelayMs = 150; await pedal.setHooks(slow)
-        async let first: Bool = session.setAmp(.gain, 100)      // on its way when the footswitch is pressed
-        while await !session.isBusy { await Task.yield() }
+        while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+        let first = HeldWrite(); await pedal.setWriteGate { if Frame.type(of: $0) == 26 { await first.pass() } }
+        func unsent(_ n: Int) async throws { let end = Date() + 8; while await session.unsentEdits < n, Date() < end { try await Task.sleep(for: .milliseconds(2)) } }
+        async let gain: Bool = session.setAmp(.gain, 100)      // on its way when the footswitch is pressed
+        while await !first.arrived { try await Task.sleep(for: .milliseconds(2)) }
         async let gate: Bool = session.setGateReduction(percent: 70)
         async let effect: Bool = session.setFX(.pre1, on: false)
-        try await Task.sleep(for: .milliseconds(40))
+        try await Task.sleep(for: .milliseconds(40))           // into the queue; one that comes later is refused, and counted too
         await pedal.mutate { $0.presetIndex = 5 }
         await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 5).build())
-        try await Task.sleep(for: .milliseconds(40))
-        async let late: Bool = session.setGate(on: false)       // made before the editor has read the new preset
-        _ = await (first, gate, effect, late)
-        await pedal.setHooks(.init())
+        try await unsent(2)                                    // the report is in: the two that waited are dropped
+        async let late: Bool = session.setGate(on: false)      // made before the editor has read the new preset
+        try await unsent(3); await first.open()
+        _ = await (gain, gate, effect, late)
         while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
         let sent = await pedal.writes.compactMap { Frame.type(of: $0) }
         XCTAssertFalse(sent.contains(31), "neither the effect nor the gate switch")
