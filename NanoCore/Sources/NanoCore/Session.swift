@@ -82,6 +82,10 @@ public actor Session {
     /// (`.doubtful`). None of those counts. When all have come the state is asked for once more (`.checking`), and only that
     /// answer, or a new link, allows reads again.
     private var statesAsked: [Int] = []
+    /// `clock` when a move or the delete of the loaded preset went out. Each answer takes the oldest question off `statesAsked`,
+    /// whichever it was for, so one that takes a later question than this was asked for afterwards at least.
+    private var shiftedAt = 0
+    private struct OutdatedState: Error {}
     private enum StateAnswers { case certain, doubtful, checking }
     private var stateAnswers = StateAnswers.certain
     /// `clock` at each question for the lists that may still be answered, and at the last message that can change them.
@@ -162,14 +166,20 @@ public actor Session {
     private func received(_ packet: [UInt8]) {
         tap?(.rx, packet, nil)
         guard let (body, type) = reassembler.feed(packet) else { return }
-        if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
+        let outdated = type == 2 && statesAsked.first.map { $0 < shiftedAt } == true
+        if type == 2, !outdated { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
         let lists = type == 2 && Metadata.hasLists(body)
         if lists, !listsAsked.isEmpty { listsAsked.removeFirst() }
         let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst()
-            if stateAnswers != .doubtful { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
+            if stateAnswers != .doubtful { stateAnswers = .certain; if !outdated { heardEffects(StateDump.parse(body), askedAt: at) } }
             else if statesAsked.isEmpty { stateAnswers = .checking; askForState() }
+        }
+        if outdated, !lists || asked?.c == nil {
+            emit.yield(.log("Ignored a state that was asked for before the presets changed"))
+            asked?.c?.resume(throwing: OutdatedState())
+            return
         }
         if let c = asked?.c {
             c.resume(returning: body)
@@ -376,14 +386,17 @@ public actor Session {
     /// The same for what the editor is about to write.
     /// Save, delete, rename and move: what can change an entry of the preset list.
     private static let listChanges: Set<UInt32> = [3, 50, 111, PresetMove.request]
+    /// The loaded preset may have another number or another sound now, and the footswitches other presets. Only a state asked for
+    /// after this tells: until then the assignments known are not sent along with a preset change either.
+    private func presetsShift() { shiftedAt = clock; footswitch = nil }
     private func noteLoad(_ bytes: [UInt8]) {
         let f = Frame.body(of: bytes).map(ProtoFields.parse)
         if let type = Frame.type(of: bytes), Self.listChanges.contains(type) { clock += 1; listChangedAt = clock }
         switch Frame.type(of: bytes) {
         case MessageType.setPresetSlots.rawValue:   // a preset change, or a footswitch assignment (-1), which reloads the same one
             let i = Int32(truncatingIfNeeded: f?.int(4) ?? 0); presetLoads(i < 0 ? loadedIndex : Int(i))
-        case 50 where Int(f?.int(3) ?? 0) == loadedIndex: presetLoads(loadedIndex)   // the loaded preset is emptied
-        case PresetMove.request: loadedIndex = nil   // the loaded preset may get another number
+        case 50 where Int(f?.int(3) ?? 0) == loadedIndex: presetLoads(loadedIndex); presetsShift()   // the loaded preset is emptied
+        case PresetMove.request: loadedIndex = nil; presetsShift()   // the loaded preset may get another number
         default: break
         }
     }
@@ -466,10 +479,16 @@ public actor Session {
 
     // MARK: editing API (all live on the pedal; `save` commits)
 
+    /// An answer to a question from before the presets shifted is not used: it is asked again, within the same time.
     public func requestState(timeout: TimeInterval = 5) async throws -> StateDump {
-        let reply = try await request(Writes.stateRequest, label: "Current preset state request", expecting: 2, timeout: timeout)
-        guard StateDump.isState(reply) else { throw TransportError.refused("the pedal did not say which preset is loaded") }   // zeros would pass for one
-        return StateDump.parse(reply)
+        let end = Date() + timeout
+        while true {
+            do {
+                let reply = try await request(Writes.stateRequest, label: "Current preset state request", expecting: 2, timeout: max(0.1, end.timeIntervalSinceNow))
+                guard StateDump.isState(reply) else { throw TransportError.refused("the pedal did not say which preset is loaded") }   // zeros would pass for one
+                return StateDump.parse(reply)
+            } catch is OutdatedState {}
+        }
     }
 
     public func selectPreset(index: Int) async throws -> StateDump {

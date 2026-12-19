@@ -488,8 +488,8 @@ Then the editors read the preset list (the metadata read) and the state again. T
 one move; the editors ignore 115 while a move is outstanding and take the dirty state from the state read after it.
 Observed moves: 5 → 3 and 36 → 6. How footswitch assignments and the current preset follow a move is read from the pedal
 afterwards, not assumed (the demo pedal moves both with their presets). A failed or unconfirmed move ends with the order
-read from the pedal; if the state read fails, the current preset is unknown and Save, Save as, Discard and Rename stay off
-until a read succeeds. A left-out 144 field reads 0 in both editors.
+read from the pedal; from the 143 until a state asked for after it has been read, the Mac editor takes the number of the
+current preset and the assignments for unknown, and Save, Save as, Discard and Rename stay off. A left-out 144 field reads 0 in both editors.
 
 ## 15. Cloud IRs, auditions and deleting an IR (the Electron edition's INVESTIGATION §6a and §12, from its PR #14)
 

@@ -31,8 +31,8 @@ extension PedalStore {
     var presetListRefusal: String? {
         if let why = firstReadRefusal { return why }
         if let why = positionsRefusal { return why }
-        guard state != nil, metadata != nil, !loads.loading else { return "The preset is still loading. Try again in a moment." }
-        return reorder.knowledge.unknown ? PresetKnowledge.message : nil
+        if reorder.knowledge.unknown { return PresetKnowledge.message }
+        return state != nil && metadata != nil && !loads.loading ? nil : "The preset is still loading. Try again in a moment."
     }
     /// The same at the moment something goes out that was begun when the list had `number`.
     func presetListRefusal(since number: Int?) -> String? {
@@ -57,14 +57,18 @@ extension PedalStore {
     /// rename, with the pedal's confirmation: that one preset is in use then, and nothing else has changed.
     enum Positions { case known, changing, unknown }
     static let positionsUnknown = "Which preset is where is not known: the pedal’s list could not be read after the last change. Press Try again in the preset list."
-    /// Why nothing may be done that goes by the place of a preset.
+    static let positionsChanging = "The presets are just being changed on the pedal. Try again in a moment."
+    /// Why nothing may be done that goes by the place of a preset. While the number of the loaded one is still to come, nothing
+    /// either: what was shown as loaded, or on a footswitch, may be another preset.
     var positionsRefusal: String? {
         switch positions {
-        case .known: nil
-        case .changing: "The presets are just being changed on the pedal. Try again in a moment."
+        case .known: reorder.knowledge.changing ? Self.positionsChanging : nil
+        case .changing: Self.positionsChanging
         case .unknown: Self.positionsUnknown
         }
     }
+    /// Something is on its way that can change which preset is where, or which one is loaded.
+    var presetsChanging: Bool { positions == .changing || reorder.knowledge.changing }
     /// The list that something was begun with: the connection's, and which one of them.
     struct ListSeen { let connection: Int?; let number: Int }
     var listSeen: ListSeen { .init(connection: firstRead.number, number: listNumber) }
@@ -75,6 +79,20 @@ extension PedalStore {
 
     /// Right before something goes out that can change the list. Its end is one of the next two, or `readTheList`.
     func changeBegins() -> Int { listChanges += 1; positions = .changing; return listChanges }
+    /// Right before a move or the delete of the loaded preset goes out. It is a load (DECISIONS #59): the list settles the places
+    /// only. The number of the loaded preset, its sound and the assignments are known again with a state asked for after it.
+    func shiftBegins() -> Int { reorder.knowledge.changeBegins(); return loads.began(expecting: nil) }
+    /// Reads that state. When it doesn't come, it stays unknown until Refresh, or until the tries of every load bring one.
+    func shiftEnds(_ load: Int) async -> Bool {
+        defer { finishLoad(load) }
+        do {
+            guard let session else { return false }
+            if await applyState(try await session.requestState(), presetLoad: true) { return true }
+        } catch { append("State read after the change failed: \(error)") }
+        if loads.load == load { reorder.knowledge.readFailed() }
+        return false
+    }
+
     /// The pedal has confirmed a save or a rename of that one preset.
     func changeConfirmed(_ change: Int, preset i: Int, name: String) {
         guard change == listChanges, positions == .changing else { return }
@@ -111,7 +129,7 @@ extension PedalStore {
     /// A moment for a change that is on its way, so that a click right after it is not lost.
     func changeEnds(within seconds: Double = 2) async {
         let end = Date() + seconds
-        while positions == .changing, connected, Date() < end { try? await Task.sleep(for: .milliseconds(10)) }
+        while presetsChanging, connected, Date() < end { try? await Task.sleep(for: .milliseconds(10)) }
     }
     /// What was clicked during a change is done after it, if every preset is still where it was.
     func afterTheChange(_ act: @escaping () -> Void) {
@@ -143,7 +161,7 @@ extension PedalStore {
     }
     /// "Rename…" on a row: another preset than the current one is loaded first.
     func requestRename(_ index: Int) {
-        if firstRead.number != nil, positions != .known { afterTheChange { self.requestRename(index) }; return }
+        if firstRead.number != nil, positions != .known || presetsChanging { afterTheChange { self.requestRename(index) }; return }
         if index == presetIndex, firstRead.number != nil { openRename(); return }
         renameAfterLoad = nil
         selectPreset(index)

@@ -286,6 +286,12 @@ public actor FakePedal: NanoTransport {
     /// The same for the answer with only the state.
     public func setStateAnswer(_ change: (@Sendable ([UInt8]) -> [UInt8]?)?) { stateAnswer = change }
     private var stateAnswer: (@Sendable ([UInt8]) -> [UInt8]?)?
+    /// Answers with only the state wait, as they were when asked for, until this is off again.
+    public func holdStates(_ on: Bool) {
+        holdsStates = on
+        if !on { for body in heldStates { reply(body: body, type: 2) }; heldStates = []; flush() }
+    }
+    private var holdsStates = false, heldStates: [[UInt8]] = []
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
     public func setHooks(_ h: Hooks) { hooks = h }
@@ -339,6 +345,9 @@ public actor FakePedal: NanoTransport {
     /// These answers get lost on their way; what was asked for is done all the same.
     public func loseReplies(_ types: Set<UInt32>) { lostReplies = types }
     private var lostReplies: Set<UInt32> = []
+    /// A delete is answered with a status that isn't 1, and nothing is deleted.
+    public func refuseDeletes(_ on: Bool) { refusesDeletes = on }
+    private var refusesDeletes = false
     private func dirty(_ on: Bool) { state.dirty = on; reply(body: on ? ProtoWriter().int(3, 1).build() : [], type: 115) }
     /// After an edit the pedal reports whether the preset still matches what is saved: an edit put back is clean again.
     private func edited() {
@@ -367,6 +376,7 @@ public actor FakePedal: NanoTransport {
         func remap<V>(_ d: [Int: V]) -> [Int: V] { Dictionary(uniqueKeysWithValues: d.map { (PresetMove.newIndex(of: $0.key, from: from, to: to), $0.value) }) }
         state.presetNames = PresetMove.apply(state.presetNames, from: from, to: to)
         state.presetTempos = remap(state.presetTempos)
+        if !stored.isEmpty { stored = PresetMove.apply(stored, from: from, to: to) }
         state.expression = remap(state.expression); saved.expression = remap(saved.expression)
         state.presetIndex = PresetMove.newIndex(of: state.presetIndex, from: from, to: to)
         for slot in FootswitchSlot.allCases where state.footswitch[slot] < n {
@@ -493,6 +503,7 @@ public actor FakePedal: NanoTransport {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }
             let answer = StateEncoder.dump(state, withLists: f.int(3) == nil, sounds: stored)
+            if f.int(3) != nil, holdsStates { heldStates.append(answer); break }
             if let change = f.int(3) == nil ? listAnswer : stateAnswer { if let changed = change(answer) { reply(body: changed, type: 2) }; break }
             reply(body: answer, type: 2)
         case 3 where !stored.isEmpty:   // save into the slot it names; the current preset stays loaded
@@ -558,6 +569,7 @@ public actor FakePedal: NanoTransport {
             reply(body: w.message(8, p).build(), type: 96)
         case 50:  // delete preset → empty slot, notice 31, ack 51
             let i = Int(f.int(3) ?? 0)
+            if refusesDeletes { reply(body: ProtoWriter().int(1, 6).int(3, UInt64(i)).int(4, 0).build(), type: 51); break }
             if i < state.presetNames.count { state.presetNames[i] = "" }
             if stored.indices.contains(i) {
                 let old = stored[i]; stored[i] = state.emptied()

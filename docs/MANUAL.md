@@ -174,9 +174,10 @@ opens Save as with that slot picked), **Assign to footswitch IA / IB / IIA / IIB
 **Reordering.** Drag a preset onto another row to move it there; the presets in between shift by one place (an
 insert, not a swap). The row under the pointer shows a ⋮⋮ grip at its right end as a hint; you can drag by it or by
 any other part of the row. It works with the filter on, too. With unsaved edits the editor asks first, as for a switch. After
-the move it reads the preset list and the current preset back from the pedal, so what you see is the pedal's order. If
-that read fails, the header shows **Preset ?** and Save, Save as, Rename and Discard stay off until a read succeeds
-(**Refresh**, or pick a preset). When the new list can't be read after moving, saving, renaming or deleting, the sidebar
+the move it reads the preset list and the current preset back from the pedal, so what you see is the pedal's order. Until
+both are in, a moment as a rule, nothing can be changed, saved or assigned. If the current preset can't be read, the header
+shows **Preset ?** and that stays so until a read succeeds: the editor tries again by itself, or use **Refresh**, or pick a
+preset. When the new list can't be read after moving, saving, renaming or deleting, the sidebar
 says so and offers **Try again**; until then presets go by their numbers and can't be chosen, saved or renamed. Check your
 footswitch assignments after moving presets. Reordering is off while a slot usage scan (**Usage…** in the Capture inspector) runs.
 

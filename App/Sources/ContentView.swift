@@ -374,7 +374,7 @@ struct Sidebar: View {
                 HStack(alignment: .firstTextBaseline) {
                     SectionLabel(text: "Presets")
                     Spacer()
-                    Text(store.positions == .unknown ? "" : "\(store.presetNames.indices.filter { !store.presetIsEmpty($0) }.count) of 64").font(Theme.font(11)).foregroundStyle(Theme.faint)
+                    Text(store.positions == .unknown ? "" : "\(store.presetNames.indices.filter { !store.presetLooksEmpty($0) }.count) of 64").font(Theme.font(11)).foregroundStyle(Theme.faint)
                 }
                 SearchField(prompt: "Filter presets", text: $filter)
                 if store.positions == .unknown {
@@ -391,7 +391,7 @@ struct Sidebar: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(rows, id: \.self) { i in
-                            PresetRow(index: i, name: store.presetName(i), empty: store.presetIsEmpty(i), selected: i == store.presetIndex && store.state != nil && !store.reorder.knowledge.unknown)
+                            PresetRow(index: i, name: store.presetName(i), empty: store.presetLooksEmpty(i), selected: i == store.presetIndex && store.state != nil && store.reorder.knowledge.allowsCurrentPresetActions)
                                 .modifier(PresetRowReorder(index: i))   // drag onto another row to move it (PresetReorder.swift)
                                 .id(i)
                                 .onTapGesture { store.selectPreset(i) }
@@ -399,13 +399,13 @@ struct Sidebar: View {
                                     Button(i == store.presetIndex ? "Current preset" : "Load") { store.selectPreset(i) }.disabled(i == store.presetIndex)
                                     Button("Rename…") { store.requestRename(i) }.disabled(i != store.presetIndex && store.dirty)
                                     Divider()
-                                    Button(store.presetIsEmpty(i) ? "Save current sound here…" : "Save current sound over this preset…") { store.openSaveAs(into: i) }.disabled(i == store.presetIndex)
+                                    Button(store.presetLooksEmpty(i) ? "Save current sound here…" : "Save current sound over this preset…") { store.openSaveAs(into: i) }.disabled(i == store.presetIndex)
                                     Divider()
                                     ForEach(FootswitchSlot.allCases, id: \.self) { slot in
                                         Button("Assign to footswitch \(slot.label)") { store.requestAssignment(slot, index: i) }.disabled(store.footswitch?[slot] == i)
                                     }
                                     Divider()
-                                    Button("Delete…", role: .destructive) { store.openDelete(i) }.disabled(store.presetIsEmpty(i))
+                                    Button("Delete…", role: .destructive) { store.openDelete(i) }.disabled(store.presetLooksEmpty(i))
                                 }
                                 .accessibilityElement(children: .combine).accessibilityLabel("\(i + 1) \(store.presetName(i))").accessibilityIdentifier("preset-\(i)")
                         }
@@ -454,7 +454,7 @@ private struct FootswitchCell: View {
     @State private var hover = false
     @State private var picking = false
     var body: some View {
-        let empty = index.map(store.presetIsEmpty) ?? true
+        let empty = index.map(store.presetLooksEmpty) ?? true
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 0) {
                 Text(slot.label).font(Theme.font(10.5, .semibold)).tracking(Theme.em(0.08, 10.5)).foregroundStyle(current ? Theme.activeNum : Theme.label)
@@ -495,7 +495,7 @@ private struct FootswitchPicker: View {
         let all = Array(0..<max(64, store.presetNames.count))
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         let hits = q.isEmpty ? all : all.filter { store.presetName($0).lowercased().contains(q) || String($0 + 1) == q }
-        let named = hits.filter { !store.presetIsEmpty($0) }, empty = hits.filter(store.presetIsEmpty)
+        let named = hits.filter { !store.presetLooksEmpty($0) }, empty = hits.filter(store.presetLooksEmpty)
         return [("Presets", named), ("Empty", empty)].filter { !$0.1.isEmpty }
     }
     var body: some View {

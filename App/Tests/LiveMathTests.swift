@@ -182,7 +182,9 @@ final class PresetOrderTests: XCTestCase {
         var k = PresetKnowledge()
         XCTAssertTrue(k.allowsCurrentPresetActions)
         XCTAssertEqual(k.header(number: 22, name: "JP2C Lead 3").number, "Preset 22")
-        k.moveReadFailed()
+        k.readFailed(); XCTAssertTrue(k.allowsCurrentPresetActions, "nothing was under way")
+        k.changeBegins(); XCTAssertTrue(k.changing); XCTAssertFalse(k.unknown); XCTAssertFalse(k.allowsCurrentPresetActions); XCTAssertFalse(k.header(number: 5, name: "Clean").number.contains("5"))
+        k.readFailed()
         XCTAssertTrue(k.unknown)
         XCTAssertFalse(k.allowsCurrentPresetActions, "Save, Save as, Discard and Rename stay off")
         XCTAssertEqual(k.header(number: 22, name: "JP2C Lead 3").number, "Preset ?")
@@ -190,7 +192,7 @@ final class PresetOrderTests: XCTestCase {
         XCTAssertEqual(PresetKnowledge.status, "Current preset unknown: Refresh to read it")
         k.stateRead()
         XCTAssertFalse(k.unknown, "a successful state read clears it")
-        k.moveReadFailed(); k.reset()
+        k.changeBegins(); k.readFailed(); k.reset()
         XCTAssertFalse(k.unknown, "disconnecting clears it")
     }
 }

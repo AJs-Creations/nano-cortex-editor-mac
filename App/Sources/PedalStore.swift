@@ -196,20 +196,23 @@ final class PedalStore {
     var presetNames: [String] { metadata?.presetNames ?? [] }
     var presetIndex: Int { state?.presetIndex ?? 0 }
     /// Footswitch slots IA, IB, IIA, IIB (0-based presets), from the state dump and footswitch presses.
-    var footswitch: Footswitches? { state?.footswitch }
+    /// nil while a change that can shift them is not read back.
+    var footswitch: Footswitches? { reorder.knowledge.allowsCurrentPresetActions ? state?.footswitch : nil }
     var captureSlotCount: Int { max(25, metadata?.captureNames.count ?? 0) }
     var cabSlotCount: Int { max(5, metadata?.irNames.count ?? 0) }
     /// Hardware-style label: banks 1–5 × A–E for the first 25, plain numbers beyond.
     static func slotLabel(_ slot: Int) -> String { slot <= 25 ? "\((slot - 1) / 5 + 1)\(["A", "B", "C", "D", "E"][(slot - 1) % 5])" : "\(slot)" }
-    /// Free to save over, by the pedal's own list (`Metadata.emptyPresets`); never by the name.
-    func presetIsEmpty(_ i: Int) -> Bool { positions != .unknown && metadata?.emptyPresets.contains(i) == true }
+    /// Free to save over, by the pedal's own list (`Metadata.emptyPresets`); never by the name, nor while the list may be out of date.
+    func presetIsEmpty(_ i: Int) -> Bool { positions == .known && metadata?.emptyPresets.contains(i) == true }
+    /// The same for the screen only, which keeps what it shows during a change.
+    func presetLooksEmpty(_ i: Int) -> Bool { positions != .unknown && metadata?.emptyPresets.contains(i) == true }
     /// Where Save as goes unless told otherwise: the first free preset, else the next one (the sheet then warns).
     var saveAsDefault: Int {
         let count = max(64, presetNames.count)
         return (0..<count).first { $0 != presetIndex && presetIsEmpty($0) } ?? (presetIndex + 1) % count
     }
     /// For the screen. A preset in use whose name can't be read goes by its number, and so do all while it is not known which is where.
-    func presetName(_ i: Int) -> String { presetIsEmpty(i) ? "Empty" : positions != .unknown && i < presetNames.count && !presetNames[i].isEmpty ? presetNames[i] : "Preset \(i + 1)" }
+    func presetName(_ i: Int) -> String { presetLooksEmpty(i) ? "Empty" : positions != .unknown && i < presetNames.count && !presetNames[i].isEmpty ? presetNames[i] : "Preset \(i + 1)" }
     /// Whether the list still says which preset is where (PedalStore+PresetList.swift).
     var positions = Positions.known
     /// Counts what went out that can change the list, and the lists that were different from the one before.
@@ -379,7 +382,7 @@ final class PedalStore {
     /// False: an older answer, for another preset than the one that is loading. Nothing of it is used (review).
     @discardableResult
     func applyState(_ st: StateDump, presetLoad: Bool, keepModels: Bool = false) async -> Bool {
-        let previous = state
+        let previous = state, presetLoad = presetLoad || loads.loading   // whoever asked: it ends that load
         var st = st
         if keepModels, !presetLoad, let p = previous { for (k, v) in p.fx { st.fx[k]?.modelIdHex = v.modelIdHex } }
         let scope = loads.scope
@@ -495,7 +498,7 @@ final class PedalStore {
     /// Switches presets; with unsaved edits it asks first (`pendingPreset` drives the prompt).
     func selectPreset(_ index: Int) {
         if told(firstReadRefusal) { return }   // before the question: "unsaved" is the last connection's until then
-        if positions != .known { afterTheChange { self.selectPreset(index) }; return }
+        if positions != .known || presetsChanging { afterTheChange { self.selectPreset(index) }; return }
         guard index != presetIndex || reorder.knowledge.unknown else { return }
         if dirtyForPrompt { pendingPreset = index; return }
         switchPreset(index)
@@ -531,6 +534,7 @@ final class PedalStore {
                 guard loads.loading else { return }
                 try? await Task.sleep(for: .seconds(1))
             }
+            if loads.load == load { reorder.knowledge.readFailed() }
         }
     }
     /// An assignment waiting on the "save changes?" prompt (the pedal drops unsaved edits on an assignment).
@@ -600,9 +604,9 @@ final class PedalStore {
         let seen = listSeen
         await flushTempo()   // 2.3+: the pending tempo write and the screen's close go out before the save frame
         if let why = presetListRefusal(since: seen) ?? (presetIndex == st.presetIndex ? nil : Self.otherPreset) { toast(why); return false }
+        let name = presetIsEmpty(st.presetIndex) ? "Preset \(st.presetIndex + 1)" : presetName(st.presetIndex)
         let change = changeBegins(); usage = nil   // the preset may play from other slots now
         do {
-            let name = presetIsEmpty(st.presetIndex) ? "Preset \(st.presetIndex + 1)" : presetName(st.presetIndex)
             let ok = try await session.save(index: st.presetIndex, name: name)
             if ok { changeConfirmed(change, preset: st.presetIndex, name: name) } else { changeUnsure(change) }
             append(ok ? "Saved preset \(st.presetIndex + 1)" : "Save refused by the pedal")
@@ -643,14 +647,18 @@ final class PedalStore {
         if let why = await beginByTheList("Delete") { return why }
         guard let session else { return "Not connected" }
         let change = changeBegins(); usage = nil
+        let load = index == presetIndex ? shiftBegins() : nil   // what it plays is gone: the same as a load
         do {
-            guard try await session.deletePreset(index: index) else { changeUnsure(change); return "The pedal refused to delete preset \(index + 1)." }
+            guard try await session.deletePreset(index: index) else {
+                changeUnsure(change); if let load { _ = await shiftEnds(load) }
+                return "The pedal refused to delete preset \(index + 1)."
+            }
             append("Deleted preset \(index + 1)")
             let listed = await readTheList()   // free again only when the list says so
-            if index == presetIndex { if let st = try? await session.requestState() { await applyState(st, presetLoad: true) } }
+            if let load { _ = await shiftEnds(load) }
             toast("Preset \(index + 1) deleted" + (listed ? "." : ", but the preset list could not be read after it. Press Try again."))
             return nil
-        } catch { changeUnsure(change); return "Delete failed: \(error)" }
+        } catch { changeUnsure(change); if let load { _ = await shiftEnds(load) }; return "Delete failed: \(error)" }
     }
 
     func rename(_ name: String) async -> String? {
@@ -674,7 +682,7 @@ final class PedalStore {
         guard session != nil else { return }   // it is being read for the first time
         toast("Reading presets and captures from the pedal")
         if positions == .unknown { positions = .changing }   // right away: "Try again" goes, and a second click waits for this one
-        else if positions == .changing { afterTheChange { self.refresh() }; return }
+        else if presetsChanging { afterTheChange { self.refresh() }; return }
         Task {
             var now: StateDump?
             guard await readTheList({ let (m, s) = try await $0.readAll(); now = s; return m }), let now else {
@@ -685,7 +693,12 @@ final class PedalStore {
         }
     }
     /// ⌘↑ / ⌘↓: the neighbouring preset (asks first when there are unsaved edits).
-    func stepPreset(_ delta: Int) { guard state != nil else { return }; selectPreset(max(0, min(max(64, presetNames.count) - 1, presetIndex + delta))) }
+    func stepPreset(_ delta: Int) {
+        guard state != nil else { return }
+        if presetsChanging { afterTheChange { self.stepPreset(delta) }; return }   // the neighbours of the number it has then
+        if refuseIfPresetUnknown() { return }
+        selectPreset(max(0, min(max(64, presetNames.count) - 1, presetIndex + delta)))
+    }
 
     func requestState() { guard rawSession != nil else { return }; Task { await refreshState() } }
     /// Reads the current state and applies it (no preset load); returns when it has, false when no answer came or it

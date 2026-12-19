@@ -207,12 +207,12 @@ struct SaveAsSheet: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
                     ForEach(0..<count, id: \.self) { i in
                         let current = i == store.presetIndex
-                        SlotCell(number: "\(i + 1)", name: store.presetIsEmpty(i) ? "" : store.presetName(i), on: target == i, color: Theme.accent, dimmed: current) { target = i }
+                        SlotCell(number: "\(i + 1)", name: store.presetLooksEmpty(i) ? "" : store.presetName(i), on: target == i, color: Theme.accent, dimmed: current) { target = i }
                             .disabled(current)
                     }
                 }
             }.frame(height: 320).padding(.top, 10)
-            if !store.presetIsEmpty(target), target != store.presetIndex {
+            if !store.presetLooksEmpty(target), target != store.presetIndex {
                 ModalText("Preset \(target + 1) “\(store.presetName(target))” will be overwritten.", color: Theme.warn).padding(.top, 10)
             }
             if let error { ModalText(error, color: Theme.danger).padding(.top, 10) }
@@ -224,7 +224,7 @@ struct SaveAsSheet: View {
         }
         .modalPanel(width: 640)
         .onAppear {
-            name = store.saveAsPrefill ?? (store.presetIsEmpty(store.presetIndex) ? "Preset \(store.presetIndex + 1)" : store.presetName(store.presetIndex)) + " copy"
+            name = store.saveAsPrefill ?? (store.presetLooksEmpty(store.presetIndex) ? "Preset \(store.presetIndex + 1)" : store.presetName(store.presetIndex)) + " copy"
             target = store.saveAsTarget ?? store.saveAsDefault
             store.saveAsTarget = nil
         }

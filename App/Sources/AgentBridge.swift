@@ -144,14 +144,15 @@ final class AgentBridge {
             let needsPreset = acts || name == "get_current_preset" || name == "cloud_preview"
             if pedal, !store.connected || (store.state == nil && !needsPreset) { throw MCPRefusal(contract.errors.notConnected) }
             if acts, await userBusy() { throw MCPRefusal(contract.errors.busy) }
-            if needsPreset { try await presetRead(acts ? load : nil) }
+            let picks = { name == "select_preset" && self.store.reorder.knowledge.unknown }   // like the user's click, it settles that
+            if needsPreset, !picks() { try await presetRead(acts ? load : nil) }
             let edits = Self.presetEdits.contains(name), before = edits ? await losses() : .init()
             #if DEBUG
             if let callPause { try? await Task.sleep(for: callPause) }
             #endif
             if acts {
                 if await userBusy() { throw MCPRefusal(contract.errors.busy) }
-                try stillOn(load)   // the last thing before the tool: nothing is waited for in between
+                if !picks() { try stillOn(load) }   // the last thing before the tool: nothing is waited for in between
             }
             let (result, summary) = try await Session.$forAssistant.withValue(true) { try await run(name, a, client: client, tool: tool, load: load) }
             if edits { try await allSent(since: before, load) }
@@ -182,6 +183,9 @@ final class AgentBridge {
     }
     /// The name of the current preset goes by its place as well; its sound doesn't.
     private var currentName: JSONValue { store.positions == .known ? .string(store.presetName(store.presetIndex)) : .null }
+
+    /// nil while the number of the loaded preset is not known.
+    private var current: Int? { store.reorder.knowledge.allowsCurrentPresetActions ? store.state?.presetIndex : nil }
 
     private func firstRead() async throws {
         _ = await until(seconds: 5) { !self.store.connected || self.store.firstRead != .reading }
@@ -272,7 +276,8 @@ final class AgentBridge {
             guard !store.loads.loading, c.loaded || !c.on || c.slot == 0 || c.fromLibrary else { throw MCPRefusal(errors.busy) }
             return (currentPreset(), "read the current preset")
         case "list_presets":
-            return (MCPResults.listPresets(names: store.presetNames, empty: store.metadata?.emptyPresets ?? [], current: store.state?.presetIndex, footswitch: store.footswitch), "listed the presets")
+            if let why = store.positionsRefusal { throw MCPRefusal(why) }   // right before the answer
+            return (MCPResults.listPresets(names: store.presetNames, empty: store.metadata?.emptyPresets ?? [], current: current, footswitch: store.footswitch), "listed the presets")
         case "list_library":
             let kind = a["kind"]?.stringValue ?? "capture"
             guard let lib = await store.ensureLibrary() else { throw MCPRefusal("The pedal did not send its library. Try again in a moment.") }
@@ -427,7 +432,7 @@ final class AgentBridge {
         return ["editor": ["edition": "native", "version": .string(Self.version)],
                 "connected": .bool(connected),
                 "pedal": connected ? ["name": .string(store.demo ? "Demo pedal" : store.pedalName), "firmware": store.state?.firmware.map(JSONValue.string) ?? .null] : .null,
-                "preset": connected ? ["number": .number(Double(store.presetIndex + 1)), "name": currentName, "unsaved": .bool(store.dirtyForPrompt)] : .null,
+                "preset": connected && current != nil ? ["number": .number(Double(store.presetIndex + 1)), "name": currentName, "unsaved": .bool(store.dirtyForPrompt)] : .null,
                 "audition": audition,
                 "cloud": ["signedIn": store.demo ? true : cloud.signedIn.map(JSONValue.bool) ?? .null],
                 "assistants": ["clients": .array((server?.clientNames ?? []).map(JSONValue.string))]]

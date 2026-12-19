@@ -196,8 +196,8 @@ struct MenuBarContent: View {
         Text(store.connected ? (store.demo ? "Demo pedal" : store.pedalName) : "Not connected")
         if store.state != nil {
             Text("\(store.presetIndex + 1)  \(store.presetName(store.presetIndex))" + (store.dirty ? "  •" : ""))
-            Button("Previous preset") { store.selectPreset(max(0, store.presetIndex - 1)) }.keyboardShortcut("[")
-            Button("Next preset") { store.selectPreset(min(63, store.presetIndex + 1)) }.keyboardShortcut("]")
+            Button("Previous preset") { store.stepPreset(-1) }.keyboardShortcut("[")
+            Button("Next preset") { store.stepPreset(+1) }.keyboardShortcut("]")
             Divider()
             Button(store.tunerOn ? "Tuner off" : "Tuner") { store.tuner(on: !store.tunerOn) }
         } else {
