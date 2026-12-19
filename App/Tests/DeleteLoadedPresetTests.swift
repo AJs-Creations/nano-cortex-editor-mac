@@ -33,7 +33,8 @@ final class DeleteLoadedPresetTests: XCTestCase {
                     XCTAssertEqual(n, 0, "\(firmware), \(when)"); XCTAssertTrue(Set(sent).isDisjoint(with: [3, 26]), "\(firmware), \(when): \(sent)")
                 }
                 await nothing("before the confirmation"); try await Task.sleep(for: .milliseconds(700))
-                await rig.pedal.setReplyDelay(5); await nothing("while the lists are read"); rig.gate.open()
+                await rig.pedal.setReplyDelay(5); await nothing("while the lists are read")
+                await rig.pedal.holdStates(false); await rig.pedal.holdStates(true); try await Task.sleep(for: .milliseconds(60)); await nothing("after the answer from before the delete"); rig.gate.open()
                 try await rig.until("the question about the state") { await rig.types(since: from).filter { $0 == 1 }.count >= 2 }; await nothing("before the state")
                 await rig.pedal.holdStates(false); let why = await deleting.value; XCTAssertNil(why); try await rig.until("the state") { !s.loads.loading }
                 XCTAssertEqual(s.amp[.gain], 33, "\(firmware): not the state from before"); try await rig.settled(); let now = await rig.pedal.state.tempo
