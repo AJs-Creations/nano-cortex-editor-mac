@@ -160,7 +160,7 @@ final class DevRemote {
             guard let t = store.pendingPreset else { return json(["ok": false, "error": "nothing pending"]) }
             switch q("choice") { case "save": store.saveAndSwitch(t); case "discard": store.switchPreset(t); default: store.pendingPreset = nil }
             return json(["ok": true])
-        case "/scan": await store.scanSlotUsage(); return json(["complete": store.usage?.complete ?? false, "captures": Dictionary(uniqueKeysWithValues: (store.usage?.captures ?? [:]).map { ("\($0.key)", $0.value) }), "cabs": Dictionary(uniqueKeysWithValues: (store.usage?.cabs ?? [:]).map { ("\($0.key)", $0.value) })])
+        case "/scan": await store.scanSlotUsage(); return json(["complete": store.usage != nil, "captures": Dictionary(uniqueKeysWithValues: (store.usage?.captures ?? [:]).map { ("\($0.key)", $0.value) }), "cabs": Dictionary(uniqueKeysWithValues: (store.usage?.cabs ?? [:]).map { ("\($0.key)", $0.value) })])
         case "/tab": store.tab = q("t") == "cloud" ? .cloud : .editor; return json(["tab": store.tab == .cloud ? "cloud" : "editor"])
         case "/cloud":
             if let u = q("url").flatMap(URL.init(string:)) { cloud.go(u) }

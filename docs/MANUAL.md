@@ -221,6 +221,7 @@ The **Amp** section has Gain, Bass, Mid, Treble, Level and **Capture volume** (d
 lists the 25 capture slots, named **1A–5E** (bank and position). Click a slot to use it in this preset. A small
 number on a slot tells how many presets use it, after a scan: **Usage…** switches through every preset to find out
 (save or discard your edits first) and lists which presets each slot feeds and which slots are free.
+A scan that stops early shows nothing, because a preset it missed may use any slot.
 
 **Load from library…** opens the pedal's library, factory captures and your own:
 

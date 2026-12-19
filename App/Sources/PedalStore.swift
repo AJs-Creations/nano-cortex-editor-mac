@@ -124,11 +124,11 @@ final class PedalStore {
     var modelPickerOpen = false            // open the effect list for the selected stage (from a node's menu)
     var libraryOpen: LibraryKind? = nil    // open the library popover (from a slot cell's menu)
     var libraryTarget: Int? = nil          // …and load straight into this slot, skipping the chooser
-    var usage: SlotUsage?                  // result of the last slot usage scan
+    var usage: SlotUsage?                  // the last slot usage scan that ran to its end; nil: which presets use a slot is not known
     var scanning: Int? = nil               // presets scanned so far while a scan runs
     struct SlotChoice: Identifiable { let id = UUID(); var kind: LibraryKind; var name: String; var factory: Bool; var index: Int }
     enum LibraryKind { case capture, cab }
-    struct SlotUsage { var captures: [Int: [Int]]; var cabs: [Int: [Int]]; var date: Date; var complete: Bool }   // slot → preset indexes
+    struct SlotUsage { var captures: [Int: [Int]]; var cabs: [Int: [Int]]; var date: Date }   // slot → preset indexes
     /// Status bar text after the link state: upload progress, or "Sent: …" (shown only with Developer tools on).
     var lastAction = ""
     var shortcutsOpen = false              // "Keyboard shortcuts" sheet (? or the status bar button)
@@ -1115,7 +1115,8 @@ final class PedalStore {
     }
 
     /// Walks every non-empty preset to see which capture and cab slots they use. Audible on the pedal, so only on an explicit click.
-    /// True when the scan ran to the end (an assistant's get_slot_usage scan refuses otherwise).
+    /// True when the scan ran to the end (an assistant's get_slot_usage scan refuses otherwise). Only then, and only while the
+    /// pedal it walked is still connected, is there a result: a slot that looks unused may be used by a preset it missed.
     @discardableResult
     func scanSlotUsage() async -> Bool {
         guard !told(firstReadRefusal), let session, state != nil, scanning == nil else { return false }
@@ -1123,22 +1124,24 @@ final class PedalStore {
         guard await stopAnyAudition("the scan"), !told(firstReadRefusal(since: list)), let st = state else { return false }
         let origin = st.presetIndex
         var caps: [Int: [Int]] = [:], cabs: [Int: [Int]] = [:]
-        scanning = 0
+        scanning = 0; usage = nil
         let load = loads.began(expecting: origin); defer { finishLoad(load) }
         var complete = true
         for i in 0..<presetNames.count where !presetNames[i].isEmpty {
             do {
                 let s = try await session.selectPreset(index: i)
+                guard s.presetIndex == i else { throw TransportError.refused("the pedal is on preset \(s.presetIndex + 1)") }
                 if let c = s.captureSlot { caps[c, default: []].append(i) } else if s.captureFromLibrary { caps[0, default: []].append(i) }   // 0 = straight from the library
                 if s.cabFromLibrary { cabs[0, default: []].append(i) } else if s.cabSlot > 0 { cabs[s.cabSlot, default: []].append(i) }
             } catch { append("Slot scan stopped at preset \(i + 1): \(error)"); complete = false; break }
             scanning = i + 1
         }
         if let back = try? await session.selectPreset(index: origin) { await applyState(back, presetLoad: true) }
-        usage = SlotUsage(captures: caps, cabs: cabs, date: Date(), complete: complete)
+        complete = complete && self.session === session   // a new session per connection, there after its first read
+        if complete { usage = SlotUsage(captures: caps, cabs: cabs, date: Date()) }
         scanning = nil
         append(complete ? "Slot usage scanned: \(caps.count) capture slots and \(cabs.count) cab slots in use" : "Slot usage scan incomplete")
-        toast(complete ? "Slot usage scanned." : "The scan stopped early; its results are partial.")
+        toast(complete ? "Slot usage scanned." : "The scan stopped early, so which presets use a slot is not known.")
         return complete
     }
 
@@ -1211,7 +1214,7 @@ final class PedalStore {
         guard connected, !uploading else { resolveAgent(.send, .failed(uploading ? "A capture is already being sent." : "The editor is not connected to the pedal.")); return }
         let forAgent = agentWait?.kind == .send
         uploading = true
-        let name = bundle.record.name
+        let name = bundle.record.name, session = session
         defer { uploading = false; lastAction = "" }
         func done() { uploading = false; lastAction = "" }
         let reply: Messages.UploadReply
@@ -1224,6 +1227,7 @@ final class PedalStore {
         let lib = await ensureLibrary()
         done()
         if forAgent { resolveAgent(.send, .sent(name)); return }
+        guard self.session === session else { return }   // the slot to choose would be the next pedal's
         let item = lib?.userCaptures.first { $0.hash == reply.hash } ?? lib?.userCaptures.first { $0.name == name }
         offerSlot = SlotChoice(kind: .capture, name: name, factory: false, index: item?.index ?? reply.userIndex)
     }
