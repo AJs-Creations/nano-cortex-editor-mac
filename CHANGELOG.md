@@ -29,6 +29,9 @@ The release workflow copies the section of a version into its GitHub Release not
 - **Empty presets:** only a preset the pedal itself lists as empty counts as free. One that is called "Empty", or whose name
   can't be read, was offered by **Save as** without the overwrite warning and could not be deleted. The slot usage scan, the
   footswitch picker and AI assistants follow the same rule. A name that can't be read no longer moves the presets after it.
+- **Slot usage:** a scan that stopped early, because the connection was lost for example, counted as a whole one, so a slot that
+  presets use could be shown as free, also to AI assistants and in the question before a slot is replaced. Only a scan that ran
+  to its end counts now. A capture that was waiting for "Send" is no longer offered to the pedal that connects next.
 - **A first sync that fails** no longer shows "Syncing…" for ever: the editor says why and offers **Try again**.
 - **AI assistants** wait while a preset loads or the editor has just connected, instead of working with the old values. A
   change they ask for is never made on a preset the pedal switched to in the meantime, and a tone that did not fully

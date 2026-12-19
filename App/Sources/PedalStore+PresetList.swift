@@ -81,7 +81,7 @@ extension PedalStore {
     /// The link is gone: what these show, and the library's item numbers, are from the last connection. The next one may be to
     /// another pedal.
     func closePresetSheets() {
-        library = nil; usage = nil; slotChooser = nil; offerSlot = nil; libraryTarget = nil
+        library = nil; usage = nil; slotChooser = nil; offerSlot = nil; pendingSend = nil; libraryTarget = nil
         saveAsOpen = false; deleteTarget = nil; renameOpen = false; renameRequested = false
         pendingAssignment = nil; footswitchPicker = nil; pendingPreset = nil; renameAfterLoad = nil
         // Written back whole, or by number, so never to the next pedal.

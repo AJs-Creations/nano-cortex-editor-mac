@@ -283,6 +283,9 @@ public actor FakePedal: NanoTransport {
     /// Changes the answer with the lists on its way out; nil loses it.
     public func setListAnswer(_ change: (@Sendable ([UInt8]) -> [UInt8]?)?) { listAnswer = change }
     private var listAnswer: (@Sendable ([UInt8]) -> [UInt8]?)?
+    /// The same for the answer with only the state.
+    public func setStateAnswer(_ change: (@Sendable ([UInt8]) -> [UInt8]?)?) { stateAnswer = change }
+    private var stateAnswer: (@Sendable ([UInt8]) -> [UInt8]?)?
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
     public func setHooks(_ h: Hooks) { hooks = h }
@@ -487,7 +490,7 @@ public actor FakePedal: NanoTransport {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }
             let answer = StateEncoder.dump(state, withLists: f.int(3) == nil, sounds: stored)
-            if f.int(3) == nil, let listAnswer { if let changed = listAnswer(answer) { reply(body: changed, type: 2) }; break }
+            if let change = f.int(3) == nil ? listAnswer : stateAnswer { if let changed = change(answer) { reply(body: changed, type: 2) }; break }
             reply(body: answer, type: 2)
         case 3 where !stored.isEmpty:   // save into the slot it names; the current preset stays loaded
             let i = Int(f.int(3) ?? 0), ok = stored.indices.contains(i)

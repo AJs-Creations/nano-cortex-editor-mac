@@ -88,7 +88,7 @@ struct InspectorView: View {
     private var usageMenu: some View {
         Menu {
             if let u = store.usage {
-                Text((u.complete ? "Scanned " : "Partial scan ") + u.date.formatted(date: .omitted, time: .shortened))
+                Text("Scanned " + u.date.formatted(date: .omitted, time: .shortened))
                 if let slot = store.captureSlot {
                     let users = u.captures[slot] ?? []
                     Text(users.isEmpty ? "Slot \(bankLabel(slot)) is used by no saved preset" : "Slot \(bankLabel(slot)) feeds: " + users.map { "\($0 + 1) \(store.presetName($0))" }.joined(separator: ", "))
