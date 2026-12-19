@@ -66,7 +66,11 @@ final class LiveReportsTests: XCTestCase {
 
     func testBareStateChangeKeepsTheModels() {
         XCTAssertEqual(report("06 C0 08 01 1F 00 00 00"), .stateChanged(keepModels: true))
-        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09, 0x20, 0x01], 31), .stateChanged(keepModels: true), "the gate's enable slot: read back like Electron")
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x0A, 0x20, 0x01], 31), .stateChanged(keepModels: true), "an enable slot the editor doesn't know")
+    }
+    func testTheGatesSwitch() {
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09, 0x20, 0x01], 31), .gateEnabled(false))
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09], 31), .gateEnabled(true), "on = 0, left out")
     }
 
     // MARK: 64, 94, 66

@@ -24,7 +24,7 @@ final class PresetListTests: XCTestCase {
         s.requestAssignment(.ia, index: 3)
         let saveAs = await s.saveAs(index: 1, name: "Over something"), delete = await s.deletePreset(index: 1), rename = await s.rename("Another name")
         for why in [saveAs, delete, rename] { XCTAssertTrue(why?.contains(says) == true, "\(what): \(why ?? "done")") }
-        let saved = await s.save(), moved = await s.movePreset(from: 3, to: 7), assigned = await s.assignFootswitch(.ia, index: 3)
+        let saved = await s.save().ok, moved = await s.movePreset(from: 3, to: 7), assigned = await s.assignFootswitch(.ia, index: 3)
         s.notice = nil; _ = await s.movePreset(from: 3, to: 7); XCTAssertTrue(s.notice?.contains(says) == true, "\(what), move: \(s.notice ?? "no notice")")
         XCTAssertFalse(saved, what); XCTAssertFalse(moved, what); XCTAssertFalse(assigned, what)
         XCTAssertFalse(s.saveAsOpen, what); XCTAssertNil(s.deleteTarget, what); XCTAssertFalse(s.renameRequested, what); XCTAssertNil(s.pendingAssignment, what)
@@ -79,7 +79,7 @@ final class PresetListTests: XCTestCase {
             var h = FakePedal.Hooks(); h.writeDelayMs = 150; await pedal.setHooks(h); let from = await pedal.writes.count
             let acting = Task { () -> Bool in
                 switch what {
-                case "save": return await s.save()
+                case "save": return await s.save().ok
                 case "save as": return await s.saveAs(index: 30, name: "Too late") == nil
                 case "delete": return await s.deletePreset(index: 3) == nil
                 case "rename": return await s.rename("Too late") == nil
@@ -100,14 +100,14 @@ final class PresetListTests: XCTestCase {
         await s.sessionLost(); XCTAssertNil(s.library); XCTAssertNil(s.slotChooser)
         await pedal.mutate { $0.presetNames = (0..<64).map { "Other \($0 + 1)" }; $0.presetIndex = 20; $0.footswitch[.ia] = 33 }
         await pedal.setReplyDelay(250); let back = Task { await s.startSession() }; try await until("the new session") { s.rawSession != nil }
-        let saved = await s.save(); XCTAssertFalse(saved)
+        let saved = await s.save().ok; XCTAssertFalse(saved)
         async let presets = b.call("list_presets", args: .object([:]), client: "test"), status = b.call("get_status", args: .object([:]), client: "test"), current = b.call("get_current_preset", args: .object([:]), client: "test")
         for (what, o) in [("list_presets", await presets), ("get_status", await status), ("get_current_preset", await current)] {
             guard case .success(let v) = o else { continue }   // a refusal tells nothing
             let text = String(decoding: try JSONEncoder().encode(v), as: UTF8.self); for name in old where name.count > 4 { XCTAssertFalse(text.contains("\"\(name)\""), "\(what) tells \(name)") }
         }
         await back.value; XCTAssertEqual(s.presetIndex, 20); XCTAssertEqual(s.footswitch?[.ia], 33); await pedal.setReplyDelay(2)
-        let again = await s.save(); XCTAssertTrue(again); let names = await pedal.writes.filter { Frame.type(of: $0) == 3 }.compactMap { Frame.body(of: $0).flatMap { ProtoFields.parse($0).string(5) } }
+        let again = await s.save().ok; XCTAssertTrue(again); let names = await pedal.writes.filter { Frame.type(of: $0) == 3 }.compactMap { Frame.body(of: $0).flatMap { ProtoFields.parse($0).string(5) } }
         XCTAssertEqual(names, ["Other 21"]); await s.disconnect()
     }
     /// A footswitch is pressed while the preview is being stopped: the other preset is still loading when the stop is confirmed
@@ -121,7 +121,7 @@ final class PresetListTests: XCTestCase {
             let from = await pedal.writes.count
             let acting = Task { () -> Bool in
                 switch what {
-                case "save": return await s.save()
+                case "save": return await s.save().ok
                 case "save as": return await s.saveAs(index: 30, name: "Too late") == nil
                 case "delete": return await s.deletePreset(index: 3) == nil
                 case "rename": return await s.rename("Too late") == nil
@@ -172,7 +172,7 @@ final class PresetListTests: XCTestCase {
             s.selectCab(slot: 4); s.setCabLevel(-9, commit: true); s.setCabHighPass(300, commit: true); s.setCabLowPass(3000, commit: true); let mic = await s.changeCabMic("Ribbon 121", position: 2); XCTAssertFalse(mic)
             s.setTempo(99, live: false); s.setTempo(98, live: true); s.nudgeTempo(97); s.dragTempo(96); s.endTempoDrag(); s.tapTempo(); s.tapTempo()
             s.setExpression(ExpressionAssignments()); s.clearExpression(); s.setMute(.outputs, true); s.setMute(.input, true); s.tuner(on: true); s.setDeviceSettings(brightness: 3, usbVolumeDb: -19)
-            let saved = await s.save(), discarded = await s.discardEdits(), scanned = await s.scanSlotUsage(); XCTAssertFalse(saved); XCTAssertFalse(discarded); XCTAssertFalse(scanned)
+            let saved = await s.save().ok, discarded = await s.discardEdits(), scanned = await s.scanSlotUsage(); XCTAssertFalse(saved); XCTAssertFalse(discarded); XCTAssertFalse(scanned)
             for why in [await s.saveAs(index: 30, name: "Too early"), await s.deletePreset(index: 3), await s.rename("Too early")] { XCTAssertNotNil(why) }
             s.requestAssignment(.ia, index: 3); let assigned = await s.assignFootswitch(.ia, index: 3), moved = await s.movePreset(from: 3, to: 7); XCTAssertFalse(assigned); XCTAssertFalse(moved)
             let capture = Library.parse(StateEncoder.library(.demo())).factoryCaptures[0]
@@ -256,7 +256,7 @@ final class PresetListTests: XCTestCase {
         let s = store(); s.prepareDemoPedal = { p in await p.mutate { $0.presetIndex = 20 }
             await p.setListAnswer { body in let f = ProtoFields.parse(body); var w = ProtoWriter(); for n in [17, 18, 19] { for x in f[n] { w = w.bytes(n, x.bytes ?? []) } }; return w.build() } }
         await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal); guard case .failed = s.firstRead else { return XCTFail("\(s.firstRead)") }
-        let saved = await s.save(), from = await pedal.writes.filter { Frame.type(of: $0) == 3 }.count; XCTAssertFalse(saved); XCTAssertEqual(from, 0)
+        let saved = await s.save().ok, from = await pedal.writes.filter { Frame.type(of: $0) == 3 }.count; XCTAssertFalse(saved); XCTAssertEqual(from, 0)
         await pedal.setListAnswer(nil); s.readFirstAgain(); try await until("the first read") { s.firstRead.number != nil }; XCTAssertEqual(s.presetIndex, 20); await s.disconnect()
     }
     func testAnAssistantsDialogOpensOnlyWithTheList() async throws {

@@ -12,11 +12,12 @@ public enum SessionEvent: Sendable {
     case library(Library)
     case dirty(Bool)
     case presetChangedOnDevice(index: Int, footswitch: Footswitches)
-    case fxParams(Slot, [Float])
+    /// `asked`: what the question came with (`readFXParams`, `refreshCab`), so an older answer can be told from a newer one.
+    case fxParams(Slot, [Float], asked: Int)
+    case cab(CabSettings, asked: Int?)
     /// No effect values are read any more, for longer than an answer takes: one to a question about the state never came. Until
     /// the pedal is connected again, as a rule; `false` when they are read again after all.
     case effectReadsStopped(Bool)
-    case cab(CabSettings)
     case tuner(TunerReading?)
     case tunerMode(on: Bool)
     /// The pedal's tempo changed (type 145 echo): after a live write, or on the pedal itself (tap on footswitch I).
@@ -39,6 +40,8 @@ public actor Session {
     // Write queue
     private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>]; var request: UInt64? = nil; var assistant = false }
     private var queue: [Job] = []
+    /// What waits to go out, in order (for the tests).
+    var waiting: [String] { queue.map(\.label) }
     private var pumping = false
     /// Messages that change the loaded preset: knobs, slots, on/off, expression, cab, effects, tempo.
     private static let presetEdits: Set<UInt32> = [26, 28, 31, 62, 94, 99, 136, 145]
@@ -63,10 +66,13 @@ public actor Session {
     /// `lists`: asked for the lists too. Their answer has the same type as one with only the state, but each goes to its own question.
     private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var lists = false; var sent = false }
     private var waiters: [UInt32: [Waiter]] = [:]
+    /// Cab questions (95) that are out: waiter → what they came with.
+    private var cabAsked: [UInt64: Int] = [:]
     private var nextWaiterId: UInt64 = 0
     // FX parameter reads (137 → 138), one at a time: a reply doesn't say which slot it answers (`readFXParams`).
     private var fxQueue: [Slot] = []
     private var fxPending: Slot?
+    private var fxAsked: [Slot: Int] = [:], fxPendingAsked = 0
     private var fxDraining = false
     private var fxTimer: Task<Void, Never>?
     private var fxDrainTimer: Task<Void, Never>?
@@ -85,6 +91,10 @@ public actor Session {
     /// (`.doubtful`). None of those counts. When all have come the state is asked for once more (`.checking`), and only that
     /// answer, or a new link, allows reads again.
     private var statesAsked: [(number: Int, clock: Int)] = [], stateNumber = 0
+    /// `clock` when a move or the delete of the loaded preset went out. Each answer takes the oldest question off `statesAsked`,
+    /// whichever it was for, so one that takes a later question than this was asked for afterwards at least.
+    private var shiftedAt = 0
+    private struct OutdatedState: Error {}
     private enum StateAnswers { case certain, doubtful, checking }
     private var stateAnswers = StateAnswers.certain { didSet { watchDoubt() } }
     private var doubtTimer: Task<Void, Never>?, saidStopped = false
@@ -100,10 +110,6 @@ public actor Session {
         if saidStopped { sayStopped(false) }
     }
     private func sayStopped(_ stopped: Bool) { saidStopped = stopped; emit.yield(.effectReadsStopped(stopped)) }
-    /// `clock` when a move or the delete of the loaded preset went out. Each answer takes the oldest question off `statesAsked`,
-    /// whichever it was for, so one that takes a later question than this was asked for afterwards at least.
-    private var shiftedAt = 0
-    private struct OutdatedState: Error {}
     /// `clock` at each question for the lists that may still be answered, and at the last message that can change them.
     private var listsAsked: [Int] = [], listChangedAt = 0
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
@@ -184,8 +190,8 @@ public actor Session {
         reader?.cancel()
         for job in queue { job.waiters.forEach { $0.resume(returning: false) } }
         queue.removeAll()
-        for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
-        waiters.removeAll()
+        for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: $0.sent ? TransportError.notConnected : .notSent("connection lost")) } }
+        waiters.removeAll(); cabAsked = [:]
         resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain; unsettled = [:]; listsAsked = []
         emit.yield(.disconnected)
     }
@@ -248,7 +254,7 @@ public actor Session {
             fxReplied(FXParams.parse(body: body))
         case 96:
             emit.yield(.log("RX cab settings (\(body.count) B): " + body.map { String(format: "%02X", $0) }.joined()))
-            emit.yield(.cab(CabSettings.parse(body: body)))
+            emit.yield(.cab(CabSettings.parse(body: body), asked: asked.flatMap { cabAsked.removeValue(forKey: $0.id) }))
         case 128:
             let f = ProtoFields.parse(body)
             let note = f.string(4) ?? ""
@@ -304,21 +310,23 @@ public actor Session {
     /// An edit the editor did not hand over, because the preset it was made for is gone.
     public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
 
-    /// Edits queued for the preset that was loaded until now don't go out to the new one.
+    /// Edits and saves queued for the preset that was loaded until now don't go out to the new one.
     private func dropWaitingEdits() {
         presetUnread = true
-        let dropped = queue.filter { Self.isEdit($0.bytes) }
+        let dropped = queue.filter { Self.isForThisPreset($0.bytes) }
         guard !dropped.isEmpty else { return }
-        queue.removeAll { Self.isEdit($0.bytes) }
-        unsentEdits += dropped.count
-        emit.yield(.log("Dropped \(dropped.count) waiting edit(s): the preset changed on the pedal"))
+        queue.removeAll { Self.isForThisPreset($0.bytes) }
+        unsentEdits += dropped.filter { Self.isEdit($0.bytes) }.count
+        emit.yield(.log("Not sent, the preset changed on the pedal: " + dropped.map(\.label).joined(separator: ", ")))
         for job in dropped { job.waiters.forEach { $0.resume(returning: false) } }
     }
     private static func isEdit(_ bytes: [UInt8]) -> Bool { Frame.type(of: bytes).map(presetEdits.contains) ?? false }
+    /// A save (3) writes what plays now, so it too is only right for the preset it was asked for.
+    private static func isForThisPreset(_ bytes: [UInt8]) -> Bool { isEdit(bytes) || Frame.type(of: bytes) == 3 }
 
     private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil) {
         if let (slot, on) = Self.effectSwitch(bytes), !on { dropFXRead(of: slot) }
-        if presetUnread, Self.isEdit(bytes) { unsentEdits += 1; emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
+        if presetUnread, Self.isForThisPreset(bytes) { if Self.isEdit(bytes) { unsentEdits += 1 }; emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
         if let key, let i = queue.firstIndex(where: { $0.key == key }) {
             if queue[i].assistant, !Self.forAssistant { replacedEdits += 1 }
             queue[i].bytes = bytes; queue[i].label = label; queue[i].assistant = Self.forAssistant
@@ -368,7 +376,7 @@ public actor Session {
     }
 
     /// Writes queued or going out, or a reply still awaited. A refresh asked for by a live report waits until this clears.
-    public var isBusy: Bool { pumping || !queue.isEmpty || waiters.values.contains { !$0.isEmpty } || fxPending != nil || !fxQueue.isEmpty }
+    public var isBusy: Bool { pumping || !queue.isEmpty || waiters.contains { $0.key != 96 && !$0.value.isEmpty } || fxPending != nil || !fxQueue.isEmpty }
 
     /// Sends and waits for a reply of `type`. `timeout` runs from here: it covers the wait in the queue and the write too,
     /// so a write that never completes can't hold the caller. What has not gone out by then never does.
@@ -380,7 +388,7 @@ public actor Session {
             waiters[type, default: []].append(Waiter(id: id, c: c, lists: bytes == Writes.metadataRequest))
             Task {
                 let sent = await self.send(bytes, key: nil, label: label, request: id)
-                if !sent { self.fail(waiter: id, type: type, with: TransportError.notConnected) }
+                if !sent { self.fail(waiter: id, type: type, with: TransportError.notConnected, unsent: self.presetUnread && Self.isForThisPreset(bytes) ? .presetChanged : .notSent(label)) }
             }
             Task {
                 try? await Task.sleep(for: .seconds(timeout))
@@ -390,14 +398,16 @@ public actor Session {
     }
     private func timedOut(_ id: UInt64, type: UInt32, label: String) {
         if let i = queue.firstIndex(where: { $0.request == id }) { queue.remove(at: i).waiters.forEach { $0.resume(returning: false) } }
-        fail(waiter: id, type: type, with: TransportError.timeout(label))   // a no-op once this waiter was answered
+        fail(waiter: id, type: type, with: TransportError.timeout(label), unsent: .notSent(label))   // a no-op once this waiter was answered
     }
     /// Fails one waiter only: a timer that fires after its request was answered must not touch later requests of the same type.
-    private func fail(waiter id: UInt64, type: UInt32, with error: Error) {
+    /// `unsent`: the error instead when its question never went out.
+    private func fail(waiter id: UInt64, type: UInt32, with error: Error, unsent: TransportError? = nil) {
         guard let i = waiters[type]?.firstIndex(where: { $0.id == id }) else { return }
         let w = takeWaiter(type, i)
         if type == 2, w.sent, !statesAsked.isEmpty { stateAnswers = .doubtful }   // its answer may still come
-        w.c?.resume(throwing: error)
+        cabAsked[id] = nil
+        w.c?.resume(throwing: w.sent ? error : unsent ?? error)
     }
 
     // MARK: FX parameter reads
@@ -502,7 +512,7 @@ public actor Session {
     private func nextFXRead() {
         guard connected, fxPending == nil, !fxDraining, !fxQueue.isEmpty else { return }
         let slot = fxQueue.removeFirst()
-        fxPending = slot
+        fxPending = slot; fxPendingAsked = fxAsked.removeValue(forKey: slot) ?? 0
         fxGeneration += 1
         let generation = fxGeneration
         fxTimer?.cancel()
@@ -521,7 +531,7 @@ public actor Session {
     private func fxReplied(_ floats: [Float]) {
         if let slot = fxPending {
             fxPending = nil; fxTimer?.cancel(); fxTimer = nil
-            emit.yield(.fxParams(slot, floats))
+            emit.yield(.fxParams(slot, floats, asked: fxPendingAsked))
             Task { try? await Task.sleep(for: .milliseconds(80)); self.nextFXRead() }
         } else if fxDraining {
             fxDraining = false; fxDrainTimer?.cancel(); fxDrainTimer = nil
@@ -532,7 +542,7 @@ public actor Session {
         }
     }
 
-    // MARK: editing API (all live on the pedal; `save` commits)
+    // MARK: editing API (all live on the pedal; `save` commits). True once the write has gone out.
 
     /// An answer to a question from before the presets shifted is not used: it is asked again, within the same time.
     public func requestState(timeout: TimeInterval = 5) async throws -> StateDump {
@@ -567,9 +577,12 @@ public actor Session {
         guard unsettled[slot] == nil else { throw TransportError.refused("it may be from before the assignment") }
         return now
     }
+    /// True once the pedal has confirmed this very save, false when it refused. Throws `notSent` when it never went out (also
+    /// when the pedal changed the preset meanwhile); after any other error the pedal may have saved it.
     public func save(index: Int, name: String) async throws -> Bool {
-        let reply = try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4)
-        return ProtoFields.parse(reply).int(4) == 1
+        let f = ProtoFields.parse(try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4))
+        guard (f.int(3) ?? 0) == UInt64(index) else { throw TransportError.refused("the pedal confirmed another preset") }
+        return f.int(4) == 1
     }
     /// Empties a preset slot on the pedal. Only ever from an explicit, confirmed user action.
     public func deletePreset(index: Int) async throws -> Bool {
@@ -585,32 +598,41 @@ public actor Session {
         return ProtoFields.parse(reply).int(4) == 1
     }
 
-    public func setAmp(_ knob: AmpKnob, _ value: Int) async { await send(Writes.amp(knob, value), key: "amp:\(knob.rawValue)", label: "Amp \(knob.rawValue) = \(value)") }
-    public func setCaptureVolume(db: Double) async { await send(Writes.captureVolume(db: db), key: "capture-volume", label: "Capture volume \(db) dB") }
-    public func setGate(on: Bool) async { await send(Writes.gateEnabled(on), label: on ? "Gate ON" : "Gate OFF") }
-    public func setGateReduction(percent: Int) async { await send(Writes.gateReduction(percent: percent), key: "gate-reduction", label: "Gate reduction \(percent)%") }
-    public func setFX(_ slot: Slot, on: Bool) async { await send(Writes.fxEnabled(slot, on), label: "\(slot.title) \(on ? "ON" : "OFF")") }
-    public func setFXParam(_ slot: Slot, index: Int, normalized: Float) async { await send(Writes.fxParam(slot, index: index, normalized: normalized), key: "fx:\(slot.rawValue):\(index)", label: "\(slot.title) param \(index)") }
-    public func setFXModel(_ slot: Slot, _ model: ModelDef) async { if let id = model.id { await send(Writes.fxModel(slot, id: id), label: "\(slot.title) model select \(model.name)") } }
+    @discardableResult public func setAmp(_ knob: AmpKnob, _ value: Int) async -> Bool { await send(Writes.amp(knob, value), key: "amp:\(knob.rawValue)", label: "Amp \(knob.rawValue) = \(value)") }
+    @discardableResult public func setCaptureVolume(db: Double) async -> Bool { await send(Writes.captureVolume(db: db), key: "capture-volume", label: "Capture volume \(db) dB") }
+    @discardableResult public func setGate(on: Bool) async -> Bool { await send(Writes.gateEnabled(on), label: on ? "Gate ON" : "Gate OFF") }
+    @discardableResult public func setGateReduction(percent: Int) async -> Bool { await send(Writes.gateReduction(percent: percent), key: "gate-reduction", label: "Gate reduction \(percent)%") }
+    @discardableResult public func setFX(_ slot: Slot, on: Bool) async -> Bool { await send(Writes.fxEnabled(slot, on), label: "\(slot.title) \(on ? "ON" : "OFF")") }
+    @discardableResult public func setFXParam(_ slot: Slot, index: Int, normalized: Float) async -> Bool { await send(Writes.fxParam(slot, index: index, normalized: normalized), key: "fx:\(slot.rawValue):\(index)", label: "\(slot.title) param \(index)") }
+    @discardableResult public func setFXModel(_ slot: Slot, _ model: ModelDef) async -> Bool { guard let id = model.id else { return false }; return await send(Writes.fxModel(slot, id: id), label: "\(slot.title) model select \(model.name)") }
     /// Reads the current parameter values of these slots, one after the other; each arrives as `.fxParams`. Only ask for
     /// effects that are on: reading a bypassed block crashed the Nano. `replacing` drops what was still queued (and
     /// cancels a read in flight) first, like upstream's `queueFXParamRefreshes`; otherwise the slots join the queue
     /// unless already in it (`readAfterEnable`).
-    public func readFXParams(_ slots: [Slot], replacing: Bool = false) {
+    /// `asked` comes back with the answer, if this call's read is the one it answers.
+    public func readFXParams(_ slots: [Slot], replacing: Bool = false, asked: Int = 0) {
         if replacing { cancelFXParamReads() }
-        for s in slots where s != fxPending && !fxQueue.contains(s) { fxQueue.append(s) }
+        for s in slots where s != fxPending { fxAsked[s] = asked; if !fxQueue.contains(s) { fxQueue.append(s) } }
         nextFXRead()
     }
 
-    public func selectCapture(slot: Int) async { await send(Writes.captureSelect(slot: slot), label: "capture change \(slot)") }
-    public func bypassCapture() async { await send(Writes.captureBypass, label: "Capture bypass") }
-    public func selectCab(slot: Int) async { await send(Writes.cabSelect(slot: slot), label: "Cab/IR slot select \(slot)") }
+    @discardableResult public func selectCapture(slot: Int) async -> Bool { await send(Writes.captureSelect(slot: slot), label: "capture change \(slot)") }
+    @discardableResult public func bypassCapture() async -> Bool { await send(Writes.captureBypass, label: "Capture bypass") }
+    @discardableResult public func selectCab(slot: Int) async -> Bool { await send(Writes.cabSelect(slot: slot), label: "Cab/IR slot select \(slot)") }
     /// The answer comes as `.cab`. Doesn't wait for the write: whoever applies a state must not hang on it.
-    public func refreshCab(slot: Int) { enqueue(Writes.cabRefresh(slot: slot), key: nil, label: "Cab/IR param refresh slot \(slot)") }
-    public func setCabLevel(db: Double) async { await send(Writes.cabLevel(db: db), key: "cab-level", label: "Cab/IR level \(db) dB") }
-    public func setCabHighPass(hz: Double) async { await send(Writes.cabHighPass(hz: hz), key: "cab-hpf", label: "Cab/IR high pass \(hz) Hz") }
-    public func setCabLowPass(hz: Double) async { await send(Writes.cabLowPass(hz: hz), key: "cab-lpf", label: "Cab/IR low pass \(hz) Hz") }
-    public func setCabMic(libraryIndex: Int, cabName: String, mic: String, position: Int) async { await send(Writes.cabMicPosition(libraryIndex: libraryIndex, cabName: cabName, mic: mic, position: position), label: "Cab mic/position \(mic) pos \(position)") }
+    /// `asked` comes back with it. An answer after `cabReadTimeout` is nobody's, or the next question's.
+    public static let cabReadTimeout: Duration = .milliseconds(1500)
+    public func refreshCab(slot: Int, asked: Int = 0) {
+        nextWaiterId += 1
+        let id = nextWaiterId, label = "Cab/IR param refresh slot \(slot)"
+        waiters[96, default: []].append(Waiter(id: id, c: nil)); cabAsked[id] = asked
+        enqueue(Writes.cabRefresh(slot: slot), key: nil, label: label, request: id)
+        Task { try? await Task.sleep(for: Self.cabReadTimeout); self.timedOut(id, type: 96, label: label) }
+    }
+    @discardableResult public func setCabLevel(db: Double) async -> Bool { await send(Writes.cabLevel(db: db), key: "cab-level", label: "Cab/IR level \(db) dB") }
+    @discardableResult public func setCabHighPass(hz: Double) async -> Bool { await send(Writes.cabHighPass(hz: hz), key: "cab-hpf", label: "Cab/IR high pass \(hz) Hz") }
+    @discardableResult public func setCabLowPass(hz: Double) async -> Bool { await send(Writes.cabLowPass(hz: hz), key: "cab-lpf", label: "Cab/IR low pass \(hz) Hz") }
+    @discardableResult public func setCabMic(libraryIndex: Int, cabName: String, mic: String, position: Int) async -> Bool { await send(Writes.cabMicPosition(libraryIndex: libraryIndex, cabName: cabName, mic: mic, position: position), label: "Cab mic/position \(mic) pos \(position)") }
 
     public func requestLibrary() async throws -> Library { Library.parse(try await request(Writes.libraryRequest, label: "Library content request", expecting: 77, timeout: 10)) }
     public func loadLibraryCapture(slot: Int, factory: Bool, index: Int, name: String) async throws -> Bool {
@@ -690,14 +712,14 @@ public actor Session {
     /// writes coalesce like knobs. Not live: the final value goes out as a live write and then a scope-0 write into the
     /// preset (the pedal reports dirty; Save commits it), the order the official app uses. Later live writes queue
     /// behind the commit instead of overtaking it.
-    public func setTempo(bpm: Double, live: Bool) async {
+    @discardableResult public func setTempo(bpm: Double, live: Bool) async -> Bool {
         let v = Tempo.clamp(bpm), shown = v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
         if live {
-            await send(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)")
+            return await send(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)")
         } else {
             enqueue(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)")
             seal(key: "tempo")
-            await send(Writes.tempo(bpm: v, live: false), label: "Preset tempo \(shown) BPM")
+            return await send(Writes.tempo(bpm: v, live: false), label: "Preset tempo \(shown) BPM")
         }
     }
     /// Asks for the current tempo (the pedal answers with a 145 echo).

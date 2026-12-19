@@ -178,7 +178,7 @@ public struct TempoScreen: Sendable {
         guard !externalClock, bpm.isFinite else { return [] }
         let v = Tempo23.clamp(bpm)
         let pending = phase != .closed || pending
-        if v == tempo && !pending { return [] }   // nothing changed
+        if v == tempo, v == pedalBpm, !pending { return [] }   // nothing changed, and the pedal has it
         tempo = v
         var a: [Action] = []
         if v != pedalBpm || pending || phase == .closed { send(now: now, &a) }
@@ -239,6 +239,18 @@ public struct TempoScreen: Sendable {
         if phase == .open { close(now: now, reread: false, &a) } else if phase == .opening { closeWhenOpen = true }
         return a
     }
+
+    /// The pedal didn't get a frame (not the close): what it has isn't known, and nothing of the change is left to send.
+    public mutating func writeFailed() -> [Action] {
+        var a: [Action] = []
+        for t in Timer.allCases { cancel(t, &a) }
+        pending = false; closeWhenOpen = false; phase = .closed; pedalBpm = nil
+        a.append(.opened)
+        return a
+    }
+    /// Whether this is a frame that sets the tempo or the mode: not the one that opens the screen, nor the close.
+    public static func sets(_ bytes: [UInt8], label: String) -> Bool { bytes != Writes.tempoScreenClose && !label.hasPrefix(openLabel) }
+    private static let openLabel = "Tempo screen open"
 
     // MARK: the pedal
 
@@ -305,7 +317,7 @@ public struct TempoScreen: Sendable {
         let bpm = (pedalBpm ?? 0) > 0 ? pedalBpm! : ((tempo ?? 0) > 0 ? tempo! : Tempo.defaultBPM)
         phase = .opening; closeWhenOpen = false
         a.append(.write(Writes.tempoScreen(bpm: bpm, global: pedalGlobal, metronome: metronome),
-                        label: "Tempo screen open (\(Tempo23.format(bpm)) BPM, \(pedalGlobal ? "global" : "preset"), \(metronome.summary))"))
+                        label: Self.openLabel + " (\(Tempo23.format(bpm)) BPM, \(pedalGlobal ? "global" : "preset"), \(metronome.summary))"))
         start(.open, Tempo23.openWait, &a)
     }
     private mutating func opened(why: String?, now: Date, _ a: inout [Action]) {

@@ -18,7 +18,7 @@ final class PresetShiftTests: XCTestCase {
         XCTAssertFalse(s.openSaveAs(), what, line: line); XCTAssertFalse(s.openRename(), what, line: line); XCTAssertFalse(s.openDelete(7), what, line: line); XCTAssertNil(s.footswitch, what, line: line)
         async let saved = s.save(), copied = s.saveAs(index: 30, name: "Too quick"), named = s.rename("Too quick"), reloaded = s.discardEdits()
         let (a, b, c, d) = await (saved, copied, named, reloaded)
-        XCTAssertFalse(a, "\(what): Save", line: line); XCTAssertNotNil(b, "\(what): Save as", line: line); XCTAssertNotNil(c, "\(what): Rename", line: line); XCTAssertFalse(d, "\(what): Discard", line: line)
+        XCTAssertFalse(a.ok, "\(what): Save", line: line); XCTAssertNotNil(b, "\(what): Save as", line: line); XCTAssertNotNil(c, "\(what): Rename", line: line); XCTAssertFalse(d, "\(what): Discard", line: line)
         let told = list(await rig.call("get_status")); XCTAssertEqual(told?["preset"], .null, what, line: line)
         s.saveAsOpen = false; s.deleteTarget = nil; s.renameRequested = false
         let sent = await rig.types(since: from), after = await rig.pedal.state.presetNames
@@ -39,7 +39,7 @@ final class PresetShiftTests: XCTestCase {
             XCTAssertEqual(told?["current"], .number(Double(now + 1)), what); for slot in FootswitchSlot.allCases { XCTAssertEqual(told?["footswitches"]?[slot.label], .number(Double(there[slot] + 1)), what) }
             try await rig.until("the neighbour it has now: \(what)") { s.presetIndex == now + 1 && !s.loads.loading }
             s.selectPreset(now); try await rig.until("back: \(what)") { s.presetIndex == now && !s.loads.loading }; try await rig.settled()
-            XCTAssertNil(s.presetListRefusal, what); s.setAmp(.gain, 77, commit: true); let saved = await s.save(); XCTAssertTrue(saved, s.notice ?? what)
+            XCTAssertNil(s.presetListRefusal, what); s.setAmp(.gain, 77, commit: true); let saved = await s.save(); XCTAssertTrue(saved.ok, s.notice ?? what)
             let saves = await rig.pedal.writes.dropFirst(begun).filter { Frame.type(of: $0) == 3 }; XCTAssertEqual(saves, [Writes.save(index: now, name: name)], what); await rig.close()
         }
     }
@@ -54,7 +54,7 @@ final class PresetShiftTests: XCTestCase {
             guard case .failure = await rig.call("get_current_preset") else { XCTFail("answered without a state"); await rig.close(); continue }
             if again { s.refresh() } else { await rig.pedal.setStateAnswer(nil) }
             try await rig.until("the state: \(what)") { s.presetIndex == 24 && s.presetListRefusal == nil }; XCTAssertNotNil(s.footswitch)
-            XCTAssertTrue(s.openSaveAs(), s.notice ?? ""); s.saveAsOpen = false; let saved = await s.save(); XCTAssertTrue(saved, s.notice ?? ""); await rig.close()
+            XCTAssertTrue(s.openSaveAs(), s.notice ?? ""); s.saveAsOpen = false; let saved = await s.save(); XCTAssertTrue(saved.ok, s.notice ?? ""); await rig.close()
         }
     }
     /// Choosing a preset settles it as well, also for an assistant, and the footswitch that goes along is the one it has now: preset 7
@@ -93,6 +93,18 @@ final class PresetShiftTests: XCTestCase {
     func testARefusedDeleteIsReadBackToo() async throws {
         let rig = try await rig(on: 4), s = rig.store, name = s.presetName(4); await rig.pedal.refuseDeletes(true)
         let why = await s.deletePreset(index: 4); XCTAssertTrue(why?.contains("refused") == true, why ?? "deleted"); try await rig.until("the list") { s.presetListRefusal == nil }
-        XCTAssertEqual(s.presetName(4), name); XCTAssertNotNil(s.footswitch); let saved = await s.save(); XCTAssertTrue(saved, s.notice ?? ""); await rig.close()
+        XCTAssertEqual(s.presetName(4), name); XCTAssertNotNil(s.footswitch); let saved = await s.save(); XCTAssertTrue(saved.ok, s.notice ?? ""); await rig.close()
+    }
+    /// list_presets waits for the assignments: the list may be out of date, or of another connection, by the end of that.
+    func testTheListIsLookedAtAgainAfterTheAssignments() async throws {
+        let rig = try await rig(on: 4), s = rig.store
+        for what in ["the places", "the connection"] {
+            await rig.pedal.setStateAnswer { _ in nil }; s.assignments = .unknown
+            let asking = Task { await rig.call("list_presets") }; try await Task.sleep(for: .milliseconds(100))
+            if what == "the places" { s.positions = .unknown } else { s.firstRead = .done(99) }
+            s.assignments = .known; guard case .failure(let r) = await asking.value else { XCTFail("answered: \(what)"); continue }
+            XCTAssertTrue(r.message.contains(what == "the places" ? "not known" : "connected again"), r.message); s.positions = .known
+        }
+        await rig.close()
     }
 }

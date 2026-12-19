@@ -1,4 +1,4 @@
-// The pure rules behind live pedal sync, the unsaved-changes guard and preset moves: no NanoCore, no UI, so the app's
+// The pure rules behind live pedal sync, the record of edits and preset moves: no NanoCore, no UI, so the app's
 // unit tests compile this file on its own (project.yml). The Electron edition is the spec: pro/live-sync.js (from
 // @itsbreaded's #14) and the matching parts of pro/ui.js.
 
@@ -42,27 +42,79 @@ enum ExpressionMath {
     static let readbackInterval: TimeInterval = 0.25
 }
 
-// MARK: - unsaved changes
+// MARK: - edits
 
-/// The pedal's dirty report (115) is the unsaved-changes mark. It comes after an edit lands, so a prompt right after an
-/// edit would see a clean preset: an edit write queued or in flight, or sent less than 300 ms ago with no report since,
-/// counts as unsaved for the "Save changes to …?" prompts. (Electron: editWrites / isDirtyNow in pro/ui.js.)
-struct EditGuard: Equatable {
+/// One record per edit, named after what it changes ("amp:gain", "switch:pre1", "param:post1:2", "cab:level", "mic",
+/// "expression", "tempo", …). It opens when the edit shows on screen and closes when the pedal has taken it. Save, the
+/// "Save changes to …?" questions and the assistants' answers all ask here (DECISIONS #54; Electron: NanoLive.edits).
+/// An edit the pedal did not take stays `failed`: the screen shows what the pedal doesn't have, until the same thing is
+/// written again or the pedal has reported it in a read asked for later (`seen`).
+/// The pedal's own dirty report (115) is the unsaved-changes mark. It comes after an edit lands, so an edit sent less than
+/// 300 ms ago with no report since counts as unsaved too, for the questions.
+struct EditRecords: Equatable {
     static let settle: TimeInterval = 0.3
-    private(set) var inFlight = 0
-    private(set) var lastSentAt: Date?
-    private(set) var lastReportAt: Date?
+    struct Token: Equatable { let key: String; fileprivate let number: Int, epoch: Int }
+    private struct Record: Equatable { var waiting = 0, begun = 0, endedAt = 0, taken = 0, failed = 0, failedAt = 0 }
+    private var records: [String: Record] = [:]
+    private var epoch = 0
+    /// Orders edits, failures and reads.
+    private var clock = 0
+    /// Grows with every edit, here or on the pedal: whether a save covers the last one.
+    private(set) var sequence = 0
+    /// Grows with every edit the pedal did not take.
+    private(set) var failures = 0
+    private var lastSentAt: Date?, lastReportAt: Date?, reported = 0
 
-    /// An edit write was queued.
-    mutating func began() { inFlight += 1 }
-    /// It went out (or the link dropped).
-    mutating func ended(at: Date) { inFlight = max(0, inFlight - 1); lastSentAt = at }
+    /// An edit shows on screen. `ended` (or `cancelled`) closes it.
+    mutating func began(_ key: String) -> Token {
+        clock += 1; sequence += 1
+        records[key, default: Record()].waiting += 1
+        records[key]!.begun = clock
+        return Token(key: key, number: clock, epoch: epoch)
+    }
+    /// The pedal has taken it, or not. True when it failed and is still what the screen shows.
+    @discardableResult
+    mutating func ended(_ t: Token, ok: Bool, at: Date) -> Bool {
+        guard t.epoch == epoch, var r = records[t.key] else { return false }   // of a preset that is gone
+        clock += 1
+        r.waiting = max(0, r.waiting - 1); r.endedAt = clock; lastSentAt = at
+        if ok { r.taken = max(r.taken, t.number); if t.number > r.failed { r.failed = 0 } }
+        else { failures += 1; if t.number > r.taken { r.failed = max(r.failed, t.number); r.failedAt = clock } }
+        records[t.key] = r
+        return !ok && r.failed > 0
+    }
+    /// Nothing was sent and the screen shows the old value again.
+    mutating func cancelled(_ t: Token) { if t.epoch == epoch { records[t.key]?.waiting -= 1 } }
+    /// Turned or switched on the pedal itself: nothing is under way, but a save that has gone out doesn't cover it.
+    mutating func changedOnPedal() { sequence += 1 }
     /// The pedal reported its dirty state.
-    mutating func pedalReported(at: Date) { lastReportAt = at }
-    mutating func reset() { self = EditGuard() }
+    mutating func pedalReported(at: Date) { clock += 1; reported = clock; lastReportAt = at }
+    /// Another sound was loaded: what was edited before is gone.
+    mutating func loaded() { epoch += 1; records = [:]; lastSentAt = nil; sequence += 1 }
+    mutating func reset() { loaded(); lastReportAt = nil }
 
+    /// Right before the pedal is asked what it has: the number to give to `seen` or `newer` with the answer.
+    mutating func asked() -> Int { clock += 1; return clock }
+    /// The answer to a question asked at `ask` is on screen, for the edits `covers` names.
+    mutating func seen(_ ask: Int, _ covers: (String) -> Bool) { for (k, r) in records where r.failed > 0 && ask > r.failedAt && covers(k) { records[k]!.failed = 0 } }
+    /// An answer to a question asked at `ask` may not know this edit: it was made, or the pedal took it, after that.
+    func newer(_ key: String, than ask: Int) -> Bool { records[key].map { $0.waiting > 0 || $0.begun > ask || $0.endedAt > ask } ?? false }
+    /// The pedal reported its dirty state after a question asked at `ask`.
+    func reported(since ask: Int) -> Bool { reported > ask }
+    /// The edits a question asked at `ask` can't know.
+    func newer(than ask: Int) -> [String] { records.keys.filter { newer($0, than: ask) } }
+
+    /// An edit is still on its way.
+    var waiting: Bool { records.values.contains { $0.waiting > 0 } }
+    func waiting(_ key: String) -> Bool { (records[key]?.waiting ?? 0) > 0 }
+    /// What the screen shows and the pedal doesn't have.
+    var failed: [String] { records.filter { $0.value.failed > 0 }.keys.sorted() }
+    func open(_ key: String) -> Bool { waiting(key) || (records[key]?.failed ?? 0) > 0 }
+    var open: Bool { waiting || !failed.isEmpty }
+
+    /// For the questions: unsaved, whatever the pedal has reported so far.
     func pending(now: Date) -> Bool {
-        if inFlight > 0 { return true }
+        if open { return true }
         guard let sent = lastSentAt else { return false }
         if let report = lastReportAt, report >= sent { return false }
         return now.timeIntervalSince(sent) < Self.settle
@@ -82,6 +134,8 @@ struct GestureHolds: Equatable {
 
     mutating func moved(_ key: String, at: Date) { moving[key] = at }
     mutating func ended(_ key: String, at: Date) { moving[key] = nil; ended[key] = at }
+    /// The value it ended on didn't reach the pedal, so a report may replace it.
+    mutating func failed(_ key: String) { ended[key] = nil }
     mutating func reset() { self = GestureHolds() }
 
     func holds(_ key: String, now: Date) -> Bool {
@@ -165,6 +219,8 @@ struct BypassHolds: Equatable {
     private(set) var clicks: [String: Click] = [:]
 
     mutating func clicked(_ key: String, on: Bool, preset: Int) { clicks[key] = Click(on: on, preset: preset, sentAt: nil) }
+    /// The pedal didn't take it, so its reports count again.
+    mutating func failed(_ key: String) { clicks[key] = nil }
     mutating func sent(_ key: String, on: Bool, at: Date) { if clicks[key]?.on == on { clicks[key]?.sentAt = at } }
     mutating func reset() { clicks = [:] }
 

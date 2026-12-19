@@ -35,7 +35,7 @@ final class EmptyPresetTests: XCTestCase {
     func testASaveOrANameTakesAPresetOutOfTheFreeOnes() async throws {
         let rig = try await StoreRig(), s = rig.store; await rig.pedal.rememberPresets()
         s.selectPreset(40); try await rig.until("preset 41") { s.presetIndex == 40 && !s.loads.loading }; XCTAssertTrue(s.presetIsEmpty(40))
-        let saved = await s.save(); XCTAssertTrue(saved); XCTAssertFalse(s.presetIsEmpty(40)); XCTAssertEqual(s.presetName(40), "Preset 41")
+        let saved = await s.save().ok; XCTAssertTrue(saved); XCTAssertFalse(s.presetIsEmpty(40)); XCTAssertEqual(s.presetName(40), "Preset 41")
         let why = await s.saveAs(index: 41, name: "Empty"); XCTAssertNil(why); try await rig.until("preset 42") { s.presetIndex == 41 && !s.loads.loading }
         XCTAssertFalse(s.presetIsEmpty(41)); XCTAssertEqual(s.presetName(41), "Empty")
         s.selectPreset(42); try await rig.until("preset 43") { s.presetIndex == 42 && !s.loads.loading }
@@ -47,8 +47,8 @@ final class EmptyPresetTests: XCTestCase {
     func testASaveWithoutAnAnswerMayHaveUsedIt() async throws {
         for other in [false, true] {
             let rig = try await StoreRig(), s = rig.store, i = other ? 41 : 40; await rig.pedal.rememberPresets()
-            s.selectPreset(40); try await rig.until("preset 41") { s.presetIndex == 40 && !s.loads.loading }; XCTAssertTrue(s.presetIsEmpty(i)); await rig.pedal.loseReplies([4])
-            if other { let why = await s.saveAs(index: 41, name: "Maybe there"); XCTAssertNotNil(why) } else { let saved = await s.save(); XCTAssertFalse(saved) }
+            s.selectPreset(40); try await rig.until("preset 41") { s.presetIndex == 40 && !s.loads.loading }; XCTAssertTrue(s.presetIsEmpty(i)); await rig.pedal.setLostReplies([4])
+            if other { let why = await s.saveAs(index: 41, name: "Maybe there"); XCTAssertNotNil(why) } else { let saved = await s.save().ok; XCTAssertFalse(saved) }
             XCTAssertFalse(s.presetIsEmpty(i)); XCTAssertFalse(s.openSaveAs(), "not before the list"); s.saveAsOpen = false
             try await rig.until("the list") { s.presetListRefusal == nil }; XCTAssertEqual(s.presetNames[i], other ? "Maybe there" : "Preset 41"); XCTAssertFalse(s.presetIsEmpty(i)); XCTAssertTrue(s.openSaveAs()); await rig.close()
         }

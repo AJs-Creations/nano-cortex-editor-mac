@@ -139,7 +139,7 @@ final class DevRemote {
                                      "metronome": ["muted": p.pedalMetronome.muted, "volume": p.pedalMetronome.volume, "timeSig": p.pedalMetronome.timeSig, "note": p.pedalMetronome.note, "sound": p.pedalMetronome.sound] as [String: Any]] as [String: Any]
             }
             return json(out)
-        case "/save": let ok = await store.save(); return json(["ok": ok])
+        case "/save": let r = await store.save(); return json(["ok": r.ok, "error": r.text])
         case "/preset": if let i = Int(q("i") ?? "") { store.selectPreset(i) }; return json(["ok": true])
         case "/amp":
             if let k = AmpKnob(rawValue: q("knob") ?? ""), let v = Int(q("v") ?? "") { store.setAmp(k, v, commit: true); return json(["ok": true]) }

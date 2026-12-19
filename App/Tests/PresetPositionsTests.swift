@@ -66,16 +66,16 @@ final class PresetPositionsTests: XCTestCase {
     }
     /// The pedal took the name and its answer is lost: the preset is in use.
     func testARenameWithoutAnAnswerIsLookedUp() async throws {
-        let rig = try await rig(), s = rig.store; try await load(rig, 24); await rig.pedal.loseReplies([112])
+        let rig = try await rig(), s = rig.store; try await load(rig, 24); await rig.pedal.setLostReplies([112])
         let why = await s.rename("Taken quietly"); XCTAssertNotNil(why); XCTAssertFalse(s.openSaveAs() && s.presetIsEmpty(24), "a quick Save as"); s.saveAsOpen = false
         let told = await presets(rig); XCTAssertEqual(told.list?[24]["empty"], false, told.why); XCTAssertEqual(told.list?[24]["name"], "Taken quietly", told.why)
-        await rig.pedal.loseReplies([]); try await load(rig, 3); XCTAssertEqual(s.saveAsDefault, 25); XCTAssertEqual(s.presetName(24), "Taken quietly"); await rig.close()
+        await rig.pedal.setLostReplies([]); try await load(rig, 3); XCTAssertEqual(s.saveAsDefault, 25); XCTAssertEqual(s.presetName(24), "Taken quietly"); await rig.close()
     }
     /// The same, and then no list either; and a delete whose list doesn't come is not free yet.
     func testWhatTheListDoesNotShowIsNotFree() async throws {
-        let rig = try await rig(), s = rig.store; try await load(rig, 24); await rig.pedal.loseReplies([112]); await rig.pedal.setListAnswer(Self.noList[1].1)
+        let rig = try await rig(), s = rig.store; try await load(rig, 24); await rig.pedal.setLostReplies([112]); await rig.pedal.setListAnswer(Self.noList[1].1)
         let why = await s.rename("Taken quietly"); XCTAssertNotNil(why); try await Task.sleep(for: .milliseconds(200)); await nothingGoesByAPosition(rig, "rename"); XCTAssertFalse(s.presetIsEmpty(24))
-        await rig.pedal.loseReplies([]); await rig.pedal.setListAnswer(nil); s.refresh(); try await rig.until("the list") { s.presetName(24) == "Taken quietly" }
+        await rig.pedal.setLostReplies([]); await rig.pedal.setListAnswer(nil); s.refresh(); try await rig.until("the list") { s.presetName(24) == "Taken quietly" }
         try await load(rig, 3); await rig.pedal.setListAnswer(Self.noList[1].1); _ = await s.deletePreset(index: 6); XCTAssertFalse(s.presetIsEmpty(6)); await nothingGoesByAPosition(rig, "delete")
         await rig.pedal.setListAnswer(nil); s.refresh(); try await rig.until("the list") { s.presetIsEmpty(6) }; XCTAssertEqual(s.saveAsDefault, 6); await rig.close()
     }
@@ -92,7 +92,7 @@ final class PresetPositionsTests: XCTestCase {
         let rig = try await rig(), s = rig.store; s.setAmp(.gain, 77, commit: true); try await rig.settled(); await rig.pedal.setReplyDelay(300); let from = await rig.pedal.writes.count
         let naming = Task { await s.rename("Named here") }; try await rig.until("the rename") { await rig.types(since: from).contains(111) }
         s.selectPreset(7); XCTAssertNil(s.pendingPreset, "not yet"); let why = await naming.value; XCTAssertNil(why); try await rig.until("the question") { s.pendingPreset == 7 }; s.pendingPreset = nil
-        await rig.pedal.setReplyDelay(5); await rig.pedal.loseReplies([112]); await rig.pedal.setListAnswer(Self.noList[1].1); _ = await s.rename("Taken quietly")
+        await rig.pedal.setReplyDelay(5); await rig.pedal.setLostReplies([112]); await rig.pedal.setListAnswer(Self.noList[1].1); _ = await s.rename("Taken quietly")
         try await rig.until("the list fails") { s.positions == .unknown }; s.selectPreset(7); XCTAssertNil(s.pendingPreset); XCTAssertTrue(s.notice?.contains("not known") == true); await rig.close()
     }
     /// The list changes while a switch waits for a preview to stop: the number may be another preset's by then.
@@ -110,10 +110,10 @@ final class PresetPositionsTests: XCTestCase {
         func open(_ what: String) { XCTAssertTrue(s.openSaveAs(), "\(what): \(s.notice ?? "")"); s.saveAsOpen = false }
         let moved = await s.movePreset(from: 4, to: 24); XCTAssertTrue(moved); open("move")
         let named = await s.rename("Named here"); XCTAssertNil(named); open("rename")
-        let saved = await s.save(); XCTAssertTrue(saved); open("save")
+        let saved = await s.save().ok; XCTAssertTrue(saved); open("save")
         let deleted = await s.deletePreset(index: 10); XCTAssertNil(deleted); XCTAssertTrue(s.presetIsEmpty(10)); open("delete")
         let copied = await s.saveAs(index: 10, name: "A copy"); XCTAssertNil(copied); try await rig.until("the copy") { s.presetIndex == 10 && !s.loads.loading }; open("save as")
-        await rig.pedal.setReplyDelay(150); let first = Task { await s.save() }, second = Task { await s.save() }; let (a, b) = (await first.value, await second.value); XCTAssertTrue(a); XCTAssertTrue(b, s.notice ?? "")
+        await rig.pedal.setReplyDelay(150); let first = Task { await s.save() }, second = Task { await s.save() }; let (a, b) = (await first.value, await second.value); XCTAssertTrue(a.ok, a.text); XCTAssertEqual(b.text, PedalStore.saveRunning)
         let naming = Task { await s.rename("Then away") }; try await Task.sleep(for: .milliseconds(40)); s.selectPreset(3)   // the click that ends the name field
         let why = await naming.value; XCTAssertNil(why); try await rig.until("preset 4") { s.presetIndex == 3 && !s.loads.loading }; XCTAssertEqual(s.presetName(10), "Then away"); await rig.close()
     }

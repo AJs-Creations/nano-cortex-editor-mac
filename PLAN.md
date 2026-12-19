@@ -100,6 +100,16 @@ a first sync that failed can be repeated. The app unit tests compile `App/Source
 **Found:** Save as was open to the keyboard during the first sync, also in the released versions.
 **Decisions:** #57. **Next:** which presets count as empty.
 
+### 2026-12-18 — One record per edit, and what saves first (older problems, 1 of 3)
+**Did:** `EditRecords` replaces the guard that only counted writes under way; Save, Save as, Save and switch / assign /
+reorder, the unsaved-changes questions and the assistants read it. `PedalStore+Save.swift` holds every save. The cab's level and
+filters are unknown until their answer. The app unit tests now run the real `PedalStore` and `AgentBridge` against the fake pedal
+(`StoreHarness.swift`): every kind of edit before, behind and after a waiting Save, and each failing once. Electron's #50, #51
+are the reference.
+**Found:** nearly every kind of edit could miss a Save that was asked for while another write waited, and a failed one was
+saved over without a word.
+**Decisions:** #54, #55. **Next:** the tempo, then which presets count as empty.
+
 ### 2026-12-18 — Gate values outside the known range (row 45)
 **Did:** `GateReduction` in NanoCore keeps state field 53 as the pedal sent it; percent only for raw 108–208. The store,
 the chain, the knob, the inspector note, the dev remote and the assistants' replies use it. The demo pedal keeps raw
@@ -109,7 +119,7 @@ values outside the range (`-demo.gateRaw 82`).
 writes, assistants' calls), and nothing counts as the current preset until it has been read (#51; `PresetLoads`, the
 contract's `errors.busy` line).
 **Known, not changed (older than this fix):** after a preset change the cab's level and filters keep the last preset's
-amounts on screen until the cab is read; an effect's knobs start from its defaults until its values are read; a
+amounts on screen until the cab is read (fixed since, #55); an effect's knobs start from its defaults until its values are read; a
 confirmation dialog of an assistant (cab mic, Save) stays open when the preset changes on the pedal and then acts on the
 new one; for a cab that plays from the library, `get_current_preset` gives the last cab's level and filters.
 **Decisions:** #50, #51. **Next:** the true scale, measured on the pedal.

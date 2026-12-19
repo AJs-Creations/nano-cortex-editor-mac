@@ -106,7 +106,7 @@ extension PedalStore {
     /// Edits are dropped when the pedal moves presets around (the phone app asks first, too).
     private func askBeforeReorder(from: Int, to: Int) async -> Bool {
         guard dirtyForPrompt else { return true }
-        let current = presetIndex
+        let current = presetIndex, sound = currentSound
         let choice = await withCheckedContinuation { c in
             reorder.answer = c
             reorder.prompt = .init(from: from, to: to)
@@ -114,20 +114,21 @@ extension PedalStore {
         append("Reorder prompt (unsaved edits): \(choice == "save" ? "Save and reorder" : choice == "discard" ? "Don’t save" : "Cancel")")
         switch choice {
         case "save":
-            guard await save(), !dirty else { toast("Save the current preset before reordering."); return false }
-            return true
+            return await savedFirst(sound, Self.notMoved) != nil
         case "discard":
+            guard stillOn(sound) else { toast("The pedal went to another preset, so \(Self.notMoved)."); return false }
             guard let session else { return false }
             let load = loads.began(expecting: current); defer { finishLoad(load) }
             do {
                 let st = try await session.selectPreset(index: current)
-                return await applyState(st, presetLoad: true)
+                return await applyState(st, presetLoad: true) 
             } catch { toast("The pedal did not confirm reloading the saved preset."); return false }
         default:
             return false
         }
     }
 
+    private static let notMoved = "the preset was not moved"
     func resetReorder() { reorder.reset() }
 
     /// Save, Save as, Discard and Rename act on "the current preset": not while it is unknown.

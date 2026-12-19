@@ -138,12 +138,20 @@ final class PresetChangeQueueTests: XCTestCase {
     func testAnAssistantsEditTheUserReplacedIsCounted() async throws {
         for (assistantFirst, assistantSecond, replaced) in [(true, false, 1), (false, true, 0), (true, true, 0), (false, false, 0)] {
             let (pedal, session) = try await connected()
-            await slow(pedal, 80)
-            async let ahead: Void = session.setAmp(.gain, 100)
+            // The knob's write is held until the other two have been asked for.
+            let (open, opening) = AsyncStream<Void>.makeStream()
+            await pedal.setWriteGate { if Frame.type(of: $0) == 26, $0 == Writes.amp(.gain, 100) { for await _ in open { break } } }
+            let until: (String) async throws -> Void = { label in
+                let end = Date() + 8
+                while await session.waiting != [label] { guard Date() < end else { XCTFail("never waited: \(label)"); opening.finish(); throw CancellationError() }; try await Task.sleep(for: .milliseconds(2)) }
+            }
+            async let ahead: Bool = session.setAmp(.gain, 100)
             while await !session.isBusy { await Task.yield() }
+            while await !session.waiting.isEmpty { await Task.yield() }   // it is on its way
             async let one: Void = Session.$forAssistant.withValue(assistantFirst) { await session.setGateReduction(percent: 40) }
-            try await Task.sleep(for: .milliseconds(20))
+            try await until("Gate reduction 40%")
             async let two: Void = Session.$forAssistant.withValue(assistantSecond) { await session.setGateReduction(percent: 60) }
+            try await until("Gate reduction 60%"); opening.finish()
             _ = await (ahead, one, two)
             let l = await session.editLosses, sent = await pedal.writes
             XCTAssertEqual(l.replaced, replaced, "\(assistantFirst), \(assistantSecond)"); XCTAssertEqual(l.unsent, 0)
@@ -389,7 +397,7 @@ final class PresetChangeQueueTests: XCTestCase {
         for load in [false, true] {
             let (pedal, session) = try await connected()
             await slow(pedal, 200)
-            async let on: Void = session.setFX(.pre2, on: true)
+            async let on: Bool = session.setFX(.pre2, on: true)
             while await !session.isBusy { await Task.yield() }
             try await Task.sleep(for: .milliseconds(40))
             var h = FakePedal.Hooks(); h.writeDelayMs = 200; h.dropStateReads = true; await pedal.setHooks(h)
@@ -520,15 +528,15 @@ final class PresetChangeQueueTests: XCTestCase {
         let session = Session(transport: pedal)
         _ = try await session.connect()
         var slow = FakePedal.Hooks(); slow.writeDelayMs = 150; await pedal.setHooks(slow)
-        async let first: Void = session.setAmp(.gain, 100)      // on its way when the footswitch is pressed
+        async let first: Bool = session.setAmp(.gain, 100)      // on its way when the footswitch is pressed
         while await !session.isBusy { await Task.yield() }
-        async let gate: Void = session.setGateReduction(percent: 70)
-        async let effect: Void = session.setFX(.pre1, on: false)
+        async let gate: Bool = session.setGateReduction(percent: 70)
+        async let effect: Bool = session.setFX(.pre1, on: false)
         try await Task.sleep(for: .milliseconds(40))
         await pedal.mutate { $0.presetIndex = 5 }
         await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 5).build())
         try await Task.sleep(for: .milliseconds(40))
-        async let late: Void = session.setGate(on: false)       // made before the editor has read the new preset
+        async let late: Bool = session.setGate(on: false)       // made before the editor has read the new preset
         _ = await (first, gate, effect, late)
         await pedal.setHooks(.init())
         while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }

@@ -122,7 +122,7 @@ footswitch assignment, …).
 | Tool | Dialog | Result |
 | --- | --- | --- |
 | `save` | "Save changes to preset N “Name”?" · Cancel / **Save** | `{ saved: true, number, name }` |
-| `save_as` | the Save as dialog with `name` and `number` preselected (no `number`: the editor's usual first empty preset) | `{ saved: true, number, name }` as the user left them |
+| `save_as` | the Save as dialog with `name` and `number` preselected (no `number`: the editor's usual first empty preset) | `{ sent: true, number, name }` as the user left them; the pedal does not confirm this save |
 | `rename` | the Rename dialog with `name` | `{ renamed: true, number, name }` |
 | `load_capture_into_slot`, `load_cab_into_slot` | "Load “X” into capture slot N?" naming what the slot holds now and, when known from the last scan, which presets use it · Cancel / **Load** | `{ loaded: true, slot, name }` |
 | `set_cab_mic` | "Change the mic of cab slot N?" with old → new mic and position · Cancel / **Change** | `{ mic, position }` |
@@ -135,6 +135,7 @@ footswitch assignment, …).
   Amp knobs are 0–10 with one decimal (raw / 25.5). `slot` is null when the preset plays from the library.
   `gate.reduction` is 0–100 (percent), or null when the pedal's amount is outside the range the editor knows or was not reported.
   `get_current_preset` and the tools that change the current sound wait a few seconds until the current preset has been read, then answer `ok:false` with `errors.busy`.
+  `cab.level_db`, `cab.high_pass_hz` and `cab.low_pass_hz` are null when the pedal has not reported them for this preset (for example when the cab is off or plays straight from the library); tools then refuse to change `level_db`, because the loudness step cannot be checked, and can still set the filters.
   `valuesKnown: false` when the editor has not read that effect's parameters (values are then the defaults).
 - `list_presets`: `{ current, presets: [ { number, name, empty } ×64 ], footswitches: { IA, IB, IIA, IIB } }` (`name` null for an empty preset; footswitches are preset numbers or null).
 - `list_library`: `{ kind, slots: [ { slot, name } ], library: [ { source: "factory"|"user", name, type, instrument, description } ] }` (cab items have no type/instrument; `description` only where the pedal gives one).
