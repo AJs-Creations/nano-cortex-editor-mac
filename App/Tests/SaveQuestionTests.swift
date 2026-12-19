@@ -140,6 +140,29 @@ final class SaveQuestionTests: XCTestCase {
             try await rig.until("preset 5") { store.presetIndex == 4 && !store.loads.loading }
         }
     }
+    /// The very control that was just edited, turned on the pedal while the editor still holds reports for it back: another value
+    /// is a change that came after the save, the same one is not. The screen then shows what the pedal has.
+    func testTheSameControlTurnedRightAfterTheSave() async throws {
+        struct Case { let name: String; let edit: (PedalStore) -> Void; let turn: @Sendable (FakePedal, Bool) async -> Void; let shows: (PedalStore) -> Bool }
+        let cases = [
+            Case(name: "an amp knob", edit: { $0.setAmp(.gain, 77, commit: true) }, turn: { await $0.turnOnPedal(.amp(.gain), raw: $1 ? 12 : 77) }, shows: { $0.amp[.gain] == 12 }),
+            Case(name: "the capture volume", edit: { $0.setCaptureVolume(Capture.rawToDb(77), commit: true) }, turn: { await $0.turnOnPedal(.captureVolume, raw: $1 ? 12 : 77) }, shows: { Capture.dbToRaw($0.captureVolumeDb) == 12 }),
+            Case(name: "the gate amount", edit: { $0.setGateReduction(60, commit: true) }, turn: { await $0.turnOnPedal(.gateReduction, raw: $1 ? 120 : 168) }, shows: { $0.gateReduction == 12 }),
+            Case(name: "an effect's value", edit: { $0.setFXParam(.pre1, index: 0, value: 5, commit: true) }, turn: { await $0.turnFXOnPedal(.pre1, index: 0, raw: $1 ? 12 : 127.5) }, shows: { ($0.blocks[.pre1]?.values[0] ?? 9) < 1 }),
+            Case(name: "an effect's switch", edit: { $0.setFX(.pre2, on: true) }, turn: { await $0.bypassOnPedal(.pre2, on: !$1) }, shows: { $0.blocks[.pre2]?.on == false }),
+        ]
+        for c in cases { for differs in [true, false] {
+            try await StoreRig.with { rig in
+                let store = rig.store, was = store.presetIndex, what = "\(c.name), \(differs ? "another value" : "the same value")"
+                await rig.pedal.setReplyDelay(1); c.edit(store); let saved = await store.save(); XCTAssertTrue(saved.ok, "\(what): \(saved.text)")
+                let heard = store.live.applied.values.reduce(0, +); await c.turn(rig.pedal, differs)
+                try await rig.until("the report") { store.live.applied.values.reduce(0, +) > heard }
+                let went = await store.switchPreset(4, after: saved)?.value ?? false; XCTAssertEqual(went, !differs, what)
+                if differs { XCTAssertEqual(store.presetIndex, was, what); try? await rig.until("the pedal's value: \(what)", seconds: 3) { c.shows(store) } }
+                try await rig.settled()
+            }
+        } }
+    }
     func testAssignAndMoveSaveTheRightSoundFirst() async throws {
         for action in ["assign", "move"] { for change in ["nothing", "an edit after the save", "a footswitch before the answer", "a failed edit"] {
             try await StoreRig.with { rig in

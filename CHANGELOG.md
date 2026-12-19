@@ -30,6 +30,8 @@ The release workflow copies the section of a version into its GitHub Release not
   switch**, **Save and assign** and **Save and reorder** go on only after a confirmed save. Anything changed after the save
   went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost. AI assistants are told
   that Save as was *sent*, not that it was saved: the pedal doesn't confirm that part.
+- **The same knob on the pedal:** a knob or switch turned on the pedal right after it was changed in the editor counted as no change,
+  so "Save and switch" and the like could lose it, and the editor kept showing its own value. Now it counts, and the pedal's is shown.
 - **Edits the pedal did not take** no longer stay on screen as if they had arrived: the editor reads the pedal again.
 - **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before another
   preset loads are dropped instead of changing the new preset's tempo, and Return in a tempo field you didn't type into sends
