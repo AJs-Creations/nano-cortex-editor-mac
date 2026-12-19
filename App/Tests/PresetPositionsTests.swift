@@ -58,7 +58,7 @@ final class PresetPositionsTests: XCTestCase {
         for (name, answer) in Self.noList {
             let rig = try await rig(), s = rig.store, moved = s.presetName(4); await rig.pedal.setListAnswer(answer)
             let done = await s.movePreset(from: 4, to: 24); XCTAssertFalse(done); XCTAssertTrue(s.notice?.contains("Try again") == true, s.notice ?? "")
-            try await rig.settled(); await nothingGoesByAPosition(rig, name); XCTAssertFalse(s.presetIsEmpty(24), name); XCTAssertNotEqual(s.presetName(5), "Empty")
+            try await rig.settled(); await nothingGoesByAPosition(rig, name); XCTAssertFalse(s.presetIsEmpty(24), name); XCTAssertEqual(s.presetName(5), "Preset 6", "no name of the old list")
             guard case .success(let now) = await rig.call("get_current_preset") else { return XCTFail("\(name): the sound is known") }; XCTAssertEqual(now["name"], .null, name)
             await rig.pedal.setListAnswer(nil); s.refresh(); try await rig.until("the list") { s.presetName(24) == moved }
             XCTAssertTrue(s.openSaveAs(), name); s.saveAsOpen = false; XCTAssertEqual(s.saveAsDefault, 23); let told = await presets(rig); XCTAssertEqual(told.list?[24]["empty"], false, told.why); await rig.close()
@@ -86,6 +86,23 @@ final class PresetPositionsTests: XCTestCase {
         let why = await s.rename("Named here"); XCTAssertNil(why); XCTAssertFalse(s.presetIsEmpty(24))
         let end = Date() + 1.2; while Date() < end { if s.presetIsEmpty(24) { XCTFail("the old list came back"); break }; try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(s.presetName(24), "Named here"); XCTAssertTrue(s.openSaveAs()); s.saveAsOpen = false; await rig.close()
+    }
+    /// With unsaved edits a click on another preset asks, but only once it is known again which preset that is.
+    func testTheQuestionAboutUnsavedEditsWaitsToo() async throws {
+        let rig = try await rig(), s = rig.store; s.setAmp(.gain, 77, commit: true); try await rig.settled(); await rig.pedal.setReplyDelay(300); let from = await rig.pedal.writes.count
+        let naming = Task { await s.rename("Named here") }; try await rig.until("the rename") { await rig.types(since: from).contains(111) }
+        s.selectPreset(7); XCTAssertNil(s.pendingPreset, "not yet"); let why = await naming.value; XCTAssertNil(why); try await rig.until("the question") { s.pendingPreset == 7 }; s.pendingPreset = nil
+        await rig.pedal.setReplyDelay(5); await rig.pedal.loseReplies([112]); await rig.pedal.setListAnswer(Self.noList[1].1); _ = await s.rename("Taken quietly")
+        try await rig.until("the list fails") { s.positions == .unknown }; s.selectPreset(7); XCTAssertNil(s.pendingPreset); XCTAssertTrue(s.notice?.contains("not known") == true); await rig.close()
+    }
+    /// The list changes while a switch waits for a preview to stop: the number may be another preset's by then.
+    func testASwitchLooksAtTheListAgainAfterAWait() async throws {
+        let rig = try await rig(), s = rig.store, library = await s.ensureLibrary(), ir = try XCTUnwrap(library?.factoryIRs.first)
+        let playing = await s.startIRPreview(IRRef(factory: true, index: ir.index, name: ir.name)); XCTAssertTrue(playing); try await rig.settled()
+        await rig.pedal.setReplyDelay(700); let from = await rig.pedal.writes.count; s.selectPreset(7); try await rig.until("the stop") { await rig.types(since: from).contains(148) }
+        await rig.pedal.setReplyDelay(5); await rig.pedal.mutate { $0.presetNames.swapAt(7, 8) }
+        let was = s.presetNames[7]; s.refresh(); try await rig.until("the other list") { s.presetNames[7] != was }
+        try await rig.until("the end") { s.notice?.contains("changed meanwhile") == true }; let n = await loads(rig, since: from); XCTAssertEqual(n, 0); await rig.close()
     }
     /// The ordinary case is as quick as ever: no lock afterwards, and what is clicked meanwhile happens.
     func testNothingStaysLockedAfterAnOrdinaryChange() async throws {
