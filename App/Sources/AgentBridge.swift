@@ -172,6 +172,23 @@ final class AgentBridge {
     static let presetEdits: Set<String> = ["apply_tone", "set_amp", "set_effect", "set_effect_param", "set_gate", "set_cab_tone",
                                            "use_capture_slot", "use_cab_slot", "set_tempo"]
 
+    /// After a footswitch assignment the old mapping is not told: waits for the state that says what the pedal has now.
+    private func assignmentsRead() async throws {
+        guard store.assignments != .known else { return }
+        let end = Date() + Self.assignmentLimit
+        while store.connected, store.assignments != .known, Date() < end, !Task.isCancelled {
+            // The editor has given up after a few tries of its own: asks again, one question at a time.
+            if store.assignments == .unknown, let session = store.session, await !session.isBusy { store.requestState() }
+            _ = await until(seconds: 0.5) { !self.store.connected || self.store.assignments == .known }
+        }
+        guard store.connected else { throw MCPRefusal(errors.notConnected) }
+        guard store.assignments == .known else {
+            throw MCPRefusal("What the footswitches play is not known: the pedal has not said it since the last assignment. Call list_presets again in a moment. If that does not help, the user can disconnect the pedal and connect it again.")
+        }
+    }
+    /// More than the 5 s after which a question that is not answered is given up, so it is asked again at least once.
+    private static let assignmentLimit = 8.0
+
     private func firstRead() async throws {
         _ = await until(seconds: 5) { !self.store.connected || self.store.firstRead != .reading }
         guard store.connected else { throw MCPRefusal(errors.notConnected) }
@@ -261,6 +278,7 @@ final class AgentBridge {
             guard !store.loads.loading, c.loaded || !c.on || c.slot == 0 || c.fromLibrary else { throw MCPRefusal(errors.busy) }
             return (currentPreset(), "read the current preset")
         case "list_presets":
+            try await assignmentsRead()
             return (MCPResults.listPresets(names: store.presetNames, current: store.state?.presetIndex, footswitch: store.footswitch), "listed the presets")
         case "list_library":
             let kind = a["kind"]?.stringValue ?? "capture"
@@ -700,6 +718,7 @@ final class AgentBridge {
         let index = number - 1
         var lines: [String] = []
         if let now = store.footswitch?[fs] { lines.append("Footswitch \(fs.label) plays preset \(now + 1) “\(store.presetName(now))” now.") }
+        else { lines.append("What footswitch \(fs.label) plays now is not known.") }
         if store.dirtyForPrompt { lines.append("The current preset has unsaved edits; the editor asks about them next (the pedal reloads it when it assigns).") }
         guard try await confirm("assign_footswitch", askedBy: client, title: "Assign preset \(number) “\(store.presetName(index))” to footswitch \(fs.label)?", lines: lines, button: "Assign")
         else { throw MCPRefusal(errors.cancelled) }

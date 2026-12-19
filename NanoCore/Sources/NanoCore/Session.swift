@@ -102,6 +102,18 @@ public actor Session {
     private func sayStopped(_ stopped: Bool) { saidStopped = stopped; emit.yield(.effectReadsStopped(stopped)) }
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
     public private(set) var footswitch: Footswitches?
+    /// Assignments that went out and no state has settled yet: the preset, and `clock` then. `index` nil: an earlier one of the
+    /// same footswitch was not settled either, so no single answer with the right preset can tell.
+    private var unsettled: [FootswitchSlot: (index: Int?, at: Int)] = [:]
+    /// The assignments the pedal has; nil while one that was sent may have been taken or not.
+    public var settledFootswitch: Footswitches? { unsettled.isEmpty ? footswitch : nil }
+    /// `asked`: when the oldest question still counted as awaited was asked; nil when there was none. Each answer takes the oldest
+    /// off that count, whichever it was for. So an answer settles what went out before `asked`: of those heard by then one at
+    /// least was asked for afterwards, and none named the new preset. One that names it settles it at once: whatever it was
+    /// for, the pedal has it.
+    private func settle(_ now: Footswitches, asked: Int?) {
+        unsettled = unsettled.filter { slot, sent in !(asked.map { $0 >= sent.at } ?? false) && now[slot] != sent.index }
+    }
 
     /// `tap` sees every raw packet in both directions (session recording); it must not block.
     public init(transport: any NanoTransport, tap: PacketTap? = nil, doubtPatience: Duration = Session.doubtPatience) {
@@ -156,7 +168,7 @@ public actor Session {
         queue.removeAll()
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
         waiters.removeAll()
-        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain
+        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain; unsettled = [:]
         emit.yield(.disconnected)
     }
 
@@ -165,13 +177,18 @@ public actor Session {
     private func received(_ packet: [UInt8]) {
         tap?(.rx, packet, nil)
         guard let (body, type) = reassembler.feed(packet) else { return }
-        if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
+        let isState = type == 2 && StateDump.isState(body)   // one without a state says nothing, whoever asked for it
+        if isState {
+            let now = StateDump.parse(body).footswitch
+            footswitch = now; presetUnread = false; settle(now, asked: statesAsked.map(\.clock).min())
+        }
         let lists = type == 2 && Metadata.hasLists(body)
         let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst().clock
-            if stateAnswers != .doubtful { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
-            else if statesAsked.isEmpty { stateAnswers = .checking; askForState() }
+            if stateAnswers == .doubtful { if statesAsked.isEmpty { stateAnswers = .checking; askForState() } }
+            else if isState { stateAnswers = .certain; heardEffects(StateDump.parse(body), askedAt: at) }
+            else if stateAnswers == .checking { stateAnswers = .doubtful }
         }
         if let c = asked?.c {
             c.resume(returning: body)
@@ -187,6 +204,7 @@ public actor Session {
         }
         switch type {
         case 2:
+            guard isState else { emit.yield(.log("Ignored an answer without a state")); return }
             emit.yield(.state(StateDump.parse(body)))
         case 115:
             emit.yield(.dirty((ProtoFields.parse(body).int(3) ?? 0) != 0))
@@ -395,6 +413,11 @@ public actor Session {
         switch Frame.type(of: bytes) {
         case MessageType.setPresetSlots.rawValue:   // a preset change, or a footswitch assignment (-1), which reloads the same one
             let i = Int32(truncatingIfNeeded: f?.int(4) ?? 0); presetLoads(i < 0 ? loadedIndex : Int(i))
+            guard i < 0, let f else { break }
+            for slot in FootswitchSlot.allCases {
+                let preset = Int32(truncatingIfNeeded: f.int(slot.presetSlotsField) ?? 0)
+                if preset >= 0 { unsettled[slot] = (unsettled[slot] == nil ? Int(preset) : nil, clock) }
+            }
         case 50 where Int(f?.int(3) ?? 0) == loadedIndex: presetLoads(loadedIndex)   // the loaded preset is emptied
         case PresetMove.request: loadedIndex = nil   // the loaded preset may get another number
         default: break
@@ -488,12 +511,12 @@ public actor Session {
     public func selectPreset(index: Int) async throws -> StateDump {
         cancelFXParamReads()   // a read for the old preset must not land on the new one
         presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
-        do { _ = try await request(Messages.presetChange(index: index, footswitch: footswitch), label: "Preset change \(index + 1)", expecting: 30) }
+        do { _ = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30) }
         catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
         return try await requestState()
     }
     /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state: only that says whether
-    /// the pedal took it. Throws when that could not be read either.
+    /// the pedal took it. Throws when that could not be read either, or when it may be an answer from before.
     public func assignFootswitch(slot: FootswitchSlot, presetIndex: Int) async throws -> StateDump {
         cancelFXParamReads()   // the pedal reloads the preset
         do { _ = try await request(Writes.assignFootswitch(slot: slot, presetIndex: presetIndex), label: "Assign preset \(presetIndex + 1) to footswitch \(slot.label)", expecting: 30) }
@@ -501,7 +524,10 @@ public actor Session {
             guard connected else { throw error }
             emit.yield(.log("The pedal did not confirm the assignment; reading what it has"))
         }
-        return try await requestState()
+        var now = try await requestState()
+        if unsettled[slot] != nil { now = try await requestState() }   // that one may have been an earlier question's
+        guard unsettled[slot] == nil else { throw TransportError.refused("it may be from before the assignment") }
+        return now
     }
     public func save(index: Int, name: String) async throws -> Bool {
         let reply = try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4)

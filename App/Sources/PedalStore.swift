@@ -164,8 +164,12 @@ final class PedalStore {
     /// The last answer to the footswitch prompt ("save", "discard", "cancel"), and the save-and-assign or assign it
     /// started (true once the pedal took the assignment), for an assistant's assign_footswitch.
     @ObservationIgnored var lastAssignmentChoice: String?
-    /// The last assignment went out, and whether the pedal took it is not known.
+    /// The last assignment went out, and whether the pedal took it was not known at its end.
     @ObservationIgnored var assignmentUnconfirmed = false
+    /// What is known of the assignments: the pedal's, one is on its way, or one that went out may have been taken or not.
+    /// Then nothing is shown or told until a state settles it (`settleAssignments`, DECISIONS #52).
+    enum Assignments { case known, underWay, unknown }
+    var assignments = Assignments.known
     @ObservationIgnored var assignmentTask: Task<Bool, Never>?
     /// An assistant's assign_footswitch waits on the unsaved-edits prompt it opened (`endAgentDialogs` closes it).
     @ObservationIgnored var agentAssigning = false
@@ -200,7 +204,13 @@ final class PedalStore {
     var presetNames: [String] { metadata?.presetNames ?? [] }
     var presetIndex: Int { state?.presetIndex ?? 0 }
     /// Footswitch slots IA, IB, IIA, IIB (0-based presets), from the state dump and footswitch presses.
-    var footswitch: Footswitches? { state?.footswitch }
+    var footswitch: Footswitches? { assignments == .unknown ? nil : state?.footswitch }
+    /// After a state: the session says whether an assignment that went out is settled by it, or still may go either way.
+    func settleAssignments() async {
+        guard assignments == .unknown, let session = rawSession, let now = await session.settledFootswitch, assignments == .unknown, rawSession === session else { return }
+        state?.footswitch = now; assignments = .known
+        append("Footswitch assignments read: " + FootswitchSlot.allCases.map { "\($0.label) \(now[$0] + 1)" }.joined(separator: ", "))
+    }
     var captureSlotCount: Int { max(25, metadata?.captureNames.count ?? 0) }
     var cabSlotCount: Int { max(5, metadata?.irNames.count ?? 0) }
     /// Hardware-style label: banks 1–5 × A–E for the first 25, plain numbers beyond.
@@ -439,6 +449,7 @@ final class PedalStore {
         }
         restoreHeld(held)
         reapplyExpression()
+        await settleAssignments()
         guard let session = rawSession else { return true }
         if presetLoad || st.presetIndex != expressionPreset { Task { await readExpression() } }
         // Parameters only come from the refresh replies; ask for them on a preset load and whenever a block's model changed.
@@ -555,10 +566,11 @@ final class PedalStore {
         guard let session else { return false }
         abandonTempo()   // the pedal reloads the preset
         let load = loads.began(expecting: nil); defer { finishLoad(load) }
-        assignmentUnconfirmed = false
+        assignmentUnconfirmed = false; assignments = .underWay
         do {
             let st = try await session.assignFootswitch(slot: slot, presetIndex: index)
             await applyState(st, presetLoad: true)
+            if self.session === session { assignments = .unknown; await settleAssignments() }   // an earlier one may be open still
             guard st.footswitch[slot] == index else {
                 append("Footswitch \(slot.label) has preset \(st.footswitch[slot] + 1), not \(index + 1)"); toast("The pedal didn’t take the footswitch assignment.")
                 return false
@@ -568,6 +580,7 @@ final class PedalStore {
             return true
         } catch {
             assignmentUnconfirmed = true
+            if self.session === session { assignments = .unknown }   // a new connection has read them
             append("Footswitch assignment not confirmed: \(error)")
             toast("The footswitch assignment could not be confirmed. Check the footswitches before you try again.")
             return false

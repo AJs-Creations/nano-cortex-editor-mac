@@ -99,6 +99,7 @@ extension PedalStore {
             metadata = meta; library = nil
             await applyState(st, presetLoad: true)
             guard rawSession === s else { return }
+            assignments = .known   // as just read, whatever was under way on the last connection
             firstReads += 1; firstRead = .done(firstReads)
             append("Synced: \(meta.presetNames.filter { !$0.isEmpty }.count) presets, firmware \(st.firmware ?? "?"), preset \(st.presetIndex + 1)")
             checkFirmware(st.firmware)
