@@ -22,6 +22,13 @@ The release workflow copies the section of a version into its GitHub Release not
   If an answer never comes, effect values stay unread until the next connection, and the editor says so.
 - **Refresh** keeps the preset, capture and cab names when the pedal's answer is not complete, and says that it failed. It could
   show used presets as empty when another read crossed it.
+- **Save as while connecting:** Shift-Command-S and Return, pressed while the editor still said "Syncing…", could save over
+  preset 2 without a warning, because every preset looked empty. Save, Save as, Delete, Rename, moving presets and footswitch
+  assignments now wait until the presets have been read from the pedal, also after a lost connection.
+- **After a short loss of the connection** the editor changes nothing until it has read the pedal again. Choosing another preset in
+  that moment dropped, without a question, what you had changed on the pedal meanwhile. AI assistants get no answer from before
+  the loss, and the last pedal's device settings and expression assignments are never written to another one.
+- **A first sync that fails** no longer shows "Syncing…" for ever: the editor says why and offers **Try again**.
 - **AI assistants** wait while a preset loads or the editor has just connected, instead of working with the old values. A
   change they ask for is never made on a preset the pedal switched to in the meantime, and a tone that did not fully
   arrive is no longer reported as done. If you move the same knob while the assistant's change still waits, yours is sent

@@ -129,7 +129,9 @@ public actor Session {
     /// Re-reads everything the initial sync reads: preset, capture and IR names plus the current state.
     public func readAll() async throws -> (Metadata, StateDump) {
         let reply = try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: 10)
-        return (try Self.complete(reply), StateDump.parse(reply))
+        let lists = try Self.complete(reply)
+        guard StateDump.isState(reply) else { throw TransportError.refused("the pedal did not say which preset is loaded") }
+        return (lists, StateDump.parse(reply))
     }
 
     private static func complete(_ reply: [UInt8]) throws -> Metadata {

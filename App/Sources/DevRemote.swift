@@ -510,7 +510,7 @@ final class DevRemote {
             for _ in 0..<40 where store.footswitch?[slot] != i && q("confirm") != "cancel" { try? await Task.sleep(for: .milliseconds(50)) }
             return json(["ok": store.footswitch?[slot] == i, "footswitch": store.footswitch.map { f in Dictionary(uniqueKeysWithValues: FootswitchSlot.allCases.map { ($0.label.lowercased(), f[$0]) }) } ?? [:]])
         case "/delete": guard let i = Int(q("i") ?? "") else { return json(["ok": false]) }; return json(["error": await store.deletePreset(index: i) ?? ""])
-        case "/saveassheet": store.saveAsOpen = q("on") != "0"; return json(["ok": true])
+        case "/saveassheet": if q("on") == "0" { store.saveAsOpen = false; return json(["ok": true]) }; let open = store.openSaveAs(); return json(["ok": open, "error": store.presetListRefusal ?? ""])
         case "/rename": return json(["error": await store.rename(q("name") ?? "") ?? ""])
         case "/tuner": store.tuner(on: q("on") == "1"); return json(["ok": true])
         case "/library":   // `open=capture|cab` also opens the picker popover
