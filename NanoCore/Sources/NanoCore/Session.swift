@@ -488,11 +488,15 @@ public actor Session {
         catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
         return try await requestState()
     }
-    /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state.
+    /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state: only that says whether
+    /// the pedal took it. Throws when that could not be read either.
     public func assignFootswitch(slot: FootswitchSlot, presetIndex: Int) async throws -> StateDump {
         cancelFXParamReads()   // the pedal reloads the preset
         do { _ = try await request(Writes.assignFootswitch(slot: slot, presetIndex: presetIndex), label: "Assign preset \(presetIndex + 1) to footswitch \(slot.label)", expecting: 30) }
-        catch { if connected { askForState() }; throw error }   // it may have reloaded the preset without saying so
+        catch {   // it may have done it without saying so: what it has now decides, and it is not asked to do it again
+            guard connected else { throw error }
+            emit.yield(.log("The pedal did not confirm the assignment; reading what it has"))
+        }
         return try await requestState()
     }
     public func save(index: Int, name: String) async throws -> Bool {

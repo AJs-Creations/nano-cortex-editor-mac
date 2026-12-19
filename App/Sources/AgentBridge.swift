@@ -705,7 +705,7 @@ final class AgentBridge {
         else { throw MCPRefusal(errors.cancelled) }
         // The path of the user's click: with unsaved edits the editor's own prompt first (requestAssignment).
         // The answer is what the pedal did, not what the footswitch already showed (review #7).
-        store.lastAssignmentChoice = nil; store.assignmentTask = nil
+        store.lastAssignmentChoice = nil; store.assignmentTask = nil; store.assignmentUnconfirmed = false
         let assigned: Bool
         if store.dirtyForPrompt {
             store.agentAssigning = true
@@ -721,6 +721,7 @@ final class AgentBridge {
         } else {
             assigned = await store.assignFootswitch(fs, index: index)
         }
+        guard assigned || !store.assignmentUnconfirmed else { throw MCPRefusal("The footswitch assignment could not be confirmed, so the pedal may have taken it or not. Read the footswitches (list_presets) before you try it again.") }
         guard assigned else { throw MCPRefusal("The pedal didn't take the footswitch assignment (see the editor's message).") }
         return (["assigned": true, "footswitch": .string(fs.label), "preset": .number(Double(number))], "assigned preset \(number) to footswitch \(fs.label)")
     }

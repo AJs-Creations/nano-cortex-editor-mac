@@ -164,6 +164,8 @@ final class PedalStore {
     /// The last answer to the footswitch prompt ("save", "discard", "cancel"), and the save-and-assign or assign it
     /// started (true once the pedal took the assignment), for an assistant's assign_footswitch.
     @ObservationIgnored var lastAssignmentChoice: String?
+    /// The last assignment went out, and whether the pedal took it is not known.
+    @ObservationIgnored var assignmentUnconfirmed = false
     @ObservationIgnored var assignmentTask: Task<Bool, Never>?
     /// An assistant's assign_footswitch waits on the unsaved-edits prompt it opened (`endAgentDialogs` closes it).
     @ObservationIgnored var agentAssigning = false
@@ -553,13 +555,23 @@ final class PedalStore {
         guard let session else { return false }
         abandonTempo()   // the pedal reloads the preset
         let load = loads.began(expecting: nil); defer { finishLoad(load) }
+        assignmentUnconfirmed = false
         do {
             let st = try await session.assignFootswitch(slot: slot, presetIndex: index)
-            guard await applyState(st, presetLoad: true) else { return false }
+            await applyState(st, presetLoad: true)
+            guard st.footswitch[slot] == index else {
+                append("Footswitch \(slot.label) has preset \(st.footswitch[slot] + 1), not \(index + 1)"); toast("The pedal didn’t take the footswitch assignment.")
+                return false
+            }
             append("Assigned preset \(index + 1) to footswitch \(slot.label)")
             toast("Preset \(index + 1) on footswitch \(slot.label)")
-            return st.footswitch[slot] == index
-        } catch { append("Footswitch assignment failed: \(error)"); toast("The pedal didn’t take the footswitch assignment."); return false }
+            return true
+        } catch {
+            assignmentUnconfirmed = true
+            append("Footswitch assignment not confirmed: \(error)")
+            toast("The footswitch assignment could not be confirmed. Check the footswitches before you try again.")
+            return false
+        }
     }
     /// "Assign…" popover target (from a footswitch cell's menu).
     var footswitchPicker: FootswitchSlot? = nil

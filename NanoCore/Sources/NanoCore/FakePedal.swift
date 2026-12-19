@@ -271,6 +271,8 @@ public actor FakePedal: NanoTransport {
         public var stateWrites = StateWrites.normal
         /// A footswitch assignment is done without a word about it.
         public var silentAssignment = false
+        /// It is neither done nor answered.
+        public var ignoredAssignment = false
         public init() {} }
     public private(set) var hooks = Hooks()
     /// Changes the answer with the lists on its way out; nil loses it.
@@ -558,6 +560,7 @@ public actor FakePedal: NanoTransport {
             reply(body: ProtoWriter().int(1, 1).build(), type: 31)
             reply(body: ProtoWriter().int(1, 6).int(3, UInt64(i)).int(4, 1).build(), type: 51)
         case 29 where f.int(4).map({ Int32(truncatingIfNeeded: $0) < 0 }) == true:   // footswitch assignment (field 4 = −1)
+            if hooks.ignoredAssignment { break }
             for slot in FootswitchSlot.allCases {
                 if let v = f.int(slot.presetSlotsField), Int32(truncatingIfNeeded: v) >= 0 { state.footswitch[slot] = Int(v) }
             }

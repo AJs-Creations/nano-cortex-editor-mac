@@ -418,7 +418,7 @@ final class PresetChangeQueueTests: XCTestCase {
             h.stallCabReads = false; await pedal.setHooks(h)
             let end = Date() + 3; while await pedal.state.footswitch[.iib] != 12, Date() < end { try await Task.sleep(for: .milliseconds(2)) }
             for _ in 0..<40 { await session.readFXParams([.pre2]); try await Task.sleep(for: .milliseconds(5)) }
-            let answer = await assigning.value; XCTAssertEqual(answer == nil, silent); try await quiet(session)
+            let answer = await assigning.value; XCTAssertEqual(answer?.footswitch[.iib], 12, "what the pedal has, also without its word, silent \(silent)"); try await quiet(session)
             await session.readFXParams([.pre2, .pre1]); try await quiet(session)
             n = await reads(pedal); bad = await pedal.bypassedReads
             XCTAssertEqual(bad, 0, "silent \(silent)"); XCTAssertEqual(n, 2, "what is on in the stored preset is read again, silent \(silent)")
