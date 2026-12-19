@@ -345,16 +345,15 @@ final class Tempo23Tests: XCTestCase {
         // No frame with field 3 = 1 ever leaves out fields 7–11.
         for w in writes(a) where w != close { XCTAssertTrue(w.hasPrefix("1C C0 18 01")) }
     }
-    /// The answer to the opening comes after the editor has gone on without it. It names the tempo from before: that isn't a change on the pedal.
-    func testALateAnswerToTheOpeningIsNoNews() {
-        for closed in [false, true] {
-            var s = screen(100); _ = s.live(130, now: t0); _ = s.fired(.open, now: at(0.3)); XCTAssertEqual(s.phase, .open)
-            if closed { _ = s.close(now: at(0.3)) }
-            let late = s.report(bpm: 100, now: at(2)); XCTAssertFalse(late.changed, "\(closed)"); XCTAssertEqual(s.tempo, 130, "\(closed)")
-            let turned = s.report(bpm: 100, now: at(3)); XCTAssertTrue(turned.changed, "once only: now it was changed there, \(closed)"); XCTAssertEqual(s.tempo, 100)
+    /// The link keeps refusing the close: three tries, then no more questions of our own. The next state that comes for another reason has one more.
+    func testARefusedCloseIsNotAskedAboutForEver() {
+        var s = screen(100); _ = s.live(130, now: t0); _ = s.report(bpm: 100, now: t0); XCTAssertTrue(closes(s.close(now: at(1))))
+        for n in 1...5 {
+            let a = s.closeDone(false, at: 2 * n); XCTAssertEqual(a.contains(.reread), n < 3, "refusal \(n)"); XCTAssertFalse(s.timers.contains(.reread), "refusal \(n)")
+            XCTAssertTrue(closes(s.dump(tempo: 130, global: false, externalClock: false, screenActive: true, asked: 2 * n + 1, now: at(2 + Double(n)))), "a state says open: sent again, \(n)")
         }
-        var s = screen(100); _ = s.live(130, now: t0); _ = s.fired(.open, now: at(0.3)); _ = s.close(now: at(0.3))
-        XCTAssertTrue(s.report(bpm: 87, now: at(2)).changed, "another tempo is news")
+        XCTAssertEqual(s.closeDone(true, at: 20), []); XCTAssertTrue(s.timers.contains(.reread), "done: read again as after every close")
+        _ = s.fired(.reread, now: at(9)); _ = s.live(140, now: at(9)); _ = s.report(bpm: 130, now: at(9)); _ = s.close(now: at(10)); XCTAssertTrue(s.closeDone(false, at: 30).contains(.reread), "counted anew")
     }
     private func closes(_ a: [TempoScreen.Action]) -> Bool { a.contains { if case .write(Writes.tempoScreenClose, _) = $0 { true } else { false } } }
     /// A tempo was set when another preset was loaded: the editor closes the screen. `answered`: the pedal had answered the opening already.
@@ -387,7 +386,7 @@ final class Tempo23Tests: XCTestCase {
     func testACloseThatNeverWentOutIsSentLater() {
         for (how, held) in [("refused", false), ("refused", true), ("dropped", false)] {
             let what = "\(how), held \(held)"; var s = loaded(answered: true); if held { _ = s.setHeld(true, now: t0) }
-            if how == "refused" { XCTAssertEqual(s.closeDone(false, at: 2), [], what) } else { _ = s.writeFailed() }
+            if how == "refused" { XCTAssertEqual(s.closeDone(false, at: 2, loading: true), [], what) } else { _ = s.writeFailed() }
             var again = s, a = read(&s, open: true, asked: 0); XCTAssertEqual(closes(a), !held, what); XCTAssertEqual(s.phase, held ? .open : .closed, what)
             if !held { _ = s.closeDone(true, at: 4); _ = s.fired(.reread, now: at(2)); a = read(&s, open: true, asked: 5); XCTAssertFalse(closes(a), "sent once"); XCTAssertEqual(s.phase, .open, what) }
             XCTAssertEqual(read(&again, open: false, asked: 3), [], what); a = read(&again, open: true, asked: 4); XCTAssertFalse(closes(a), "closed meanwhile, then opened on the pedal"); XCTAssertEqual(again.phase, .open, what)

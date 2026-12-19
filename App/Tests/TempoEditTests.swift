@@ -171,4 +171,30 @@ final class TempoEditTests: XCTestCase {
         }
     }
     private func XCTUnwrapAsync<T>(_ v: T?) async throws -> T { try XCTUnwrap(v) }
+    /// The opening is never answered: the answer is lost, or the screen was open already. A tap on the pedal back to the old tempo is news all the
+    /// same (an equal number doesn't say who sent it): the editor shows it, and an assistant's set_tempo sends.
+    func testATapToTheOldTempoCountsAfterAnUnansweredOpening() async throws {
+        for lost in [true, false] {
+            try await StoreRig.with { rig in
+                let s = rig.store, own = try XCTUnwrap(s.presetTempo), what = lost ? "the answer is lost" : "open already"
+                if lost { await rig.pedal.setLostReplies([145]) } else { await rig.pedal.setTempoHooks(screenOpen: true) }
+                s.setTempo(153, live: false)
+                try await rig.until("set and closed: \(what)") { let p = await rig.pedal.state; return p.tempo == 153 && !p.tempoScreenOpen && s.tempoScreen.phase == .closed && s.tempoScreen.timers.isEmpty }
+                try await rig.settled(); await rig.pedal.setLostReplies([]); XCTAssertEqual(s.presetTempo, 153, what)
+                await rig.pedal.tapTempoOnPedal(bpm: own); try await rig.until("the tap on screen: \(what)") { s.presetTempo == own }
+                let from = await rig.sent(); guard case .success = await rig.call("set_tempo", ["bpm": 153]) else { XCTFail(what); return }
+                let sent = await rig.types(since: from), plays = await rig.pedal.state.liveTempo; XCTAssertTrue(sent.contains(145), "\(what): \(sent)"); XCTAssertEqual(plays, 153, what)
+            }
+        }
+    }
+    /// The link refuses the close again and again: the editor tries three times and leaves it until the next state.
+    func testARefusedCloseIsTriedThreeTimes() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store, wanted = s.presetTempo! + 1; s.nudgeTempo(wanted); try await rig.until("the tempo") { await rig.pedal.state.tempo == wanted }
+            let before = rig.gate.arrived(145), from = await rig.sent(); rig.gate.fail(145, 99)
+            try await rig.until("three tries") { rig.gate.arrived(145) == before + 3 }; try await Task.sleep(for: .seconds(1)); try await rig.settled()
+            let asked = await rig.types(since: from).filter { $0 == 1 }.count; XCTAssertEqual(rig.gate.arrived(145), before + 3); XCTAssertLessThanOrEqual(asked, 3)
+            rig.gate.open(); let read = await s.refreshState(); XCTAssertTrue(read); try await rig.until("closed with the next state") { await !rig.pedal.state.tempoScreenOpen }; XCTAssertEqual(s.presetTempo, wanted)
+        }
+    }
 }

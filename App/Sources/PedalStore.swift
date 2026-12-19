@@ -987,9 +987,7 @@ final class PedalStore {
             guard let session else { tempoOutbox.removeAll(); break }
             let ok = await session.send(w.bytes, label: w.label)
             if w.bytes == Writes.tempoScreenClose {
-                let next = tempoScreen.closeDone(ok, at: live.edits.asked())
-                runTempo(next)
-                if !ok, !loads.loading, !next.contains(.reread) { requestState() }   // is it open still? In a load the state on its way says so
+                runTempo(tempoScreen.closeDone(ok, at: live.edits.asked(), loading: loads.loading))
                 continue
             }
             if ok { if let e = w.edit { live.edits.ended(e, ok: true, at: Date()) }; continue }

@@ -72,8 +72,7 @@ The release workflow copies the section of a version into its GitHub Release not
 - **Metronome that follows the preset:** its tempo slider, still held when another preset was loaded with a footswitch, wrote its
   tempo into the new preset. It stops at the change now; take it again to set the new one. The same goes for a tempo typed there.
 - **Tempo right after a footswitch, NanOS 2.3 and newer:** when the preset was changed on the pedal while a tempo change was still under
-  way, the next tempo could show in the editor without reaching the pedal. When the pedal answered slowly, the editor could also show the
-  old tempo for a moment after a change, and count that as a change made on the pedal.
+  way, the next tempo could show in the editor without reaching the pedal.
 - **Tempo while a preset loads:** the tempo fields show "…" until the pedal has said the new tempo, instead of the old number.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
