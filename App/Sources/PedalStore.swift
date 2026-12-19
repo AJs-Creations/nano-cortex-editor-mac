@@ -398,7 +398,7 @@ final class PedalStore {
             return false
         }
         let loaded = loads.scope != scope
-        if loaded { live.gestures.reset(); live.edits.loaded() }   // a knob held for the old preset must not be put on this one; its edits are gone
+        if loaded { abandonTempo(); live.gestures.reset(); live.edits.loaded() }   // a knob held for the old preset must not be put on this one; its edits and a waiting or dragged tempo are gone
         let held = heldValues(newerThan: asked)
         state = st
         // An answer from before an edit doesn't take back the "unsaved" the pedal has reported since.
@@ -656,6 +656,7 @@ final class PedalStore {
         do {
             guard try await session.deletePreset(index: index) else { return "The pedal refused to delete preset \(index + 1)." }
             append("Deleted preset \(index + 1)")
+            if index == presetIndex { abandonTempo() }   // what was set belonged to it
             if let m = try? await session.requestMetadata() { metadata = m } else { metadata?.presetNames[index] = "" }
             usage = nil
             if index == presetIndex { if let st = try? await session.requestState() { await applyState(st, presetLoad: true) } }
@@ -905,8 +906,9 @@ final class PedalStore {
         if opening, tempoScreen.phase == .opening { await withCheckedContinuation { tempoOpenWaiters.append($0) } }
         while let p = tempoPump { await p.value }
     }
-    /// A preset change: pending tempo writes belong to the old preset (no state read: the change reads it anyway).
-    private func abandonTempo() {
+    /// A load, also of the same preset: a tempo that waits or is being dragged belongs to the sound before it (no state read:
+    /// the load reads it anyway).
+    func abandonTempo() {
         if tempo23 { runTempo(tempoScreen.abandon(now: Date())) } else { dropTempoStep() }
         if let e = tempoEdit { live.edits.cancelled(e); tempoEdit = nil }
     }

@@ -123,6 +123,7 @@ extension PedalStore {
         case "discard":
             guard stillOn(sound) else { toast("The pedal went to another preset, so \(Self.notMoved)."); return false }
             guard let session else { return false }
+            abandonTempo()   // before the load: a step that is still waiting must not go out behind it
             let load = loads.began(expecting: current); defer { finishLoad(load) }
             do {
                 let st = try await session.selectPreset(index: current)

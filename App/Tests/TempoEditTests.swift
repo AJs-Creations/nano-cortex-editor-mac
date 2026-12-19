@@ -30,6 +30,38 @@ final class TempoEditTests: XCTestCase {
             }
         } } }
     }
+    /// A step or a tap still waiting when the sound is loaded again: a move with "Don't save", or the current preset emptied.
+    func testALoadOfTheSamePresetEndsAWaitingStep() async throws {
+        for firmware in ["2.2.1", "2.3.0"] { for how in ["a move", "a delete"] {
+            try await StoreRig.with(firmware: firmware) { rig in
+                let store = rig.store, own = store.presetTempo!, what = "\(firmware), \(how)", settle = 1.0
+                store.nudgeTempo(153, settle: settle); let begun = Date(); try await rig.until("it plays: \(what)") { await rig.pedal.state.liveTempo == 153 }
+                if how == "a move" {
+                    let moving = Task { await store.movePreset(from: 20, to: 22) }; try await rig.until("the question") { store.reorder.prompt != nil }; store.reorder.resolve("discard")
+                    let moved = await moving.value; XCTAssertTrue(moved, what)
+                } else { await rig.pedal.mutate { $0.tempo = own; $0.liveTempo = own }; let why = await store.deletePreset(index: store.presetIndex); XCTAssertNil(why, what) }
+                XCTAssertLessThan(Date().timeIntervalSince(begun), settle, "\(what): before the step's time is up"); let from = await rig.sent()
+                try await Task.sleep(for: .seconds(max(0, settle + 0.3 - Date().timeIntervalSince(begun)))); try await rig.settled()
+                let n = await stored(rig, since: from), now = await rig.pedal.state
+                XCTAssertEqual(n, 0, what); XCTAssertEqual(now.tempo, own, what); XCTAssertEqual(store.presetTempo, own, what)
+                store.setAmp(.gain, 77, commit: true); let r = await store.save(); XCTAssertTrue(r.ok, r.text); let saved = await rig.pedal.saved.tempo; XCTAssertEqual(saved, own, what)
+            }
+        } }
+    }
+    /// The screen is open and the first change of the drag has landed when another preset is loaded.
+    func testALoadEndsADragThatIsUnderWay() async throws {
+        for firmware in ["2.2.1", "2.3.0"] { for by in ["a footswitch", "the editor"] {
+            try await StoreRig.with(firmware: firmware) { rig in
+                let store = rig.store, next = 9, what = "\(firmware), \(by)", theirs = try await XCTUnwrapAsync(await rig.pedal.state.presetTempos[next]); XCTAssertNotEqual(theirs, 133)
+                store.dragTempo(133); try await rig.until("it has landed: \(what)") { await rig.pedal.state.liveTempo == 133 }; try await rig.settled()
+                if by == "the editor" { _ = store.switchPreset(next) } else { await rig.pedal.mutate { $0.tempo = theirs; $0.liveTempo = theirs }; await rig.footswitch(next) }
+                try await rig.until("preset 10: \(what)") { store.presetIndex == next && !store.loads.loading }; try await rig.settled()
+                XCTAssertEqual(store.presetTempo, theirs, "\(what), still held"); store.endTempoDrag(); try await rig.settled()
+                var now = await rig.pedal.state; XCTAssertEqual(store.presetTempo, theirs, what); XCTAssertEqual(now.tempo, theirs, what)
+                let why = refusal(await rig.call("set_tempo", ["bpm": 133])); now = await rig.pedal.state; XCTAssertEqual(why, "", what); XCTAssertEqual(now.tempo, 133, "\(what): what the assistant was told")
+            }
+        } }
+    }
     /// The pedal still names the stored tempo in a read of the same preset: that doesn't end a step.
     func testAReadOfTheSamePresetKeepsAStep() async throws {
         for firmware in ["2.2.1", "2.3.0"] { for (how, edit) in Self.begin.prefix(3) { for refresh in [false, true] {
