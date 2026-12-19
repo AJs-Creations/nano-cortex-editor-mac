@@ -365,7 +365,6 @@ struct Wordmark: View {
 struct Sidebar: View {
     @Environment(PedalStore.self) private var store
     @Binding var filter: String
-    @State private var renameTarget: Int? = nil
 
     private var rows: [Int] { PresetOrder.rows(names: (0..<max(64, store.presetNames.count)).map(store.presetName), filter: filter) }
 
@@ -390,7 +389,7 @@ struct Sidebar: View {
                                 .onTapGesture { store.selectPreset(i) }
                                 .contextMenu {
                                     Button(i == store.presetIndex ? "Current preset" : "Load") { store.selectPreset(i) }.disabled(i == store.presetIndex)
-                                    Button("Rename…") { if i == store.presetIndex { store.openRename() } else { renameTarget = i; store.selectPreset(i) } }.disabled(i != store.presetIndex && store.dirty)
+                                    Button("Rename…") { store.requestRename(i) }.disabled(i != store.presetIndex && store.dirty)
                                     Divider()
                                     Button(store.presetName(i) == "Empty" ? "Save current sound here…" : "Save current sound over this preset…") { store.openSaveAs(into: i) }.disabled(i == store.presetIndex)
                                     Divider()
@@ -407,7 +406,7 @@ struct Sidebar: View {
                         }
                     }.padding(.horizontal, 6).padding(.bottom, 10)
                 }
-                .onChange(of: store.presetIndex) { _, i in withAnimation { proxy.scrollTo(i, anchor: .center) }; if renameTarget == i { renameTarget = nil; store.openRename() } }
+                .onChange(of: store.presetIndex) { _, i in withAnimation { proxy.scrollTo(i, anchor: .center) }; store.presetShown(i) }
             }
             Rectangle().fill(Theme.line).frame(height: 1)
             FootswitchStrip()

@@ -83,7 +83,7 @@ final class PedalStore {
     var expressionPreset: Int?
     var expressionOpen = false             // the inspector shows the Expression pedal panel (EXP pill in the chain)
     var expressionError: String?
-    private var expressionQueued: (index: Int, set: ExpressionAssignments)?
+    var expressionQueued: (index: Int, set: ExpressionAssignments)?
     private var expressionWriting = false
     /// The Activity drawer. Only Developer tools open it (the dev remote's `/drawer` can force it for screenshots).
     var showLog = AppSettings.shared.showLogAtLaunch && AppSettings.shared.devTools
@@ -113,6 +113,8 @@ final class PedalStore {
     @ObservationIgnored var firstReads = 0
     /// Gets the demo pedal before anything is read from it (the tests).
     @ObservationIgnored var prepareDemoPedal: (@Sendable (FakePedal) async -> Void)?
+    /// "Rename…" on a preset that has to be loaded first: its name field opens once it is.
+    var renameAfterLoad: Int?
     var saveAsOpen = false                 // "Save as…" sheet (openSaveAs)
     var deleteTarget: Int? = nil           // "Delete preset N?" confirmation (openDelete)
     var renameRequested = false            // a menu asked for the rename sheet
@@ -140,7 +142,7 @@ final class PedalStore {
     var deviceError: String?
     var ledBrightness = 153                // 0–255 as the pedal stores it; the UI shows percent
     var usbVolumeDb = -6.0
-    private var devicePending: (Int, Float)?
+    var devicePending: (Int, Float)?
     private(set) var deviceWriting = false
     /// Capture info popover: which control it hangs off, and what the pedal answered.
     enum InfoAnchor: Equatable { case node, slot(Int) }
@@ -183,7 +185,11 @@ final class PedalStore {
     /// The fake pedal in demo mode (the dev remote simulates pedal-side actions on it).
     var demoPedal: FakePedal? { transport as? FakePedal }
     private var ble: BluetoothTransport?
-    private(set) var session: Session?
+    /// Every action goes through this. nil until the lists and the preset of this very connection have been read: until then the
+    /// editor is read-only and knows nothing, whatever the screen still shows of the last one (DECISIONS #57).
+    var session: Session? { firstRead.number == nil ? nil : rawSession }
+    /// The connection itself, for the first read, for questions that only read, and for its end. Nothing else uses it.
+    private(set) var rawSession: Session?
     private var eventTask: Task<Void, Never>?
 
     var connected: Bool { link == .connected }
@@ -301,9 +307,9 @@ final class PedalStore {
         endAgentDialogs(.failed(AgentBridge.bundledContract?.errors.notConnected ?? "The pedal disconnected."), pedalGone: true)
         flushSavedValues(); savedValues = nil   // demo mode's stay in memory for that session only
         enableReads.values.forEach { $0.cancel() }; enableReads = [:]
-        await session?.disconnect()
+        await rawSession?.disconnect()
         await transport?.disconnect()
-        session = nil; transport = nil
+        rawSession = nil; firstRead = .reading; transport = nil; renameAfterLoad = nil
         link = .off; firstRead = .reading; closePresetSheets()
         state = nil; metadata = nil; library = nil; dirty = false; loads.reset(); blocks = [:]; demo = false
         resetLive()
@@ -338,8 +344,8 @@ final class PedalStore {
         endAuditionsOnDisconnect()
         endAgentDialogs(.failed(AgentBridge.bundledContract?.errors.notConnected ?? "The pedal disconnected."), pedalGone: true)
         eventTask?.cancel()
-        await session?.linkLost()
-        session = nil
+        await rawSession?.linkLost()
+        rawSession = nil
         resetLive()   // timers and what the pedal reported belong to the lost session
         append("Link lost; waiting for the pedal to advertise again…")
     }
@@ -347,7 +353,7 @@ final class PedalStore {
     func startSession() async {
         guard let transport else { return }
         let s = Session(transport: transport, tap: recorder.tap)
-        session = s
+        rawSession = s
         resetTempoScreen()   // a new connection starts with the pedal's tempo screen closed
         eventTask?.cancel()
         eventTask = Task { [weak self] in for await e in s.events { await self?.handle(e) } }
@@ -429,7 +435,7 @@ final class PedalStore {
         }
         restoreHeld(held)
         reapplyExpression()
-        guard let session else { return true }
+        guard let session = rawSession else { return true }
         if presetLoad || st.presetIndex != expressionPreset { Task { await readExpression() } }
         // Parameters only come from the refresh replies; ask for them on a preset load and whenever a block's model changed.
         if st.cabOn, st.cabSlot > 0, !st.cabFromLibrary, cabChanged { cab.loaded = false; await session.refreshCab(slot: st.cabSlot) }
@@ -440,7 +446,9 @@ final class PedalStore {
     private func handle(_ e: SessionEvent) async {
         switch e {
         case .metadata(let m): metadata = m
-        case .state(let s): await applyState(s, presetLoad: false)
+        case .state(let s):
+            if case .failed = firstRead { return }   // without the lists it would pass for a synced pedal
+            await applyState(s, presetLoad: false)
         case .dirty(let d): applyDirtyReport(d)
         case .presetChangedOnDevice(let i, let slots): append("Preset changed on the pedal: \(i + 1)"); abandonTempo(); livePresetChangedOnDevice(); pedalChangedPreset(to: i); state?.footswitch = slots; endAuditionsAfterPedalPresetChange()
         case .library(let l): library = l
@@ -473,7 +481,8 @@ final class PedalStore {
 
     /// Switches presets; with unsaved edits it asks first (`pendingPreset` drives the prompt).
     func selectPreset(_ index: Int) {
-        guard session != nil, index != presetIndex || reorder.knowledge.unknown else { return }
+        if told(firstReadRefusal) { return }   // before the question: "unsaved" is the last connection's until then
+        guard index != presetIndex || reorder.knowledge.unknown else { return }
         if dirtyForPrompt { pendingPreset = index; return }
         switchPreset(index)
     }
@@ -481,11 +490,12 @@ final class PedalStore {
     /// select_preset and save_as wait for it).
     @discardableResult
     func switchPreset(_ index: Int) -> Task<Bool, Never>? {
-        guard let session else { return nil }
+        guard !told(firstReadRefusal), let session else { return nil }
+        let list = firstRead.number
         pendingPreset = nil
         abandonTempo()   // pending tempo writes belong to the old preset
         return Task {
-            guard await stopAnyAudition("the preset switch") else { return false }
+            guard await stopAnyAudition("the preset switch"), !told(firstReadRefusal(since: list)) else { return false }
             let load = loads.began(expecting: index); defer { finishLoad(load) }
             do { return await applyState(try await session.selectPreset(index: index), presetLoad: true) }
             catch { append("Preset change failed: \(error)"); return false }
@@ -501,7 +511,7 @@ final class PedalStore {
         Task {
             try? await Task.sleep(for: .seconds(seconds))
             for _ in 0..<5 {
-                guard loads.ended(load), session != nil else { return }
+                guard loads.ended(load), rawSession != nil else { return }
                 await refreshState()
                 guard loads.loading else { return }
                 try? await Task.sleep(for: .seconds(1))
@@ -554,8 +564,9 @@ final class PedalStore {
     /// True once the pedal reloaded the preset.
     @discardableResult
     func discardEdits() async -> Bool {
-        guard let session, state != nil, !refuseIfPresetUnknown() else { return false }
-        guard await stopAnyAudition("Discard") else { return false }
+        guard !told(firstReadRefusal), let session, state != nil, !refuseIfPresetUnknown() else { return false }
+        let list = firstRead.number
+        guard await stopAnyAudition("Discard"), !told(firstReadRefusal(since: list)) else { return false }
         abandonTempo()
         let index = presetIndex
         let load = loads.began(expecting: index); defer { finishLoad(load) }
@@ -567,7 +578,7 @@ final class PedalStore {
             return true
         } catch { append("Discard failed: \(error)"); return false }
     }
-    func saveAndSwitch(_ index: Int) { Task { if await save() { switchPreset(index) } else { pendingPreset = nil; toast("Save failed; staying on this preset.") } } }
+    func saveAndSwitch(_ index: Int) { if told(firstReadRefusal) { return }; Task { if await save() { switchPreset(index) } else { pendingPreset = nil; toast("Save failed; staying on this preset.") } } }
     func save() async -> Bool {
         if let why = await beginByTheList("Save") { toast(why); return false }   // its name comes from the list too
         guard let session, let st = state else { return false }
@@ -637,8 +648,8 @@ final class PedalStore {
     }
     /// Re-reads everything from the pedal (names and the current state), like the initial sync. Read-only.
     func refresh() {
-        guard let session else { return }
         if case .failed = firstRead { readFirstAgain(); return }
+        guard let session else { return }
         guard firstRead.number != nil else { return }   // it is being read for the first time
         toast("Reading presets and captures from the pedal")
         Task {
@@ -649,12 +660,12 @@ final class PedalStore {
     /// ⌘↑ / ⌘↓: the neighbouring preset (asks first when there are unsaved edits).
     func stepPreset(_ delta: Int) { guard state != nil else { return }; selectPreset(max(0, min(max(64, presetNames.count) - 1, presetIndex + delta))) }
 
-    func requestState() { guard session != nil else { return }; Task { await refreshState() } }
+    func requestState() { guard rawSession != nil else { return }; Task { await refreshState() } }
     /// Reads the current state and applies it (no preset load); returns when it has, false when no answer came or it
     /// could not be used.
     @discardableResult
     func refreshState(timeout: TimeInterval = 5) async -> Bool {
-        guard let session, let s = try? await session.requestState(timeout: timeout) else { return false }
+        guard let session = rawSession, let s = try? await session.requestState(timeout: timeout) else { return false }
         return await applyState(s, presetLoad: false)
     }
 
@@ -684,6 +695,7 @@ final class PedalStore {
     /// the preset too, which marks it edited; Save keeps it. On 2.3+ both go through the tempo screen (live: written,
     /// closed later; not live: written and closed at once).
     func setTempo(_ bpm: Double, live: Bool) {
+        guard firstReadRefusal == nil || mayEdit() else { return }
         if tempo23 { runTempo(live ? tempoScreen.live(bpm, now: Date()) : tempoScreen.commit(bpm, now: Date())); return }
         guard live || mayEdit() else { return }
         let v = Double(max(30, min(300, Int(bpm.rounded()))))
@@ -698,6 +710,7 @@ final class PedalStore {
     /// A step, a tap or a metronome change: live now, committed into the preset once it has settled for `settle` s
     /// (2.3+: the screen closes then).
     func nudgeTempo(_ bpm: Double, settle: Double = Tempo23.settleStep) {
+        guard firstReadRefusal == nil || mayEdit() else { return }
         if tempo23 { runTempo(tempoScreen.live(bpm, now: Date())); runTempo(tempoScreen.closeSoon(after: settle)); return }
         setTempo(bpm, live: true)
         guard session != nil else { return }
@@ -710,10 +723,12 @@ final class PedalStore {
     /// A drag on the Tempo label: live while it moves; at the end 2.2.1 commits at once and 2.3+ closes the screen
     /// after the step delay (Electron: tempoCommitSoon(COMMIT_STEP)).
     func dragTempo(_ bpm: Double) {
+        guard firstReadRefusal == nil || mayEdit() else { return }
         if tempo23 { tempoScreen.dragging = true }
         setTempo(bpm, live: true)
     }
     func endTempoDrag() {
+        guard firstReadRefusal == nil || mayEdit() else { return }
         if tempo23 { tempoScreen.dragging = false; runTempo(tempoScreen.closeSoon(after: Tempo23.settleStep)) }
         else if let v = presetTempo { setTempo(v, live: false) }
     }
@@ -736,11 +751,12 @@ final class PedalStore {
     var tempoRange: ClosedRange<Double> { tempo23 ? Tempo23.range : Tempo.range }
     /// The pedal's Global | Preset switch (Global: one tempo for all presets).
     var tempoIsGlobal: Bool { tempoScreen.global }
-    func setTempoMode(global: Bool) { guard tempo23 else { return }; runTempo(tempoScreen.setMode(global: global, now: Date())) }
+    func setTempoMode(global: Bool) { guard tempo23, mayEdit() else { return }; runTempo(tempoScreen.setMode(global: global, now: Date())) }
 
     /// A Pedal-tab control: the editor's copy changes and goes to the pedal whole. One click at a time: switching the
     /// pedal metronome on stops this computer's.
     func setPedalMetronome(_ m: PedalMetronome) {
+        guard firstReadRefusal == nil || mayEdit() else { return }
         let m = m.normalized, switchedOn = pedalMetronome.muted && !m.muted
         pedalMetronome = m
         if !demo { UserDefaults.standard.set(m.encoded, forKey: Self.pedalMetronomeKey) }
@@ -750,7 +766,7 @@ final class PedalStore {
     func togglePedalMetronome() { var m = pedalMetronome; m.muted.toggle(); setPedalMetronome(m) }
     /// The metronome window's Pedal tab shows (or not): while it does the screen stays open; leaving it closes.
     func setPedalTabShown(_ shown: Bool) {
-        guard tempo23 || !shown else { return }
+        guard tempo23 && session != nil || !shown else { return }
         runTempo(tempoScreen.setHeld(shown, now: Date()))
     }
 
@@ -823,7 +839,7 @@ final class PedalStore {
         metronome = metro
         metro.presetLinked = { [weak self] in self?.connected == true && self?.presetTempo != nil }
         metro.onTempoChanged = { [weak self, weak metro] v, commit in
-            guard let self, metro?.tempoFollowsPreset == true else { return }
+            guard let self, self.session != nil, metro?.tempoFollowsPreset == true else { return }
             if commit { self.nudgeTempo(Double(v), settle: Tempo23.settleMetronome) }
             else if self.tempo23 { self.runTempo(self.tempoScreen.live(Double(v), now: Date())); self.runTempo(self.tempoScreen.closeSoon(after: Tempo23.settleMetronome)) }   // a trainer step
             else { self.setTempo(Double(v), live: true) }
@@ -859,16 +875,16 @@ final class PedalStore {
         noteGesture("capture-volume", commit: commit); editWrite { await $0.setCaptureVolume(db: db) }
     }
     func setCapture(slot: Int) {
-        guard session != nil, mayEdit() else { return }
+        guard mayEdit() else { return }
         captureOn = true; captureSlot = slot; captureName = metadata?.captureNames[slot - 1] ?? ""
         editWrite { await $0.selectCapture(slot: slot) }
         Task { try? await Task.sleep(for: .milliseconds(300)); requestState() }
     }
     func toggleCapture() {
-        guard session != nil, mayEdit() else { return }
+        guard mayEdit() else { return }
         if captureOn { captureOn = false; editWrite { await $0.bypassCapture() } } else { setCapture(slot: captureSlot ?? 1) }
     }
-    func setGate(on: Bool) { guard session != nil, mayEdit() else { return }; gateOn = on; editWrite { await $0.setGate(on: on) } }
+    func setGate(on: Bool) { guard mayEdit() else { return }; gateOn = on; editWrite { await $0.setGate(on: on) } }
     func setGateReduction(_ pct: Int, commit: Bool) {
         guard mayEdit() else { return }
         gate = GateReduction(percent: pct)
@@ -879,7 +895,7 @@ final class PedalStore {
     /// On/off works for an unknown effect too (the enable write doesn't depend on the model); only known models get
     /// their parameters re-read.
     func setFX(_ slot: Slot, on: Bool) {
-        guard session != nil, mayEdit(), var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
+        guard mayEdit(), var b = blocks[slot], b.model != nil || b.unknownId != nil else { return }
         b.on = on; blocks[slot] = b
         noteBypassClick(slot, on: on)
         let known = b.model != nil
@@ -892,7 +908,7 @@ final class PedalStore {
     /// `readBack`: read its values once it is in (when the slot is on); an assistant's apply_tone reads them itself
     /// after its parameter and on/off writes (review #3).
     func setFXModel(_ slot: Slot, _ model: ModelDef?, readBack: Bool = true) {
-        guard session != nil, mayEdit(), var b = blocks[slot] else { return }
+        guard mayEdit(), var b = blocks[slot] else { return }
         if let model {
             b.choose(model, preset: presetIndex); blocks[slot] = b
             editWrite({ await $0.setFXModel(slot, model) }) { [self] in if readBack, b.on { readAfterEnable(slot) } }
@@ -961,18 +977,18 @@ final class PedalStore {
             try? await Task.sleep(for: .milliseconds(250))
             guard let self, !Task.isCancelled else { return }
             self.enableReads[slot] = nil
-            guard self.connected, let session = self.session, let b = self.blocks[slot], b.on, b.unknownId == nil, !(b.model?.params.isEmpty ?? true) else { return }
+            guard self.connected, let session = self.rawSession, let b = self.blocks[slot], b.on, b.unknownId == nil, !(b.model?.params.isEmpty ?? true) else { return }
             await session.readFXParams([slot])
         }
     }
 
     func selectCab(slot: Int) {   // 0 = bypass
-        guard session != nil, mayEdit() else { return }
+        guard mayEdit() else { return }
         cab.on = slot > 0; cab.slot = slot; cab.name = slot > 0 ? (metadata?.irNames[slot - 1] ?? "") : cab.name
         editWrite { await $0.selectCab(slot: slot) }
         Task { try? await Task.sleep(for: .milliseconds(300)); requestState() }
     }
-    func refreshCab() { guard let session, cab.slot > 0 else { return }; let slot = cab.slot; Task { await session.refreshCab(slot: slot) } }
+    func refreshCab() { guard let session = rawSession, cab.slot > 0 else { return }; let slot = cab.slot; Task { await session.refreshCab(slot: slot) } }
     func setCabLevel(_ db: Double, commit: Bool) { guard mayEdit() else { return }; cab.levelDb = db; editWrite { await $0.setCabLevel(db: db) } }
     func setCabHighPass(_ hz: Double, commit: Bool) { guard mayEdit() else { return }; cab.highPassHz = hz; editWrite { await $0.setCabHighPass(hz: hz) } }
     func setCabLowPass(_ hz: Double, commit: Bool) { guard mayEdit() else { return }; cab.lowPassHz = hz; editWrite { await $0.setCabLowPass(hz: hz) } }
@@ -981,7 +997,7 @@ final class PedalStore {
     /// can't be found, so nothing was sent.
     @discardableResult
     func changeCabMic(_ mic: String, position: Int) async -> Bool {
-        guard let session, mayEdit() else { return false }
+        guard mayEdit(), let session else { return false }
         let old = (cab.mic, cab.position), load = loads.load
         cab.mic = mic; cab.position = position
         live.edits.began()
@@ -1003,7 +1019,7 @@ final class PedalStore {
 
     /// Reads the current preset's assignments. A reply for a preset that is no longer current is dropped.
     func readExpression() async {
-        guard let session, let index = state?.presetIndex else { return }
+        guard let session = rawSession, let index = state?.presetIndex else { return }
         if expressionPreset != index { expression = nil; expressionPreset = index }
         do {
             let set = try await session.readExpression(index: index)
@@ -1020,7 +1036,7 @@ final class PedalStore {
     /// Replaces the whole set on the pedal (one type 62). While a write is in flight only the latest set waits,
     /// so dragging a heel/toe knob sends one 62 per round trip, never a backlog. Live; Save commits (unverified).
     func setExpression(_ set: ExpressionAssignments) {
-        guard session != nil, let index = state?.presetIndex else { return }
+        guard mayEdit(), let index = state?.presetIndex else { return }
         expression = set; expressionPreset = index
         expressionQueued = (index, set)
         guard !expressionWriting else { return }
@@ -1084,8 +1100,9 @@ final class PedalStore {
     /// True when the scan ran to the end (an assistant's get_slot_usage scan refuses otherwise).
     @discardableResult
     func scanSlotUsage() async -> Bool {
-        guard let session, state != nil, scanning == nil else { return false }
-        guard await stopAnyAudition("the scan"), let st = state else { return false }
+        guard !told(firstReadRefusal), let session, state != nil, scanning == nil else { return false }
+        let list = firstRead.number
+        guard await stopAnyAudition("the scan"), !told(firstReadRefusal(since: list)), let st = state else { return false }
         let origin = st.presetIndex
         var caps: [Int: [Int]] = [:], cabs: [Int: [Int]] = [:]
         scanning = 0
@@ -1108,7 +1125,7 @@ final class PedalStore {
     }
 
     func loadLibraryCapture(_ item: LibraryCapture, factory: Bool, into slot: Int) async -> Bool {
-        guard let session else { return false }
+        guard !told(firstReadRefusal), let session else { return false }
         do {
             let ok = try await session.loadLibraryCapture(slot: slot, factory: factory, index: item.index, name: item.name)
             if ok { metadata?.captureNames[slot - 1] = item.name; setCapture(slot: slot) }
@@ -1116,7 +1133,7 @@ final class PedalStore {
         } catch { append("Library load failed: \(error)"); return false }
     }
     func loadLibraryCab(_ item: LibraryItem, factory: Bool, into slot: Int) async -> Bool {
-        guard let session else { return false }
+        guard !told(firstReadRefusal), let session else { return false }
         do {
             let ok = try await session.loadLibraryCab(slot: slot, factory: factory, index: item.index, name: item.name)
             if ok { metadata?.irNames[slot - 1] = item.name; selectCab(slot: slot) }
@@ -1203,7 +1220,7 @@ final class PedalStore {
 
     /// Reads device info (46/47 + 91/92) and the global settings (65/66).
     func readDevice() async {
-        guard let session, !deviceReading else { if session == nil { deviceError = "Connect to the pedal to read its settings." }; return }
+        guard let session, !deviceReading else { if session == nil { deviceError = connected ? firstReadRefusal : "Connect to the pedal to read its settings." }; return }
         deviceReading = true; deviceError = nil
         defer { deviceReading = false }
         do { deviceInfo = try await session.readDeviceInfo() } catch { append("Device info failed: \(error)") }
@@ -1249,7 +1266,7 @@ final class PedalStore {
 
     /// "Info…" on a capture slot (1–25): asks the pedal (17 → 18) and opens the popover on `anchor`.
     func showCaptureInfo(slot: Int, anchor: InfoAnchor) {
-        guard let session else { return }
+        guard !told(firstReadRefusal), let session else { return }
         captureInfo = nil; captureInfoError = nil; captureInfoAnchor = anchor
         Task {
             do {
@@ -1261,7 +1278,7 @@ final class PedalStore {
     }
 
     func tuner(on: Bool, muted: Bool = false, reference: Float = 440) {
-        guard let session else { return }
+        guard !told(firstReadRefusal), let session else { return }
         tunerMonitoring(opening: on && !tunerOn, closing: !on && tunerOn)
         tunerOn = on; if !on { tunerReading = nil }
         Task { await session.tuner(on: on, baseFrequency: reference, muted: muted) }

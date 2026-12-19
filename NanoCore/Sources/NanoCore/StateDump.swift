@@ -92,6 +92,9 @@ public struct StateDump: Equatable, Sendable {
 
     public static let fxFields: [(key: String, field: Int)] = [("pre1", 48), ("pre2", 49), ("post1", 50), ("post2", 51), ("post3", 52)]
 
+    /// Whether `body` describes the loaded preset at all. Zeros are left out, so no number can tell: the firmware (24) and the on/off
+    /// bytes of the five effects (31) are in every state.
+    static func isState(_ body: [UInt8]) -> Bool { let f = ProtoFields.parse(body); return f.string(24)?.isEmpty == false && (f.first(31)?.bytes?.count ?? 0) >= 5 }
     public static func parse(_ body: [UInt8]) -> StateDump {
         let f = ProtoFields.parse(body)
         let v = { (n: Int) -> Int in Int(f.int(n) ?? 0) }

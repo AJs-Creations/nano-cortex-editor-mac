@@ -40,7 +40,7 @@ final class PresetListTests: XCTestCase {
     /// Shift-Command-S and Return while the editor says "Syncing…".
     func testNothingGoesByTheListWhileItIsRead() async throws {
         let s = store(), b = try bridge(s), connecting = Task { await s.connect(demo: true, demoReplyMs: 700) }
-        try await until("the demo pedal") { s.connected && s.session != nil }
+        try await until("the demo pedal") { s.connected && s.rawSession != nil }
         let pedal = try XCTUnwrap(s.demoPedal), before = await pedal.state
         await nothingGoes(s, b, pedal, "syncing", says: "still reading the presets")
         await connecting.value
@@ -99,7 +99,7 @@ final class PresetListTests: XCTestCase {
         _ = await s.ensureLibrary(); s.slotChooser = .init(kind: .cab, name: "x", factory: true, index: 0); let old = s.presetNames
         await s.sessionLost(); XCTAssertNil(s.library); XCTAssertNil(s.slotChooser)
         await pedal.mutate { $0.presetNames = (0..<64).map { "Other \($0 + 1)" }; $0.presetIndex = 20; $0.footswitch[.ia] = 33 }
-        await pedal.setReplyDelay(250); let back = Task { await s.startSession() }; try await until("the new session") { s.session != nil }
+        await pedal.setReplyDelay(250); let back = Task { await s.startSession() }; try await until("the new session") { s.rawSession != nil }
         let saved = await s.save(); XCTAssertFalse(saved)
         async let presets = b.call("list_presets", args: .object([:]), client: "test"), status = b.call("get_status", args: .object([:]), client: "test"), current = b.call("get_current_preset", args: .object([:]), client: "test")
         for (what, o) in [("list_presets", await presets), ("get_status", await status), ("get_current_preset", await current)] {
@@ -134,6 +134,108 @@ final class PresetListTests: XCTestCase {
             let sent = await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) }; XCTAssertTrue(Self.byTheList.isDisjoint(with: sent.filter { $0 != 29 }), "\(how): \(sent)")
             await s.disconnect()
         } }
+    }
+    /// Questions that only read, and the receipt for a preset change on the pedal (30); nothing else may go out before the first
+    /// read is complete.
+    private static let questions: Set<UInt32> = [1, 30, 60, 95, 137]
+    /// A short loss of the link: the screen keeps the last sound, clean, and an edit is made on the pedal meanwhile.
+    private func comesBackEdited(_ what: String, _ during: (PedalStore, FakePedal) async throws -> Void) async throws {
+        let s = store(); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal)
+        _ = await s.ensureLibrary(); while await s.session!.isBusy { try await Task.sleep(for: .milliseconds(3)) }
+        await s.sessionLost(); XCTAssertNotNil(s.state, "still shown"); XCTAssertFalse(s.dirty)
+        await pedal.mutate { $0.presetIndex = 20; $0.gateReduction = 77; $0.dirty = true }
+        await pedal.setReplyDelay(600); let from = await pedal.writes.count, back = Task { await s.startSession() }
+        try await until("the question") { await pedal.writes.count > from }
+        try await during(s, pedal)
+        let sent = await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) }; XCTAssertTrue(Self.questions.isSuperset(of: sent), "\(what) sent \(sent)")
+        XCTAssertNil(s.session, what); await back.value; await pedal.setReplyDelay(2)
+        while await s.session!.isBusy { try await Task.sleep(for: .milliseconds(3)) }
+        let after = await pedal.state; XCTAssertEqual(after.presetIndex, 20, what); XCTAssertEqual(after.gateReduction, 77, what); XCTAssertTrue(after.dirty, what)
+        XCTAssertEqual(s.presetIndex, 20, what); XCTAssertTrue(s.dirty, what)
+        // Now the usual question comes, and nothing goes out before its answer.
+        let quiet = await pedal.writes.count; s.selectPreset(4); XCTAssertEqual(s.pendingPreset, 4, what); XCTAssertNil(s.renameAfterLoad, what)
+        try await Task.sleep(for: .milliseconds(30)); let more = await pedal.writes.dropFirst(quiet).compactMap { Frame.type(of: $0) }; XCTAssertFalse(more.contains(29), what); await s.disconnect()
+    }
+    func testChoosingAPresetWaitsForTheFirstRead() async throws {
+        let ways: [(String, @MainActor (PedalStore) -> Void)] = [("a row", { $0.selectPreset(4) }), ("Rename on another row", { $0.requestRename(4) }), ("Next", { $0.stepPreset(1) }), ("Previous", { $0.stepPreset(-1) }),
+            ("a footswitch", { $0.selectPreset($0.footswitch![.iia]) }), ("the answer to a question", { $0.switchPreset(4) }), ("Save and switch", { $0.saveAndSwitch(4) })]
+        for (what, choose) in ways {
+            try await comesBackEdited(what) { s, _ in choose(s); try await Task.sleep(for: .milliseconds(60)); XCTAssertTrue(s.notice?.contains("still reading") == true, "\(what): \(s.notice ?? "silent")"); XCTAssertNil(s.pendingPreset, what) }
+        }
+    }
+    /// Everything that writes to the pedal, at once, on a screen that still shows the last sound.
+    func testTheEditorIsReadOnlyUntilTheFirstRead() async throws {
+        try await comesBackEdited("everything") { s, _ in
+            let shown = (s.amp, s.captureVolumeDb, s.gateOn, s.captureSlot, s.cab.slot, s.cab.levelDb, s.blocks[.pre1]?.on, s.presetTempo)
+            s.setAmp(.gain, 3, commit: true); s.setCaptureVolume(-9, commit: true); s.setCapture(slot: 7); s.toggleCapture()
+            s.setGate(on: !s.gateOn); s.setGateReduction(3, commit: true); s.setFX(.pre1, on: false); s.setFXModel(.pre2, Models.list(for: "pre2")[0]); s.setFXParam(.pre1, index: 0, value: 1, commit: true)
+            s.selectCab(slot: 4); s.setCabLevel(-9, commit: true); s.setCabHighPass(300, commit: true); s.setCabLowPass(3000, commit: true); let mic = await s.changeCabMic("Ribbon 121", position: 2); XCTAssertFalse(mic)
+            s.setTempo(99, live: false); s.setTempo(98, live: true); s.nudgeTempo(97); s.dragTempo(96); s.endTempoDrag(); s.tapTempo(); s.tapTempo()
+            s.setExpression(ExpressionAssignments()); s.clearExpression(); s.setMute(.outputs, true); s.setMute(.input, true); s.tuner(on: true); s.setDeviceSettings(brightness: 3, usbVolumeDb: -19)
+            let saved = await s.save(), discarded = await s.discardEdits(), scanned = await s.scanSlotUsage(); XCTAssertFalse(saved); XCTAssertFalse(discarded); XCTAssertFalse(scanned)
+            for why in [await s.saveAs(index: 30, name: "Too early"), await s.deletePreset(index: 3), await s.rename("Too early")] { XCTAssertNotNil(why) }
+            s.requestAssignment(.ia, index: 3); let assigned = await s.assignFootswitch(.ia, index: 3), moved = await s.movePreset(from: 3, to: 7); XCTAssertFalse(assigned); XCTAssertFalse(moved)
+            let capture = Library.parse(StateEncoder.library(.demo())).factoryCaptures[0]
+            let loaded = await s.loadLibraryCapture(capture, factory: true, into: 3), cab = await s.loadLibraryCab(Library.parse(StateEncoder.library(.demo())).factoryIRs[0], factory: true, into: 3); XCTAssertFalse(loaded); XCTAssertFalse(cab)
+            let ir = IRRef(factory: false, index: 0, name: "x"), plays = await s.startIRPreview(ir); XCTAssertFalse(plays); s.requestIRDelete(ir); await s.deleteLibraryIR(ir); XCTAssertNil(s.auditions.irDelete)
+            let live = await s.startCapturePreview(fetch: { XCTFail("fetched"); throw CancellationError() }); XCTAssertNotNil(live)
+            do { _ = try await s.uploadCapture(cns: [1], record: CaptureRecord(hash: "", name: "x", cloudUUID: "", authorId: "", authorName: "", description: "", deviceType: "", tags: [], gainType: 0, instrumentType: "")) { _, _ in }; XCTFail("sent") } catch {}
+            s.showCaptureInfo(slot: 3, anchor: .slot(3)); try await Task.sleep(for: .milliseconds(60))
+            XCTAssertEqual(s.amp, shown.0); XCTAssertEqual(s.captureVolumeDb, shown.1); XCTAssertEqual(s.gateOn, shown.2); XCTAssertEqual(s.captureSlot, shown.3); XCTAssertEqual(s.cab.slot, shown.4); XCTAssertEqual(s.cab.levelDb, shown.5)
+            XCTAssertEqual(s.blocks[.pre1]?.on, shown.6); XCTAssertEqual(s.presetTempo, shown.7, "nothing shows that did not happen")
+            XCTAssertFalse(s.tunerOn); XCTAssertNil(s.deviceSettings, "the last pedal's"); XCTAssertNil(s.expression)
+        }
+    }
+    /// A link lost while the other preset loads forgets the rename; so does another preset than the one asked for.
+    func testAPendingRenameEndsWithTheLink() async throws {
+        let s = store(); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal)
+        await pedal.setReplyDelay(300); s.requestRename(6); XCTAssertEqual(s.renameAfterLoad, 6); await s.sessionLost(); XCTAssertNil(s.renameAfterLoad)
+        await pedal.setReplyDelay(2); await s.startSession(); s.presetShown(6); XCTAssertFalse(s.renameRequested)
+        s.requestRename(8); try await until("preset 9") { s.presetIndex == 8 && !s.loads.loading }; s.presetShown(8); XCTAssertTrue(s.renameRequested); s.renameRequested = false
+        s.requestRename(9); s.presetShown(10); XCTAssertNil(s.renameAfterLoad); XCTAssertFalse(s.renameRequested); await s.disconnect()
+    }
+    /// The answer with the lists is lost, and a footswitch brings a fresh state: that is no first read. No tool tells anything of
+    /// the last connection, and none changes anything.
+    func testNoToolAnswersBeforeTheFirstRead() async throws {
+        let s = store(), b = try bridge(s); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal)
+        let old = s.presetNames.filter { $0.count > 4 } + (s.metadata?.captureNames ?? []).filter { $0.count > 4 }
+        _ = await b.call("list_library", args: ["kind": "capture"], client: "test"); await s.sessionLost()
+        await pedal.mutate { p in p.presetNames = (0..<64).map { "Other \($0 + 1)" }; p.captureNames = p.captureNames.indices.map { "New capture \($0)" } }
+        await pedal.setListAnswer { _ in nil }; let from = await pedal.writes.count, back = Task { await s.startSession() }; try await until("the question") { await pedal.writes.count > from }
+        await pedal.mutate { $0.presetIndex = 5 }; await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 5).build()); try await until("the fresh state") { s.presetIndex == 5 && !s.loads.loading }
+        let args: [String: JSONValue] = ["apply_tone": ["amp": ["gain": 5]], "set_amp": ["gain": 5], "set_effect": ["slot": "pre1", "on": false], "set_effect_param": ["slot": "pre1", "param": "Drive", "value": 1], "set_gate": ["on": false],
+            "set_cab_tone": ["high_pass_hz": 200], "use_capture_slot": ["slot": 3], "use_cab_slot": ["slot": 3], "set_tempo": ["bpm": 99], "select_preset": ["number": 9], "preview_cab": ["name": "x", "source": "factory"], "save_as": ["name": "From outside"], "rename": ["name": "From outside"],
+            "load_capture_into_slot": ["name": "x", "slot": 3, "source": "factory"], "load_cab_into_slot": ["name": "x", "slot": 3, "source": "factory"], "set_cab_mic": ["mic": "Ribbon 121", "position": 2], "assign_footswitch": ["footswitch": "IA", "preset": 4], "list_library": ["kind": "capture"],
+            "cloud_preview": ["product_id": "5d3e0c10-0d00-4a11-8c55-0000000000a5"], "cloud_send": ["product_id": "5d3e0c10-0d00-4a11-8c55-0000000000a5"]]
+        let tools = try XCTUnwrap(b.contract).tools.map(\.name).filter { !["cloud_search", "cloud_open"].contains($0) }; XCTAssertGreaterThan(tools.count, 25)
+        let calls = tools.map { tool in (tool, Task { await b.call(tool, args: args[tool] ?? [:], client: "test") }) }
+        for (tool, call) in calls {
+            switch await call.value {
+            case .success(let v):
+                XCTAssertEqual(tool, "get_status", "answered"); let text = String(decoding: try JSONEncoder().encode(v), as: UTF8.self)
+                for name in old { XCTAssertFalse(text.contains("\"\(name)\""), "\(tool) tells \(name)") }
+            case .failure(let r): XCTAssertTrue(r.message.contains("still reading"), "\(tool): \(r.message)")
+            }
+        }
+        XCTAssertFalse(s.saveAsOpen); XCTAssertNil(s.agentPrompt); let sent = await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) }; XCTAssertTrue(Self.questions.isSuperset(of: sent), "\(sent)")
+        await pedal.setListAnswer(nil); await back.value; s.refresh(); try await until("the lists") { s.firstRead.number != nil }
+        guard case .success(let now) = await b.call("get_current_preset", args: [:], client: "test") else { return XCTFail("no answer") }; XCTAssertEqual(now["name"], "Other 6"); await s.disconnect()
+    }
+    /// The read answer waits for something, and the link goes and comes back meanwhile.
+    func testAnAnswerBegunOnTheLastConnectionIsNotGiven() async throws {
+        let s = store(), b = try bridge(s); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal)
+        await pedal.setReplyDelay(400); let from = await pedal.writes.count, asking = Task { await b.call("list_library", args: ["kind": "capture"], client: "test") }
+        try await until("the question") { await pedal.writes.dropFirst(from).contains { Frame.type(of: $0) == 76 } }
+        await s.sessionLost(); await pedal.mutate { p in p.captureNames = p.captureNames.map { "New " + $0 } }; await pedal.setReplyDelay(2); await s.startSession()
+        guard case .failure = await asking.value else { return XCTFail("answered") }; await s.disconnect()
+    }
+    /// All the lists and no state: zeros would pass for preset 1.
+    func testListsWithoutAStateAreNoFirstRead() async throws {
+        let s = store(); s.prepareDemoPedal = { p in await p.mutate { $0.presetIndex = 20 }
+            await p.setListAnswer { body in let f = ProtoFields.parse(body); var w = ProtoWriter(); for n in [17, 18, 19] { for x in f[n] { w = w.bytes(n, x.bytes ?? []) } }; return w.build() } }
+        await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal); guard case .failed = s.firstRead else { return XCTFail("\(s.firstRead)") }
+        let saved = await s.save(), from = await pedal.writes.filter { Frame.type(of: $0) == 3 }.count; XCTAssertFalse(saved); XCTAssertEqual(from, 0)
+        await pedal.setListAnswer(nil); s.readFirstAgain(); try await until("the first read") { s.firstRead.number != nil }; XCTAssertEqual(s.presetIndex, 20); await s.disconnect()
     }
     func testAnAssistantsDialogOpensOnlyWithTheList() async throws {
         let rig = try await StoreRig(), saving = Task { await rig.call("save_as", ["name": "From outside", "number": 40]) }
