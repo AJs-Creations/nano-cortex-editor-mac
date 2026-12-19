@@ -17,6 +17,8 @@ public enum TransportError: Error, Sendable { case notConnected, timeout(String)
     case notSent(String)
     /// The same, because the pedal went to another preset than the one it was meant for.
     case presetChanged
+    /// The pedal answered, but not about the preset that was asked for: the answer names another one, or none (DECISIONS #60).
+    case otherAnswer
 }
 
 /// Fan-out of notification packets to any number of per-session streams.

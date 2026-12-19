@@ -80,14 +80,17 @@ extension PedalStore {
         let load = shiftBegins()
         var reply: PresetMove.Reply?, gone: String?
         do { reply = try await session.movePreset(from: from, to: to) } catch { append("Preset reorder: \(error)"); gone = toldLinkLost(session, "the move of preset \(from + 1) to position \(to + 1)") }
-        let ackOk = reply?.confirms(from: from, to: to) == true
-        append("Preset reorder \(ackOk ? "acknowledged" : "NOT confirmed"): type 144 " + (reply.map { "source=\($0.from) destination=\($0.to) status=\($0.status)" } ?? "no reply"))
+        var ackOk = reply?.confirms(from: from, to: to) == true
+        func said(_ i: Int?) -> String { i.map(String.init) ?? "none" }
+        append("Preset reorder \(ackOk ? "acknowledged" : "NOT confirmed"): type 144 " + (reply.map { "source=\(said($0.from)) destination=\(said($0.to)) status=\($0.status)" } ?? "no reply"))
         // Read back whatever happened, confirmed or not: the pedal's order and its current preset are the truth.
         let listed = await readTheList(), read = await shiftEnds(load)
         reorder.awaitingMove = false
         append("Preset reorder read-back: list=\(listed), state=\(read)")
+        let expected = PresetOrder.apply(before, from: from, to: to)
+        // An answer without a position decides nothing: the order shows the move, or it is not confirmed (DECISIONS #60).
+        if listed, reply?.isOpen(from: from, to: to) == true, self.session === session { ackOk = presetNames == expected && expected != before }
         if listed, ackOk {
-            let expected = PresetOrder.apply(before, from: from, to: to)
             append(presetNames == expected ? "Preset order read back as an insertion of \(from + 1) at \(to + 1)" : "Preset order read back differs from an insertion of \(from + 1) at \(to + 1)")
         }
         reorder.last.merge(["ack": ackOk, "listed": listed, "read": read]) { $1 }

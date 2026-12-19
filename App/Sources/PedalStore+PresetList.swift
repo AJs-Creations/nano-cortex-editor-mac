@@ -134,6 +134,13 @@ extension PedalStore {
             }
         }
     }
+    /// The name the pedal has stored there, by its own list; nil for a free preset, whatever label that has on screen.
+    func storedName(_ i: Int) -> String? {
+        guard positions == .known, let m = metadata, m.presetNames.indices.contains(i), !m.emptyPresets.contains(i) else { return nil }
+        return m.presetNames[i]
+    }
+    /// After an answer that decides nothing (DECISIONS #60): whether the list, asked for now on the same connection, shows `what`.
+    func listShows(_ s: Session, _ what: () -> Bool) async -> Bool { await readTheList() && session === s && what() }
     /// A moment for a change that is on its way, so that a click right after it is not lost.
     func changeEnds(within seconds: Double = 2) async {
         let end = Date() + seconds
@@ -235,6 +242,7 @@ extension PedalStore {
         case .notConnected?: "The connection was lost."
         case .notSent?, .presetChanged?: "The question did not reach it."
         case .refused(let what)?: "Its answer could not be used: \(what)."
+        case .otherAnswer?: "Its answer was not about this preset."
         case nil: "\(e)"
         }
     }

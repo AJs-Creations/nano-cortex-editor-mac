@@ -559,6 +559,15 @@ public actor Session {
         }
     }
 
+    /// The state as it is after everything that went out before. Answers carry no number, so one question more than may still be
+    /// answered: the last answer is to one asked from here on.
+    public func stateFromNow() async throws -> StateDump {
+        let old = statesAsked.count
+        var now = try await requestState()
+        for _ in 0..<old { now = try await requestState() }
+        return now
+    }
+
     public func selectPreset(index: Int) async throws -> StateDump {
         cancelFXParamReads()   // a read for the old preset must not land on the new one
         presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
@@ -581,24 +590,25 @@ public actor Session {
         return now
     }
     /// True once the pedal has confirmed this very save, false when it refused. Throws `notSent` when it never went out (also
-    /// when the pedal changed the preset meanwhile); after any other error the pedal may have saved it.
+    /// when the pedal changed the preset meanwhile); after any other error the pedal may have saved it. Delete and rename do the same.
     public func save(index: Int, name: String) async throws -> Bool {
-        let f = ProtoFields.parse(try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4))
-        guard (f.int(3) ?? 0) == UInt64(index) else { throw TransportError.refused("the pedal confirmed another preset") }
+        try Self.said(try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4), about: index)
+    }
+    /// `{3: preset, 4: status}`. The preset has to be in it: a left-out one is not preset 1's (DECISIONS #60).
+    private static func said(_ body: [UInt8], about index: Int) throws -> Bool {
+        let f = ProtoFields.parse(body)
+        guard f.int(3) == UInt64(index) else { throw TransportError.otherAnswer }
         return f.int(4) == 1
     }
     /// Empties a preset slot on the pedal. Only ever from an explicit, confirmed user action.
     public func deletePreset(index: Int) async throws -> Bool {
-        let reply = try await request(Writes.deletePreset(index: index), label: "Delete preset \(index + 1)", expecting: 51, timeout: 10)
-        let f = ProtoFields.parse(reply)
-        return f.int(4) == 1
+        try Self.said(try await request(Writes.deletePreset(index: index), label: "Delete preset \(index + 1)", expecting: 51, timeout: 10), about: index)
     }
     /// Re-reads the names (presets, captures, IRs) without touching the current preset.
     public func requestMetadata(timeout: TimeInterval = 10) async throws -> Metadata { try await askForLists(timeout: timeout).0 }
 
     public func rename(index: Int, name: String) async throws -> Bool {
-        let reply = try await request(Messages.renamePreset(index: index, name: name), label: "Rename preset \(index + 1) to \"\(name)\"", expecting: 112)
-        return ProtoFields.parse(reply).int(4) == 1
+        try Self.said(try await request(Messages.renamePreset(index: index, name: name), label: "Rename preset \(index + 1) to \"\(name)\"", expecting: 112), about: index)
     }
 
     @discardableResult public func setAmp(_ knob: AmpKnob, _ value: Int) async -> Bool { await send(Writes.amp(knob, value), key: "amp:\(knob.rawValue)", label: "Amp \(knob.rawValue) = \(value)") }

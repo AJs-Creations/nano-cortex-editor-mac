@@ -500,7 +500,12 @@ one move; the editors ignore 115 while a move is outstanding and take the dirty 
 Observed moves: 5 → 3 and 36 → 6. How footswitch assignments and the current preset follow a move is read from the pedal
 afterwards, not assumed (the demo pedal moves both with their presets). A failed or unconfirmed move ends with the order
 read from the pedal; from the 143 until a state asked for after it has been read, the Mac editor takes the number of the
-current preset and the assignments for unknown, and Save, Save as, Discard and Rename stay off. A left-out 144 field reads 0 in both editors.
+current preset and the assignments for unknown, and Save, Save as, Discard and Rename stay off.
+
+**Answers to a save (4), rename (112), delete (51) and move (144)** count only when they name the preset that was asked for. The
+pedal leaves zeros out of its state, so it may leave out the position of preset 1 here too; no recording shows it (those there are
+name positions 61 to 63, and 4 → 2 and 35 → 5 for moves). An answer that names no preset therefore decides nothing, and neither does
+one that names another. The Mac editor then reads the list again and, after a plain save, the state too (DECISIONS #60).
 
 ## 15. Cloud IRs, auditions and deleting an IR (the Electron edition's INVESTIGATION §6a and §12, from its PR #14)
 
