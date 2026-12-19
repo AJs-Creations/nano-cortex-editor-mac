@@ -136,6 +136,8 @@ public struct TempoScreen: Sendable {
     private var closing = 0, closedAt: Int?, openSeen = false
     /// A close the pedal never got: it goes out once a state says that the screen is still open.
     private var closeOwed = false
+    /// The opening was not answered in time. Its answer may still come and names this tempo, the one the pedal had before: no news.
+    private var lateAnswer: Double?
     /// What the pedal has (from its dump, its answer, our last write).
     public private(set) var pedalBpm: Double?
     public private(set) var pedalGlobal = false
@@ -278,8 +280,9 @@ public struct TempoScreen: Sendable {
             opened(why: nil, now: now, &a)
             return (false, a)
         }
-        if busy(now: now) { return (false, []) }   // an echo of our own writes
         let v = Tempo23.clamp(bpm)
+        if v == lateAnswer { lateAnswer = nil; return (false, []) }
+        if busy(now: now) { return (false, []) }   // an echo of our own writes
         pedalBpm = v
         guard v != tempo else { return (false, []) }
         tempo = v
@@ -339,7 +342,7 @@ public struct TempoScreen: Sendable {
     }
     private mutating func open(_ a: inout [Action]) {
         let bpm = (pedalBpm ?? 0) > 0 ? pedalBpm! : ((tempo ?? 0) > 0 ? tempo! : Tempo.defaultBPM)
-        phase = .opening; closeWhenOpen = false; closeOwed = false
+        phase = .opening; closeWhenOpen = false; closeOwed = false; lateAnswer = nil
         a.append(.write(Writes.tempoScreen(bpm: bpm, global: pedalGlobal, metronome: metronome),
                         label: Self.openLabel + " (\(Tempo23.format(bpm)) BPM, \(pedalGlobal ? "global" : "preset"), \(metronome.summary))"))
         start(.open, Tempo23.openWait, &a)
@@ -348,7 +351,7 @@ public struct TempoScreen: Sendable {
         guard phase == .opening else { return }
         cancel(.open, &a)
         phase = .open
-        if let why { a.append(.log("Tempo screen: \(why), writing anyway")) }
+        if let why { lateAnswer = pedalBpm; a.append(.log("Tempo screen: \(why), writing anyway")) }
         if closeWhenOpen { closeWhenOpen = false; close(now: now, reread: true, &a) } else { pump(now: now, &a) }
         a.append(.opened)
     }

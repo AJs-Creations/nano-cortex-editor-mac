@@ -255,11 +255,12 @@ final class LiveReportsTests: XCTestCase {
         _ = try await session.connect()
         let idle = await session.isBusy
         XCTAssertFalse(idle)
+        await pedal.holdStates(true); let before = await pedal.writes.count
         async let st = session.requestState()
-        try await Task.sleep(for: .milliseconds(50))
+        while await pedal.writes.count == before { try await Task.sleep(for: .milliseconds(2)) }
         let busy = await session.isBusy
         XCTAssertTrue(busy)
-        _ = try await st
+        await pedal.holdStates(false); _ = try await st
         let after = await session.isBusy
         XCTAssertFalse(after)
     }

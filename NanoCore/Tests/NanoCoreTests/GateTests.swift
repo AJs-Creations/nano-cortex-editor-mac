@@ -114,17 +114,31 @@ final class PresetChangeQueueTests: XCTestCase {
     }
     private func slow(_ pedal: FakePedal, _ ms: UInt64) async { var h = FakePedal.Hooks(); h.writeDelayMs = ms; await pedal.setHooks(h) }
 
+    /// State questions that have reached the pedal.
+    private func asked(_ pedal: FakePedal) async -> Int { await pedal.writes.filter { $0 == Writes.stateRequest }.count }
+    private func held(_ pedal: FakePedal) async -> HeldWrite { let w = HeldWrite(); await pedal.setWriteGate { if $0 == Writes.stateRequest { await w.pass() } }; return w }
+    private func wait(_ what: String, _ ok: () async -> Bool) async throws {
+        let end = Date() + 4; while !(await ok()) { guard Date() < end else { XCTFail("never came: \(what)"); return }; try await Task.sleep(for: .milliseconds(2)) }
+    }
+    private actor Seen { private(set) var yes = false; func mark() { yes = true } }
+    /// The pedal reports that an effect was switched there, and the session has heard it.
+    private func switchedThere(_ pedal: FakePedal, _ session: Session, _ slot: Slot, on: Bool) async throws {
+        let seen = Seen(), listening = Task { for await e in session.events { if case .live(.fxEnabled(slot, _)) = e { await seen.mark(); return } } }
+        await pedal.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, slot.enableSlot).int(4, on ? 0 : 1).build())
+        try await wait("the report about \(slot)") { await seen.yes }; listening.cancel()
+    }
     /// An answer to an earlier question is on its way while a later one still waits in the queue: each gets its own.
     func testAnAnswerGoesToTheQuestionItAnswers() async throws {
         let (pedal, session) = try await connected()
         await pedal.mutate { $0.amp[.gain] = 10 }
-        await pedal.setReplyDelay(200)
+        await pedal.holdStates(true); let before = await asked(pedal)
         async let first = session.requestState()
-        while await pedal.writes.last != Writes.stateRequest { await Task.yield() }
-        await slow(pedal, 300)
+        try await wait("the first question") { await asked(pedal) > before }
+        let write = await held(pedal)
         async let second = session.requestState()
-        let a = try await first
-        await pedal.mutate { $0.amp[.gain] = 20 }
+        try await wait("the second, on its way") { await write.arrived }
+        await pedal.holdStates(false); let a = try await first
+        await pedal.mutate { $0.amp[.gain] = 20 }; await write.open()
         let b = try await second
         XCTAssertEqual(a.gain, 10); XCTAssertEqual(b.gain, 20, "read after the change, not the answer from before it")
     }
@@ -133,13 +147,14 @@ final class PresetChangeQueueTests: XCTestCase {
         let (pedal, session) = try await connected()
         let events = Task { () -> Int? in for await e in session.events { if case .state(let s) = e { return s.gain } }; return nil }
         await pedal.mutate { $0.amp[.gain] = 10; $0.presetIndex = 5 }
-        await pedal.setReplyDelay(200)
+        await pedal.holdStates(true); let before = await asked(pedal)
         await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, 5).build())
-        while await pedal.writes.last != Writes.stateRequest { try await Task.sleep(for: .milliseconds(2)) }
-        await slow(pedal, 300)
+        try await wait("the session's question") { await asked(pedal) > before }
+        let write = await held(pedal)
         async let later = session.requestState()
-        let own = await events.value
-        await pedal.mutate { $0.amp[.gain] = 20 }
+        try await wait("the later one, on its way") { await write.arrived }
+        await pedal.holdStates(false); let own = await events.value
+        await pedal.mutate { $0.amp[.gain] = 20 }; await write.open()
         let b = try await later
         XCTAssertEqual(own, 10); XCTAssertEqual(b.gain, 20)
     }
@@ -217,11 +232,11 @@ final class PresetChangeQueueTests: XCTestCase {
         XCTAssertEqual(late.reads, 0)
     }
     func testAnEffectSwitchedOffIsNotRead() async throws {
-        let here = try await waitingRead { _, session in Task { await session.setFX(.pre1, on: false) }; try await Task.sleep(for: .milliseconds(50)) }
+        let here = try await waitingRead { _, session in Task { await session.setFX(.pre1, on: false) }; try await self.wait("the switch, queued") { await session.waiting.contains { $0.hasSuffix("OFF") } } }
         XCTAssertEqual(here.ofEffectsThatWereOff, 0); XCTAssertEqual(here.reads, 0)
-        let onThePedal = try await waitingRead { pedal, _ in
+        let onThePedal = try await waitingRead { pedal, session in
             await pedal.mutate { $0.fxOn[.pre1] = false }
-            await pedal.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, Slot.pre1.enableSlot).int(4, 1).build()); try await Task.sleep(for: .milliseconds(50))
+            try await self.switchedThere(pedal, session, .pre1, on: false)
         }
         XCTAssertEqual(onThePedal.ofEffectsThatWereOff, 0); XCTAssertEqual(onThePedal.reads, 0)
     }
@@ -332,11 +347,11 @@ final class PresetChangeQueueTests: XCTestCase {
             func asked() async -> Int { await pedal.writes.filter { $0 == Writes.stateRequest }.count }
             func quiet() async throws { while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) } }
             if extra {
-                await pedal.setReplyDelay(150)
-                async let one = session.requestState(); try await Task.sleep(for: .milliseconds(40)); async let two = session.requestState()
-                while await asked() < 2 { try await Task.sleep(for: .milliseconds(2)) }
-                await pedal.setReplyDelay(plain); _ = try await (one, two)
-                while await asked() < 3 { try await Task.sleep(for: .milliseconds(2)) }
+                await pedal.setReplyDelay(150); await pedal.holdStates(true)   // both asked before either is answered
+                async let one = session.requestState(); async let two = session.requestState()
+                try await wait("both questions") { await asked() >= 2 }
+                await pedal.holdStates(false); await pedal.setReplyDelay(plain); _ = try await (one, two)
+                try await wait("the extra question") { await asked() >= 3 }
             }
             await pedal.setReplyDelay(full)
             async let refresh = session.readAll()
@@ -429,7 +444,7 @@ final class PresetChangeQueueTests: XCTestCase {
             var n = await reads(pedal), bad = await pedal.bypassedReads; XCTAssertEqual(n, 1); XCTAssertEqual(bad, 0)
             var h = FakePedal.Hooks(); h.stallCabReads = true; h.silentAssignment = silent; await pedal.setHooks(h); await pedal.setReplyDelay(150)
             await session.refreshCab(slot: 1)
-            let assigning = Task { try? await session.assignFootswitch(slot: .iib, presetIndex: 12) }; try await Task.sleep(for: .milliseconds(30))
+            let assigning = Task { try? await session.assignFootswitch(slot: .iib, presetIndex: 12) }; try await wait("the assignment, queued") { await !session.waiting.isEmpty }
             await session.readFXParams([.pre2])   // waits behind the assignment
             h.stallCabReads = false; await pedal.setHooks(h)
             let end = Date() + 3; while await pedal.state.footswitch[.iib] != 12, Date() < end { try await Task.sleep(for: .milliseconds(2)) }
@@ -458,7 +473,7 @@ final class PresetChangeQueueTests: XCTestCase {
     }
     /// An answer that never comes: effect values stay unread, and the session says so, once; also when they are read again.
     func testALostAnswerIsTold() async throws {
-        let pedal = FakePedal(), session = Session(transport: pedal, doubtPatience: .milliseconds(150))
+        let pedal = FakePedal(), session = Session(transport: pedal, doubtPatience: .milliseconds(1500))
         let told = Told(), listening = Task { for await e in session.events { if case .effectReadsStopped(let s) = e { await told.add(s) } } }
         _ = try await session.connect(); var h = FakePedal.Hooks(); h.dropStateReads = true; await pedal.setHooks(h)
         do { _ = try await session.requestState(timeout: 0.05); XCTFail("answered") } catch {}
@@ -505,7 +520,7 @@ final class PresetChangeQueueTests: XCTestCase {
         await session.setFX(.pre2, on: true); _ = try await state
         try await read(.pre2, 1, "switched on here")
         await pedal.mutate { $0.fxOn[.post1] = true }
-        await pedal.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, Slot.post1.enableSlot).int(4, 0).build()); try await Task.sleep(for: .milliseconds(50))
+        try await switchedThere(pedal, session, .post1, on: true)
         try await read(.post1, 1, "switched on on the pedal")
         _ = try await session.selectPreset(index: 5); try await read(.pre1, 2, "after a preset change here")
         await pedal.mutate { $0.presetIndex = 7 }

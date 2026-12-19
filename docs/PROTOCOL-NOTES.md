@@ -319,6 +319,8 @@ opens it again first; open: the next write needs no open), with an Activity line
 closed / open"). One exception: an "open" in a state that was asked for before the editor's last close was done may be older
 than that close, so it isn't believed; the state is asked for again, and that answer counts.
 
+An answer to the open frame that comes after the 300 ms names the tempo the pedal had before. It isn't a change made on the pedal.
+
 Known limit: a footswitch can have loaded another preset before its report (29) reaches the editor. A tempo that is on its way at
 that moment lands in the new preset and marks it edited. Nothing the editor knows at that time tells it.
 

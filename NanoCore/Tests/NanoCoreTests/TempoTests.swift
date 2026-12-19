@@ -345,6 +345,17 @@ final class Tempo23Tests: XCTestCase {
         // No frame with field 3 = 1 ever leaves out fields 7–11.
         for w in writes(a) where w != close { XCTAssertTrue(w.hasPrefix("1C C0 18 01")) }
     }
+    /// The answer to the opening comes after the editor has gone on without it. It names the tempo from before: that isn't a change on the pedal.
+    func testALateAnswerToTheOpeningIsNoNews() {
+        for closed in [false, true] {
+            var s = screen(100); _ = s.live(130, now: t0); _ = s.fired(.open, now: at(0.3)); XCTAssertEqual(s.phase, .open)
+            if closed { _ = s.close(now: at(0.3)) }
+            let late = s.report(bpm: 100, now: at(2)); XCTAssertFalse(late.changed, "\(closed)"); XCTAssertEqual(s.tempo, 130, "\(closed)")
+            let turned = s.report(bpm: 100, now: at(3)); XCTAssertTrue(turned.changed, "once only: now it was changed there, \(closed)"); XCTAssertEqual(s.tempo, 100)
+        }
+        var s = screen(100); _ = s.live(130, now: t0); _ = s.fired(.open, now: at(0.3)); _ = s.close(now: at(0.3))
+        XCTAssertTrue(s.report(bpm: 87, now: at(2)).changed, "another tempo is news")
+    }
     private func closes(_ a: [TempoScreen.Action]) -> Bool { a.contains { if case .write(Writes.tempoScreenClose, _) = $0 { true } else { false } } }
     /// A tempo was set when another preset was loaded: the editor closes the screen. `answered`: the pedal had answered the opening already.
     private func loaded(answered: Bool) -> TempoScreen {
