@@ -60,6 +60,8 @@ this off in Settings → [Advanced](#advanced).
    Privacy & Security → Bluetooth**.
 
 Syncing takes about two seconds: the preset names, the capture and cab slots and the current preset.
+If it fails, the card says why; **Try again** reads the pedal once more. Until it has been read, nothing can be saved,
+renamed, deleted, moved or assigned.
 
 If connecting doesn't get anywhere, the card says why while it keeps trying: Bluetooth is off, the app isn't allowed
 to use Bluetooth, or no pedal has turned up after about 20 seconds. **Troubleshooting** under the message opens
@@ -219,6 +221,7 @@ The **Amp** section has Gain, Bass, Mid, Treble, Level and **Capture volume** (d
 lists the 25 capture slots, named **1A–5E** (bank and position). Click a slot to use it in this preset. A small
 number on a slot tells how many presets use it, after a scan: **Usage…** switches through every preset to find out
 (save or discard your edits first) and lists which presets each slot feeds and which slots are free.
+A scan that stops early shows nothing, because a preset it missed may use any slot.
 
 **Load from library…** opens the pedal's library, factory captures and your own:
 

@@ -88,6 +88,12 @@ needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
 
+### 2026-12-18 — No Save as before the presets were read (older problems, presets, first part)
+**Did:** everything that goes by the preset list asks `presetListRefusal`, when it opens and right before its message goes out;
+a first sync that failed can be repeated. The app unit tests compile `App/Sources` and run the store against the fake pedal.
+**Found:** Save as was open to the keyboard during the first sync, also in the released versions.
+**Decisions:** #57. **Next:** which presets count as empty.
+
 ### 2026-12-18 — Gate values outside the known range (row 45)
 **Did:** `GateReduction` in NanoCore keeps state field 53 as the pedal sent it; percent only for raw 108–208. The store,
 the chain, the knob, the inspector note, the dev remote and the assistants' replies use it. The demo pedal keeps raw

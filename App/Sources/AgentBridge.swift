@@ -96,9 +96,9 @@ final class AgentBridge {
     let contract: MCPContract?
     weak var server: AgentServer?
 
-    init(store: PedalStore, cloud: CloudController) {
+    init(store: PedalStore, cloud: CloudController, contract: MCPContract? = AgentBridge.bundledContract) {
         self.store = store; self.cloud = cloud
-        contract = Self.bundledContract
+        self.contract = contract
     }
 
     /// How long an assistant's dialog waits for the user (PROTOCOL.md §4: 9 minutes; the helper gives up at 10). Debug
@@ -135,10 +135,13 @@ final class AgentBridge {
             guard let tool = contract.tool(name) else { throw MCPRefusal("Unknown tool: \(name).") }
             if let why = MCPValidator.validate(args, schema: tool.schema) { throw MCPRefusal(why) }
             let a = args.objectValue ?? [:]
-            let load = store.loads.load
+            let load = store.loads.load, pedal = MCPRules.needsPedal(name)
+            // Nothing is told or done before this connection's first read is complete: what is still shown is the last one's.
+            if pedal { try await firstRead() }
+            let list = store.firstRead.number
             let acts = tool.kind == .live || tool.kind == .confirm || (name == "get_slot_usage" && a["scan"]?.boolValue == true)
             let needsPreset = acts || name == "get_current_preset" || name == "cloud_preview"
-            if MCPRules.needsPedal(name), !store.connected || (store.state == nil && !needsPreset) { throw MCPRefusal(contract.errors.notConnected) }
+            if pedal, !store.connected || (store.state == nil && !needsPreset) { throw MCPRefusal(contract.errors.notConnected) }
             if acts, await userBusy() { throw MCPRefusal(contract.errors.busy) }
             if needsPreset { try await presetRead(acts ? load : nil) }
             let edits = Self.presetEdits.contains(name), before = edits ? await losses() : .init()
@@ -151,6 +154,7 @@ final class AgentBridge {
             }
             let (result, summary) = try await Session.$forAssistant.withValue(true) { try await run(name, a, client: client, tool: tool, load: load) }
             if edits { try await allSent(since: before, load) }
+            if pedal, tool.kind == .read, let why = store.firstReadRefusal(since: list) { throw MCPRefusal(why) }   // it waited for something
             store.append("Assistant: \(summary)")
             outcome = .success(result)
         } catch let r as MCPRefusal {
@@ -168,6 +172,11 @@ final class AgentBridge {
     static let presetEdits: Set<String> = ["apply_tone", "set_amp", "set_effect", "set_effect_param", "set_gate", "set_cab_tone",
                                            "use_capture_slot", "use_cab_slot", "set_tempo"]
 
+    private func firstRead() async throws {
+        _ = await until(seconds: 5) { !self.store.connected || self.store.firstRead != .reading }
+        guard store.connected else { throw MCPRefusal(errors.notConnected) }
+        if let why = store.firstReadRefusal { throw MCPRefusal(why) }
+    }
     /// While a preset loads, the editor still holds the last one's amounts, and right after connecting it has none: waits
     /// until the current preset has been read. A call that acts stays bound to the preset that was current or loading
     /// when it was made (`load`): if the pedal moves on to another one, the answer is busy, never an edit there.
@@ -400,7 +409,7 @@ final class AgentBridge {
     // MARK: - state as JSON
 
     func status() -> JSONValue {
-        let connected = store.connected && store.state != nil
+        let connected = store.connected && store.state != nil && store.session != nil   // else it is the last connection's
         let a = store.auditions
         let audition: JSONValue = a.capture.phase != .idle ? ["kind": "capture", "name": .string(a.capture.name)]
             : a.ir.active.map { ["kind": "cab", "name": .string($0.name)] } ?? .null
@@ -593,7 +602,7 @@ final class AgentBridge {
     }
 
     private func saveAs(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
-        if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let name = a["name"]?.stringValue ?? ""
         if let r = MCPRules.presetName(name) { throw r }
         let count = max(64, store.presetNames.count)
@@ -607,10 +616,10 @@ final class AgentBridge {
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
         store.agentSaveAs = (target, name)
-        store.saveAsTarget = target
+        if let why = store.presetListRefusal { store.agentSaveAs = nil; throw MCPRefusal(why) }
         store.saveAsPrefill = name
         store.agentAskedBy = client
-        store.saveAsOpen = true
+        store.openSaveAs(into: target)
         let outcome = await store.waitForAgent(.saveAs)
         store.agentSaveAs = nil; store.saveAsPrefill = nil
         if case .failed(let why) = outcome { throw MCPRefusal(why) }
@@ -619,14 +628,15 @@ final class AgentBridge {
     }
 
     private func rename(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
-        if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let name = a["name"]?.stringValue ?? ""
         if let r = MCPRules.presetName(name) { throw r }
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         store.renamePrefill = name
         store.agentAskedBy = client
-        store.renameRequested = true
+        store.openRename()
         let outcome = await store.waitForAgent(.rename)
         store.renamePrefill = nil
         if case .failed(let why) = outcome { throw MCPRefusal(why) }
@@ -686,6 +696,7 @@ final class AgentBridge {
 
     private func assignFootswitch(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
         guard let fs = a["footswitch"]?.stringValue.flatMap({ FootswitchSlot(label: $0) }), let number = a["preset"]?.intValue else { throw MCPRefusal("footswitch and preset are required.") }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let index = number - 1
         var lines: [String] = []
         if let now = store.footswitch?[fs] { lines.append("Footswitch \(fs.label) plays preset \(now + 1) “\(store.presetName(now))” now.") }

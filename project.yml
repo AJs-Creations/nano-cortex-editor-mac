@@ -144,27 +144,19 @@ targets:
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
         INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "nano-pedal-kit tests a Nano Cortex over Bluetooth."
         SKIP_INSTALL: YES
-  # Unit tests for the app's pure code. Not hosted: the pure files are compiled into the bundle, so running the
-  # tests never launches the app (which would connect to the remembered pedal).
+  # Unit tests. Not hosted: the app's sources are compiled into the bundle, so running the tests never launches the app
+  # (which would connect to the remembered pedal). Left out: the app's entry point, Sparkle and the dev remote. The store
+  # tests run the editor (PedalStore, AgentBridge) against NanoCore's fake pedal: no window, no Bluetooth.
   NanoCortexEditorTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - path: App/Tests
-      - path: App/Sources/MetronomePattern.swift
-      - path: App/Sources/ClickSound.swift
-      - path: App/Sources/MetronomeSounds.swift
-      - path: App/Sources/Links.swift
-      - path: App/Sources/LogFile.swift
-      - path: App/Sources/DevTools.swift
-      - path: App/Sources/PedalLink.swift
-      - path: App/Sources/Updates.swift
-      - path: App/Sources/AuditionGate.swift
-      - path: App/Sources/LiveMath.swift
-      - path: App/Sources/CaptureKind.swift
-      - path: App/Sources/DevRemoteRequest.swift
-      - path: App/Sources/QuitGuard.swift
-      - path: App/Sources/Graphic9Math.swift    # The quit tests drive QuitGuard against NanoCore's fake pedal (no app, no Bluetooth).
+      - path: App/Sources
+        excludes: [NanoCortexEditorApp.swift, SparkleUpdater.swift, "DevRemote.swift", "DevRemote+Live.swift", AgentRemote.swift, AuditionRemote.swift]
+      # The assistants' contract, for the tests of their answers.
+      - path: mcp/tools.json
+        buildPhase: resources
     dependencies:
       - package: NanoCore
     settings:

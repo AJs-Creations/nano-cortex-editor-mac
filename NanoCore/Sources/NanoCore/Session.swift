@@ -112,7 +112,9 @@ public actor Session {
     /// Re-reads everything the initial sync reads: preset, capture and IR names plus the current state.
     public func readAll() async throws -> (Metadata, StateDump) {
         let reply = try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: 10)
-        return (try Self.complete(reply), StateDump.parse(reply))
+        let lists = try Self.complete(reply)
+        guard StateDump.isState(reply) else { throw TransportError.refused("the pedal did not say which preset is loaded") }
+        return (lists, StateDump.parse(reply))
     }
 
     private static func complete(_ reply: [UInt8]) throws -> Metadata {
@@ -445,7 +447,11 @@ public actor Session {
 
     // MARK: editing API (all live on the pedal; `save` commits)
 
-    public func requestState(timeout: TimeInterval = 5) async throws -> StateDump { StateDump.parse(try await request(Writes.stateRequest, label: "Current preset state request", expecting: 2, timeout: timeout)) }
+    public func requestState(timeout: TimeInterval = 5) async throws -> StateDump {
+        let reply = try await request(Writes.stateRequest, label: "Current preset state request", expecting: 2, timeout: timeout)
+        guard StateDump.isState(reply) else { throw TransportError.refused("the pedal did not say which preset is loaded") }   // zeros would pass for one
+        return StateDump.parse(reply)
+    }
 
     public func selectPreset(index: Int) async throws -> StateDump {
         cancelFXParamReads()   // a read for the old preset must not land on the new one
