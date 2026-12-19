@@ -37,7 +37,7 @@ jobs:
           test -z "$(find "$BUILT/Nano Cortex Editor.app" -name '*pedal-kit*')"
       - name: App unit tests (metronome pattern)
         run: |
-          xcodebuild -project NanoCortexEditor.xcodeproj -scheme NanoCortexEditor -configuration Debug -destination 'platform=macOS' -only-testing:NanoCortexEditorTests test 2>&1 | grep -E "error:|failed|Executed" | tail -20
+          xcodebuild -project NanoCortexEditor.xcodeproj -scheme NanoCortexEditor -configuration Debug -destination 'platform=macOS' -only-testing:NanoCortexEditorTests test 2>&1 | grep -E "error:|failed|Executed" | grep -v "\[ProcessSuspension\]" | tail -80
           test "${PIPESTATUS[0]}" = 0
       - name: UI smoke test (demo mode)
         run: |
