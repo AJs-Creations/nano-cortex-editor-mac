@@ -180,6 +180,14 @@ extension PedalStore {
         let wanted = renameAfterLoad == index; renameAfterLoad = nil
         if wanted { openRename() }
     }
+    /// The link went while the pedal's answer about `what` was awaited: told in a notice, because the sheets close with the link. nil when it
+    /// is still there.
+    func toldLinkLost(_ s: Session, _ what: String) -> String? {
+        guard session !== s || !connected else { return nil }
+        let text = "The connection to the pedal was lost, so the editor could not confirm " + what + "."
+        toast(text)
+        return text
+    }
     /// The link is gone: what these show, and the library's item numbers, are from the last connection. The next one may be to
     /// another pedal.
     func closePresetSheets() {

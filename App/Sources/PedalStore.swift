@@ -694,7 +694,7 @@ final class PedalStore {
         saving = true; defer { saving = false }
         if let why = await beginByTheList("Save as") { return why }
         let saved = await sendSave(sound, to: index, name: trimmed, seen: listSeen)
-        guard saved.ok else { return saved.text }
+        guard saved.ok else { if session == nil || !connected { toast(saved.text) }; return saved.text }   // the sheet has closed with the link
         append("Saved the live state as preset \(index + 1) \"\(trimmed)\"")
         let told = "Saved as preset \(index + 1), \(trimmed)."
         let stay = !stillOn(sound) ? " The pedal went to another preset meanwhile, so the editor stays there."
@@ -734,8 +734,9 @@ final class PedalStore {
             toast("Preset \(index + 1) deleted" + (listed ? "." : ", but the preset list could not be read after it. Press Try again."))
             return nil
         } catch {
+            let gone = toldLinkLost(session, "that preset \(index + 1) was deleted")
             changeUnsure(change); if let load { _ = await shiftEnds(load) }
-            return "Delete failed: \(error)" + (lost ? Self.tempoDropped : "")
+            return (gone ?? "Delete failed: \(error)") + (lost ? Self.tempoDropped : "")
         }
     }
     private static let tempoDropped = " The tempo you had just set was not kept."
@@ -753,7 +754,7 @@ final class PedalStore {
             changeConfirmed(change, preset: st.presetIndex, name: trimmed)
             resolveAgent(.rename, .renamed(st.presetIndex + 1, trimmed))
             return nil
-        } catch { changeUnsure(change, preset: st.presetIndex); return "Rename failed: \(error)" }
+        } catch { changeUnsure(change, preset: st.presetIndex); return toldLinkLost(session, "the new name of preset \(st.presetIndex + 1)") ?? "Rename failed: \(error)" }
     }
     /// Re-reads everything from the pedal (names and the current state), like the initial sync. Read-only.
     func refresh() {

@@ -78,8 +78,8 @@ extension PedalStore {
         reorder.awaitingMove = true
         _ = changeBegins(); usage = nil   // the scan's preset numbers are stale now
         let load = shiftBegins()
-        var reply: PresetMove.Reply?
-        do { reply = try await session.movePreset(from: from, to: to) } catch { append("Preset reorder: \(error)") }
+        var reply: PresetMove.Reply?, gone: String?
+        do { reply = try await session.movePreset(from: from, to: to) } catch { append("Preset reorder: \(error)"); gone = toldLinkLost(session, "the move of preset \(from + 1) to position \(to + 1)") }
         let ackOk = reply?.confirms(from: from, to: to) == true
         append("Preset reorder \(ackOk ? "acknowledged" : "NOT confirmed"): type 144 " + (reply.map { "source=\($0.from) destination=\($0.to) status=\($0.status)" } ?? "no reply"))
         // Read back whatever happened, confirmed or not: the pedal's order and its current preset are the truth.
@@ -91,6 +91,7 @@ extension PedalStore {
             append(presetNames == expected ? "Preset order read back as an insertion of \(from + 1) at \(to + 1)" : "Preset order read back differs from an insertion of \(from + 1) at \(to + 1)")
         }
         reorder.last.merge(["ack": ackOk, "listed": listed, "read": read]) { $1 }
+        if let gone { reorder.last["toast"] = gone; return false }
         if !ackOk {
             finish("The pedal did not confirm the move. " + (listed ? "The list shows its order as it is now." : "Its order could not be read either. Press Try again in the preset list.") + (read ? "" : " " + PresetKnowledge.message))
             return false

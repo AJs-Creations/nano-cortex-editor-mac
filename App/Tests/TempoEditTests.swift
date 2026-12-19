@@ -178,9 +178,11 @@ final class TempoEditTests: XCTestCase {
             try await StoreRig.with { rig in
                 let s = rig.store, own = try XCTUnwrap(s.presetTempo), what = lost ? "the answer is lost" : "open already"
                 if lost { await rig.pedal.setLostReplies([145]) } else { await rig.pedal.setTempoHooks(screenOpen: true) }
-                s.setTempo(153, live: false)
+                let begun = await rig.sent(); s.setTempo(153, live: false)
                 try await rig.until("set and closed: \(what)") { let p = await rig.pedal.state; return p.tempo == 153 && !p.tempoScreenOpen && s.tempoScreen.phase == .closed && s.tempoScreen.timers.isEmpty }
-                try await rig.settled(); await rig.pedal.setLostReplies([]); XCTAssertEqual(s.presetTempo, 153, what)
+                // The read after the close, and any other, is over: one that comes after the tap would put the preset's tempo back.
+                try await rig.until("the read after the close: \(what)") { await rig.types(since: begun).last == 1 && !s.live.refreshPending }
+                try await rig.settled(); await rig.pedal.setLostReplies([]); let read = await s.refreshState(); XCTAssertTrue(read); XCTAssertEqual(s.presetTempo, 153, what)
                 await rig.pedal.tapTempoOnPedal(bpm: own); try await rig.until("the tap on screen: \(what)") { s.presetTempo == own }
                 let from = await rig.sent(); guard case .success = await rig.call("set_tempo", ["bpm": 153]) else { XCTFail(what); return }
                 let sent = await rig.types(since: from), plays = await rig.pedal.state.liveTempo; XCTAssertTrue(sent.contains(145), "\(what): \(sent)"); XCTAssertEqual(plays, 153, what)
