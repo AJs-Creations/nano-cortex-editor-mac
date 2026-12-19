@@ -740,17 +740,15 @@ final class PedalStore {
             let deleted = answer == true || listed && self.session === session && presetIsEmpty(index)
             if let load { _ = await shiftEnds(load) }
             guard deleted else {
-                let why = toldLinkLost(session, "that preset \(index + 1) was deleted") ?? "The pedal's answer was not about this preset, so the editor could not confirm that preset \(index + 1) was deleted."
-                append(why)
-                return why + (lost ? Self.tempoDropped : "")
+                return notConfirmed(session, "that preset \(index + 1) was deleted", TransportError.otherAnswer) + (lost ? Self.tempoDropped : "")
             }
             append("Deleted preset \(index + 1)")
             toast("Preset \(index + 1) deleted" + (listed ? "." : ", but the preset list could not be read after it. Press Try again."))
             return nil
         } catch {
-            let gone = toldLinkLost(session, "that preset \(index + 1) was deleted")
+            let why = notConfirmed(session, "that preset \(index + 1) was deleted", error)
             changeUnsure(change); if let load { _ = await shiftEnds(load) }
-            return (gone ?? "Delete failed: \(error)") + (lost ? Self.tempoDropped : "")
+            return why + (lost ? Self.tempoDropped : "")
         }
     }
     private static let tempoDropped = " The tempo you had just set was not kept."
@@ -768,10 +766,9 @@ final class PedalStore {
             changeConfirmed(change, preset: st.presetIndex, name: trimmed)
         } catch TransportError.otherAnswer {
             guard await listShows(session, { storedName(st.presetIndex) == trimmed }) else {
-                let what = "the new name of preset \(st.presetIndex + 1)"
-                return toldLinkLost(session, what) ?? "The pedal's answer was not about this preset, so the editor could not confirm \(what)."
+                return notConfirmed(session, "the new name of preset \(st.presetIndex + 1)", TransportError.otherAnswer)
             }
-        } catch { changeUnsure(change, preset: st.presetIndex); return toldLinkLost(session, "the new name of preset \(st.presetIndex + 1)") ?? "Rename failed: \(error)" }
+        } catch { changeUnsure(change, preset: st.presetIndex); return notConfirmed(session, "the new name of preset \(st.presetIndex + 1)", error) }
         resolveAgent(.rename, .renamed(st.presetIndex + 1, trimmed))
         return nil
     }

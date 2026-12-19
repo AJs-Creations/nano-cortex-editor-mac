@@ -43,7 +43,8 @@ The release workflow copies the section of a version into its GitHub Release not
   it is not known. A rename or a save whose answer got lost is looked up, and a deleted preset is free once the list shows it.
 - **Confirmations that were for another preset:** a save, rename, delete or move counted as done when the pedal's answer didn't say which
   preset it was for, and a rename or delete also when it named another one. The editor now reads what the pedal has in that case, and
-  says so when it could not confirm it.
+  says so when it could not confirm it. A late answer to a first try no longer confirms a second one, and a rename or delete without an
+  answer says "could not confirm" instead of "failed", because the pedal may have done it.
 - **Save right after a move:** moving the loaded preset gives it another number, and for a moment the editor still had the old
   one, so **Save** could go to the preset that is there now. Until the pedal has said which preset is loaded, after a move and after
   deleting the loaded preset, nothing is saved, renamed or assigned, and AI assistants are told neither a current preset nor

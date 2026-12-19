@@ -17,7 +17,8 @@ public enum TransportError: Error, Sendable { case notConnected, timeout(String)
     case notSent(String)
     /// The same, because the pedal went to another preset than the one it was meant for.
     case presetChanged
-    /// The pedal answered, but not about the preset that was asked for: the answer names another one, or none (DECISIONS #60).
+    /// No answer that counts: it names another preset than the one asked for, or none, or an earlier one to the same question is still
+    /// missing. What is read from the pedal afterwards decides (DECISIONS #60).
     case otherAnswer
 }
 

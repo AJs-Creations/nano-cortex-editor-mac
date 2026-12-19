@@ -506,6 +506,8 @@ current preset and the assignments for unknown, and Save, Save as, Discard and R
 pedal leaves zeros out of its state, so it may leave out the position of preset 1 here too; no recording shows it (those there are
 name positions 61 to 63, and 4 → 2 and 35 → 5 for moves). An answer that names no preset therefore decides nothing, and neither does
 one that names another. The Mac editor then reads the list again and, after a plain save, the state too (DECISIONS #60).
+The answers carry no number either. After one that never came, a later one for the same preset may be the late answer to that first try:
+it confirms a second try only when both have come and both are good. A late answer after a newer list was never seen on a pedal.
 
 ## 15. Cloud IRs, auditions and deleting an IR (the Electron edition's INVESTIGATION §6a and §12, from its PR #14)
 

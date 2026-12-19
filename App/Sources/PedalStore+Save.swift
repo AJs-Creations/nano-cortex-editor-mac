@@ -70,11 +70,10 @@ extension PedalStore {
             changeUnsure(change)
             return no(self.session == nil || !connected ? Self.linkLostUnsaved : stillOn(sound) ? "The save did not go out, so nothing was saved." : "The pedal went to another preset, so preset \(n) was not saved.")
         } catch TransportError.otherAnswer {
-            append("Save: the answer is not about preset \(index + 1). Reading what the pedal has.")
-            let odd = "The pedal's answer was not about this preset"
+            append("Save: no clear answer about preset \(index + 1). Reading what the pedal has.")
             // Another preset has the name now, and had not before. The one that plays keeps its name: it must have no unsaved edit left.
-            guard await listShows(session, { storedName(index) == name && (index == sound.preset || was != name) }) else { return unconfirmed(odd) }
-            if index == sound.preset, await !isSaved(sound, sequence, session) { return unconfirmed(odd) }
+            guard await listShows(session, { storedName(index) == name && (index == sound.preset || was != name) }) else { return unconfirmed(Self.unclear) }
+            if index == sound.preset, await !isSaved(sound, sequence, session) { return unconfirmed(Self.unclear) }
             return SaveResult(ok: true, text: "", sequence: sequence, sound: sound)
         } catch {
             append("Save: \(error)"); changeUnsure(change, preset: index)
