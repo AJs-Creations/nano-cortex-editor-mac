@@ -312,10 +312,15 @@ last value wins, at least 120 ms apart while a value moves) → once the change 
 2.6 s after a tap, 1.5 s after a metronome change; at once after Enter) or when the metronome window's Pedal tab closes:
 `{3:0}` alone → a state read 300 ms later (the edited flag, the pedal's clamped tempo). Field 4 always carries the
 pedal's mode (state 55) unless the user switches it; field 6 is sent as 0. Save first sends a pending write and closes;
-a preset change drops a pending write and closes without a read. While state 61 is set nothing is written. With no
+a preset change drops a pending write and closes without a read (a close that is refused because another preset is loading goes out once the state
+says that the screen is still open). While state 61 is set nothing is written. With no
 write in flight and no re-read pending, state 60 wins over the editor's idea of the screen (closed: the next write
 opens it again first; open: the next write needs no open), with an Activity line ("Tempo screen: the pedal reports it
-closed / open").
+closed / open"). One exception: an "open" in a state that was asked for before the editor's last close was done may be older
+than that close, so it isn't believed; the state is asked for again, and that answer counts.
+
+Known limit: a footswitch can have loaded another preset before its report (29) reaches the editor. A tempo that is on its way at
+that moment lands in the new preset and marks it edited. Nothing the editor knows at that time tells it.
 
 ```
 open 120 (Preset), default copy (muted, 0 dB, 4/4, 1/4, Blip)

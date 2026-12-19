@@ -452,7 +452,7 @@ final class PedalStore {
         let newerTempo = asked.map { live.edits.newer("tempo", than: $0) } ?? false   // set here after the question
         if tempo23 {
             // NanOS 2.3+: fields 55 / 56 / 60 / 61; a change of ours under way keeps the tempo and mode shown.
-            runTempo(tempoScreen.dump(tempo: newerTempo ? tempoScreen.tempo ?? st.tempo : st.tempo, global: st.tempoIsGlobal, externalClock: st.externalMidiClock, screenActive: st.tempoScreenActive, now: Date()))
+            runTempo(tempoScreen.dump(tempo: newerTempo ? tempoScreen.tempo ?? st.tempo : st.tempo, global: st.tempoIsGlobal, externalClock: st.externalMidiClock, screenActive: st.tempoScreenActive, asked: asked, now: Date()))
         } else {
             // Field 56 is the preset's tempo buffer; a live tempo not committed yet stays on screen until a preset load.
             // The pedal plays a preset's own tempo from its load on; a read of the same preset says nothing about what plays.
@@ -986,8 +986,13 @@ final class PedalStore {
             let w = tempoOutbox.removeFirst()
             guard let session else { tempoOutbox.removeAll(); break }
             let ok = await session.send(w.bytes, label: w.label)
+            if w.bytes == Writes.tempoScreenClose {
+                let next = tempoScreen.closeDone(ok, at: live.edits.asked())
+                runTempo(next)
+                if !ok, !loads.loading, !next.contains(.reread) { requestState() }   // is it open still? In a load the state on its way says so
+                continue
+            }
             if ok { if let e = w.edit { live.edits.ended(e, ok: true, at: Date()) }; continue }
-            guard w.bytes != Writes.tempoScreenClose else { continue }
             // The frame that opens the screen counts too: without it the next one only opens it, and its tempo is lost.
             let lost = [w.edit, tempoEdit].compactMap { $0 } + tempoOutbox.compactMap(\.edit)
             tempoEdit = nil; tempoOutbox = []

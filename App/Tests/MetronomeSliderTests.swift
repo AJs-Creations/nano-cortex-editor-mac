@@ -17,8 +17,8 @@ final class MetronomeSliderTests: XCTestCase {
                 try await rig.until("preset 10") { s.presetIndex == next && !s.loads.loading }; try await rig.settled(); let from = await rig.sent()
                 metro.slide(to: 131); metro.slide(to: 140); XCTAssertEqual(metro.bpm, Int(theirs), firmware); metro.holdSlider(false)
                 try await Task.sleep(for: .seconds(Tempo23.settleMetronome + 0.4)); try await rig.settled()
-                let sent = await rig.types(since: from), now = await rig.pedal.state
-                XCTAssertFalse(sent.contains(145), "\(firmware): \(sent)"); XCTAssertEqual(now.tempo, theirs, firmware); XCTAssertEqual(s.presetTempo, theirs, firmware); XCTAssertFalse(s.dirtyForPrompt, firmware)
+                let sent = await rig.pedal.writes.dropFirst(from).filter { Frame.type(of: $0) == 145 && $0 != Writes.tempoScreenClose }, now = await rig.pedal.state
+                XCTAssertEqual(sent, [], firmware); XCTAssertEqual(now.tempo, theirs, firmware); XCTAssertEqual(s.presetTempo, theirs, firmware); XCTAssertFalse(s.dirtyForPrompt, firmware)
                 metro.holdSlider(true); metro.slide(to: 120); metro.holdSlider(false); try await rig.until("taken again, it sets this one: \(firmware)") { await rig.pedal.state.tempo == 120 }
             }
         } }
@@ -38,6 +38,28 @@ final class MetronomeSliderTests: XCTestCase {
                 metro.typed(metro.typing("120", in: entry)); try await rig.until("typed again, it sets this one: \(what)") { await rig.pedal.state.tempo == 120 }
             }
         } } }
+    }
+    /// The screen really is open after a load (opened on the pedal). The editor knows it from a state it asks for then, so the tempo goes
+    /// out at once and not 300 ms later, when a footswitch may have loaded the next preset.
+    func testATempoDoesNotWaitForAScreenThatIsOpen() async throws {
+        try await following(true) { for how in ["the slider", "a typed tempo"] {
+            try await StoreRig.with { rig in
+                let s = rig.store, metro = Metronome(); s.attach(metro); metro.adopt(presetTempo: Int(s.presetTempo!))
+                @MainActor func load(_ i: Int, _ bpm: Double) async throws {
+                    await rig.pedal.mutate { $0.presetIndex = i; $0.tempo = bpm; $0.liveTempo = bpm }; await rig.footswitch(i)
+                    try await rig.until("preset \(i + 1)") { s.presetIndex == i && !s.loads.loading }; try await rig.settled()
+                }
+                metro.holdSlider(true); metro.slide(to: 131); try await rig.until("it plays") { await rig.pedal.state.liveTempo == 131 }
+                try await load(6, 100); metro.holdSlider(false); try await rig.until("closed after the load") { await !rig.pedal.state.tempoScreenOpen }
+                try await Task.sleep(for: .milliseconds(650)); try await rig.settled(); await rig.pedal.setTempoHooks(screenOpen: true); let read = await s.refreshState(); XCTAssertTrue(read)
+                await rig.pedal.setReplyDelay(80); let from = await rig.sent()
+                if how == "the slider" { metro.holdSlider(true); metro.slide(to: 150) } else { metro.typed(metro.typing("151", in: nil)) }
+                try await rig.until("the first frame") { await rig.types(since: from).contains(145) }; try await Task.sleep(for: .milliseconds(260))
+                try await load(9, 90); try await Task.sleep(for: .milliseconds(600)); try await rig.settled()
+                let now = await rig.pedal.state, sent = await rig.types(since: from); XCTAssertEqual(now.tempo, 90, "\(how): \(sent)"); XCTAssertFalse(now.dirty, how); XCTAssertEqual(s.presetTempo, 90, how); XCTAssertFalse(s.dirtyForPrompt, how)
+                XCTAssertEqual(sent.prefix { $0 != 30 }.filter { $0 == 145 }.count, 1, "\(how): the tempo itself, without opening the screen first: \(sent)")
+            }
+        } }
     }
     /// On its own the metronome has no preset: a load doesn't take the slider out of the hand.
     func testWithoutFollowingItGoesOn() async throws {

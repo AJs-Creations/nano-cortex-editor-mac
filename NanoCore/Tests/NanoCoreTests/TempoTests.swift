@@ -345,18 +345,41 @@ final class Tempo23Tests: XCTestCase {
         // No frame with field 3 = 1 ever leaves out fields 7–11.
         for w in writes(a) where w != close { XCTAssertTrue(w.hasPrefix("1C C0 18 01")) }
     }
-    /// A load closes the screen. The answer read for it may have been asked for before the close went out: its "open" isn't believed, or the
-    /// next tempo would go out without opening the screen, and the pedal would ignore it.
+    private func closes(_ a: [TempoScreen.Action]) -> Bool { a.contains { if case .write(Writes.tempoScreenClose, _) = $0 { true } else { false } } }
+    /// A tempo was set when another preset was loaded: the editor closes the screen. `answered`: the pedal had answered the opening already.
+    private func loaded(answered: Bool) -> TempoScreen {
+        var s = screen(100); _ = s.live(130, now: t0); if answered { _ = s.report(bpm: 100, now: t0) }
+        XCTAssertTrue(closes(s.abandon(now: t0) + (answered ? [] : s.report(bpm: 100, now: t0).actions)), "\(answered)"); _ = s.fired(.reread, now: t0)
+        return s
+    }
+    private func read(_ s: inout TempoScreen, open: Bool, asked: Int?) -> [TempoScreen.Action] { s.dump(tempo: 96, global: false, externalClock: false, screenActive: open, asked: asked, now: at(2)) }
+    /// The state for a load may have been asked for before the close was done: its "open" isn't believed, or the next tempo would go out without
+    /// opening the screen, and the pedal would ignore it. It is asked for again.
     func testAnOldOpenAfterALoadIsNotBelieved() {
         for answered in [true, false] {
-            let t0 = Date(timeIntervalSince1970: 0), later = t0 + 2; var s = TempoScreen(); s.dump(tempo: 100, global: false, externalClock: false, now: t0)
-            _ = s.live(130, now: t0); if answered { _ = s.report(bpm: 100, now: t0) }
-            let closing = s.abandon(now: t0) + (answered ? [] : s.report(bpm: 100, now: t0).actions)
-            XCTAssertTrue(closing.contains { if case .write(Writes.tempoScreenClose, _) = $0 { true } else { false } }, "\(answered)"); _ = s.fired(.reread, now: t0)
-            s.dump(tempo: 96, global: false, externalClock: false, screenActive: true, now: later); XCTAssertEqual(s.phase, .closed, "\(answered)"); XCTAssertEqual(s.tempo, 96)
-            _ = s.live(120, now: later); XCTAssertEqual(s.phase, .opening, "\(answered): it opens first")
-            _ = s.report(bpm: 96, now: later); XCTAssertEqual(s.phase, .open); _ = s.close(now: later); _ = s.fired(.reread, now: later)
-            s.dump(tempo: 120, global: false, externalClock: false, screenActive: true, now: later + 2); XCTAssertEqual(s.phase, .open, "opened on the pedal later: believed")
+            var s = loaded(answered: answered), what = "\(answered)"
+            XCTAssertEqual(read(&s, open: true, asked: 1), [], what); XCTAssertEqual(s.phase, .closed, what)
+            XCTAssertEqual(s.closeDone(true, at: 2), [.reread], "asked again once the close is done"); XCTAssertEqual(s.tempo, 96)
+            for old in [1, 0, nil] { what = "\(answered), \(old ?? -1)"; XCTAssertEqual(read(&s, open: true, asked: old), [.reread], what); XCTAssertEqual(s.phase, .closed, what) }
+            XCTAssertEqual(read(&s, open: false, asked: 3), []); _ = s.live(120, now: at(2)); XCTAssertEqual(s.phase, .opening, "it opens first")
+        }
+    }
+    /// One that was asked for after the close is believed, also when it says "open" (opened on the pedal): the tempo goes out at once.
+    func testAFreshOpenAfterALoadIsBelieved() {
+        for answered in [true, false] {
+            var s = loaded(answered: answered); XCTAssertEqual(s.closeDone(true, at: 2), [])
+            XCTAssertEqual(read(&s, open: true, asked: 3), [.log("Tempo screen: the pedal reports it open")]); XCTAssertEqual(s.phase, .open)
+            XCTAssertEqual(writes(s.live(150, now: at(2))), [short(150)], "no opening first")
+        }
+    }
+    /// The close was refused, or dropped behind a frame that failed: it goes out once the state says that the screen is still open.
+    func testACloseThatNeverWentOutIsSentLater() {
+        for (how, held) in [("refused", false), ("refused", true), ("dropped", false)] {
+            let what = "\(how), held \(held)"; var s = loaded(answered: true); if held { _ = s.setHeld(true, now: t0) }
+            if how == "refused" { XCTAssertEqual(s.closeDone(false, at: 2), [], what) } else { _ = s.writeFailed() }
+            var again = s, a = read(&s, open: true, asked: 0); XCTAssertEqual(closes(a), !held, what); XCTAssertEqual(s.phase, held ? .open : .closed, what)
+            if !held { _ = s.closeDone(true, at: 4); _ = s.fired(.reread, now: at(2)); a = read(&s, open: true, asked: 5); XCTAssertFalse(closes(a), "sent once"); XCTAssertEqual(s.phase, .open, what) }
+            XCTAssertEqual(read(&again, open: false, asked: 3), [], what); a = read(&again, open: true, asked: 4); XCTAssertFalse(closes(a), "closed meanwhile, then opened on the pedal"); XCTAssertEqual(again.phase, .open, what)
         }
     }
 

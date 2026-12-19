@@ -8,14 +8,15 @@ final class LateAnswerTests: XCTestCase {
     /// not one that can't start yet, not one that never went out because an edit failed, not one whose own answer is lost.
     func testALateAnswerConfirmsNoLaterSave() async throws {
         try await StoreRig.with { rig in
-            let s = rig.store, begun = await rig.sent(); await rig.pedal.rememberPresets(); await rig.pedal.setReplyDelay(5300)
+            let s = rig.store, begun = await rig.sent(); await rig.pedal.rememberPresets(); await rig.pedal.setLostReplies([4]); rig.gate.hold(1)
             let first = await s.saveAs(index: 40, name: "First try"); XCTAssertTrue(first?.contains("could not confirm") == true, first ?? "saved")
             let second = await s.saveAs(index: 40, name: "Second try"); XCTAssertNotNil(second, "nothing is known of the first yet")
-            try await rig.until("the list after the first", seconds: 15) { s.presetListRefusal == nil }; XCTAssertEqual(s.presetName(40), "First try")
-            await rig.pedal.setReplyDelay(5); rig.gate.fail(26); s.setAmp(.gain, 77, commit: true)
+            await rig.pedal.notifyAsPedal(type: 4, body: ProtoWriter().int(1, 6).int(3, 40).int(4, 1).build()); rig.gate.open()   // the late answer, and the list after it
+            try await rig.until("the list after the first") { s.presetListRefusal == nil }; XCTAssertEqual(s.presetName(40), "First try")
+            rig.gate.fail(26); s.setAmp(.gain, 77, commit: true)
             let third = await s.saveAs(index: 40, name: "Third try"); XCTAssertNotNil(third, "an edit before it failed"); rig.gate.open()
             var n = await rig.saves(since: begun); XCTAssertEqual(n, 1, "only the first went out")
-            try await rig.until("read again") { !s.live.edits.open }; try await rig.settled(); await rig.pedal.setLostReplies([4])
+            try await rig.until("read again") { !s.live.edits.open }; try await rig.settled()
             let fourth = await s.saveAs(index: 40, name: "Fourth try"); XCTAssertTrue(fourth?.contains("could not confirm") == true, fourth ?? "saved"); n = await rig.saves(since: begun); XCTAssertEqual(n, 2); XCTAssertNotEqual(s.presetIndex, 40)
         }
     }

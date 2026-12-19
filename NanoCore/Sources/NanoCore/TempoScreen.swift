@@ -131,9 +131,11 @@ public struct TempoScreen: Sendable {
     /// The metronome window's Pedal tab shows: the screen stays open between changes.
     public private(set) var held = false
     public private(set) var closeWhenOpen = false
-    /// Closed for a load. The state read then may have been asked for before the close went out and still say "open", and no other
-    /// read follows, so that isn't believed: the next write opens the screen first, which does no harm when it is open.
-    private var closedForLoad = false
+    /// Closes on their way to the pedal, and when the last one was done (in the order `dump` gets its `asked` from). A state that was asked
+    /// for before that may still say "open", so only a later one is believed, and it is asked for.
+    private var closing = 0, closedAt: Int?, openSeen = false
+    /// A close the pedal never got: it goes out once a state says that the screen is still open.
+    private var closeOwed = false
     /// What the pedal has (from its dump, its answer, our last write).
     public private(set) var pedalBpm: Double?
     public private(set) var pedalGlobal = false
@@ -239,7 +241,6 @@ public struct TempoScreen: Sendable {
         var a: [Action] = []
         pending = false; dragging = false
         cancel(.send, &a); cancel(.reread, &a)
-        if phase != .closed { closedForLoad = true }
         if phase == .open { close(now: now, reread: false, &a) } else if phase == .opening { closeWhenOpen = true }
         return a
     }
@@ -248,9 +249,19 @@ public struct TempoScreen: Sendable {
     public mutating func writeFailed() -> [Action] {
         var a: [Action] = []
         for t in Timer.allCases { cancel(t, &a) }
+        if phase == .open || closing > 0 { closeOwed = true }   // a close waiting behind it is dropped too
+        closing = 0; openSeen = false
         pending = false; closeWhenOpen = false; phase = .closed; pedalBpm = nil
         a.append(.opened)
         return a
+    }
+    /// A close has gone out (`at`: when, for `dump`), or the pedal never got it: another preset was loading, or the link refused it.
+    public mutating func closeDone(_ ok: Bool, at: Int) -> [Action] {
+        closing = max(0, closing - 1)
+        if ok { closedAt = at } else { closedAt = nil; closeOwed = phase == .closed }
+        guard closing == 0, openSeen else { return [] }
+        openSeen = false
+        return [.reread]
     }
     /// Whether this is a frame that sets the tempo or the mode: not the one that opens the screen, nor the close.
     public static func sets(_ bytes: [UInt8], label: String) -> Bool { bytes != Writes.tempoScreenClose && !label.hasPrefix(openLabel) }
@@ -277,16 +288,25 @@ public struct TempoScreen: Sendable {
     /// State dump fields 55 (tempoIsGlobal), 56 (tempo), 60 (tempoScreenActive) and 61 (externalMidiClockRunning).
     /// While a change of ours is under way the tempo and mode shown stay ours; the clock flag always follows. With no
     /// write in flight and no re-read pending, the pedal's word on the screen wins over ours (closed: the next write
-    /// opens it again first; open: the next write needs no open), logged either way.
+    /// opens it again first; open: the next write needs no open), logged either way. `asked`: when it was asked for, if the
+    /// editor knows; an "open" from before our last close was done is asked for again instead.
     @discardableResult
-    public mutating func dump(tempo t: Double, global g: Bool, externalClock clock: Bool, screenActive: Bool = false, now: Date) -> [Action] {
+    public mutating func dump(tempo t: Double, global g: Bool, externalClock clock: Bool, screenActive: Bool = false, asked: Int? = nil, now: Date) -> [Action] {
         let wasBusy = busy(now: now)
         var a: [Action] = []
         externalClock = clock
         if !wasBusy { global = g; pedalGlobal = g }
         if !wasBusy, !timers.contains(.reread) {
             if !screenActive, phase == .open { cancel(.close, &a); phase = .closed; a.append(.log("Tempo screen: the pedal reports it closed")) }
-            else if screenActive, phase == .closed, !closedForLoad { phase = .open; a.append(.log("Tempo screen: the pedal reports it open")) }
+            else if screenActive, phase == .closed {
+                if closing > 0 { openSeen = true }
+                else if let closedAt, (asked ?? 0) <= closedAt { a.append(.reread) }
+                else {
+                    phase = .open; a.append(.log("Tempo screen: the pedal reports it open"))
+                    if closeOwed, !held { close(now: now, reread: true, &a) }
+                    closeOwed = false
+                }
+            } else if !screenActive { closeOwed = false }
         }
         if !wasBusy, t >= 20, t <= 400 { tempo = Tempo23.clamp(t); pedalBpm = tempo }
         return a
@@ -319,7 +339,7 @@ public struct TempoScreen: Sendable {
     }
     private mutating func open(_ a: inout [Action]) {
         let bpm = (pedalBpm ?? 0) > 0 ? pedalBpm! : ((tempo ?? 0) > 0 ? tempo! : Tempo.defaultBPM)
-        phase = .opening; closeWhenOpen = false; closedForLoad = false
+        phase = .opening; closeWhenOpen = false; closeOwed = false
         a.append(.write(Writes.tempoScreen(bpm: bpm, global: pedalGlobal, metronome: metronome),
                         label: Self.openLabel + " (\(Tempo23.format(bpm)) BPM, \(pedalGlobal ? "global" : "preset"), \(metronome.summary))"))
         start(.open, Tempo23.openWait, &a)
@@ -356,7 +376,7 @@ public struct TempoScreen: Sendable {
         if phase == .opening { closeWhenOpen = true; return }
         cancel(.send, &a)
         writeNow(now: now, &a)
-        phase = .closed
+        phase = .closed; closing += 1
         a.append(.write(Writes.tempoScreenClose, label: "Tempo screen close"))
         if reread { start(.reread, Tempo23.reread, &a) }
     }
