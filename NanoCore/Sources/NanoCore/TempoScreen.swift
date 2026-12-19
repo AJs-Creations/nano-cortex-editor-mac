@@ -131,6 +131,9 @@ public struct TempoScreen: Sendable {
     /// The metronome window's Pedal tab shows: the screen stays open between changes.
     public private(set) var held = false
     public private(set) var closeWhenOpen = false
+    /// Closed for a load. The state read then may have been asked for before the close went out and still say "open", and no other
+    /// read follows, so that isn't believed: the next write opens the screen first, which does no harm when it is open.
+    private var closedForLoad = false
     /// What the pedal has (from its dump, its answer, our last write).
     public private(set) var pedalBpm: Double?
     public private(set) var pedalGlobal = false
@@ -236,6 +239,7 @@ public struct TempoScreen: Sendable {
         var a: [Action] = []
         pending = false; dragging = false
         cancel(.send, &a); cancel(.reread, &a)
+        if phase != .closed { closedForLoad = true }
         if phase == .open { close(now: now, reread: false, &a) } else if phase == .opening { closeWhenOpen = true }
         return a
     }
@@ -282,7 +286,7 @@ public struct TempoScreen: Sendable {
         if !wasBusy { global = g; pedalGlobal = g }
         if !wasBusy, !timers.contains(.reread) {
             if !screenActive, phase == .open { cancel(.close, &a); phase = .closed; a.append(.log("Tempo screen: the pedal reports it closed")) }
-            else if screenActive, phase == .closed { phase = .open; a.append(.log("Tempo screen: the pedal reports it open")) }
+            else if screenActive, phase == .closed, !closedForLoad { phase = .open; a.append(.log("Tempo screen: the pedal reports it open")) }
         }
         if !wasBusy, t >= 20, t <= 400 { tempo = Tempo23.clamp(t); pedalBpm = tempo }
         return a
@@ -315,7 +319,7 @@ public struct TempoScreen: Sendable {
     }
     private mutating func open(_ a: inout [Action]) {
         let bpm = (pedalBpm ?? 0) > 0 ? pedalBpm! : ((tempo ?? 0) > 0 ? tempo! : Tempo.defaultBPM)
-        phase = .opening; closeWhenOpen = false
+        phase = .opening; closeWhenOpen = false; closedForLoad = false
         a.append(.write(Writes.tempoScreen(bpm: bpm, global: pedalGlobal, metronome: metronome),
                         label: Self.openLabel + " (\(Tempo23.format(bpm)) BPM, \(pedalGlobal ? "global" : "preset"), \(metronome.summary))"))
         start(.open, Tempo23.openWait, &a)

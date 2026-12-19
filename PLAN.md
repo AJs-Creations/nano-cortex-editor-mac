@@ -91,12 +91,13 @@ needs only the pedal's EXIT+CAPTURE press.
 ### 2026-12-18 — Small follow-ups to the older problems
 **Step:** older problems, after the five reviewed fixes · **Model:** Opus
 **Did:** The metronome's slider, held while a footswitch loads another preset, no longer writes into that one; nor does a tempo typed
-there. The tempo fields show "…" while a preset loads. The changelog says that Save as is confirmed by the pedal.
+there. The tempo fields show "…" while a preset loads. After a load an old "tempo screen open" from the pedal is no longer believed: the
+next tempo went out without opening the screen and was lost (found by a slow test run; the Electron edition has the same rule). The changelog says that Save as is confirmed by the pedal.
 **Checked, and right already (a test each):** the same cab in two slots (`SameCabTests`), an answer to a save that comes before the write
 is reported done (`EarlyAnswerTests`), a late answer to one Save as and a second to the same preset, and a preset list that never
 comes after a move (`LateAnswerTests`).
 **Broke:** nothing. Nothing was tried on a real pedal.
-**Decisions:** #56 extended.
+**Decisions:** #41 and #56 extended.
 
 ### 2026-12-18 — Which presets are empty (older problems, presets, second part)
 **Did:** only the pedal's own empty entry counts as free; entries keep their place whatever is in them. The fake pedal can keep

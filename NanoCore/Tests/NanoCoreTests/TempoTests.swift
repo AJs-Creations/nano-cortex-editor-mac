@@ -345,6 +345,20 @@ final class Tempo23Tests: XCTestCase {
         // No frame with field 3 = 1 ever leaves out fields 7–11.
         for w in writes(a) where w != close { XCTAssertTrue(w.hasPrefix("1C C0 18 01")) }
     }
+    /// A load closes the screen. The answer read for it may have been asked for before the close went out: its "open" isn't believed, or the
+    /// next tempo would go out without opening the screen, and the pedal would ignore it.
+    func testAnOldOpenAfterALoadIsNotBelieved() {
+        for answered in [true, false] {
+            let t0 = Date(timeIntervalSince1970: 0), later = t0 + 2; var s = TempoScreen(); s.dump(tempo: 100, global: false, externalClock: false, now: t0)
+            _ = s.live(130, now: t0); if answered { _ = s.report(bpm: 100, now: t0) }
+            let closing = s.abandon(now: t0) + (answered ? [] : s.report(bpm: 100, now: t0).actions)
+            XCTAssertTrue(closing.contains { if case .write(Writes.tempoScreenClose, _) = $0 { true } else { false } }, "\(answered)"); _ = s.fired(.reread, now: t0)
+            s.dump(tempo: 96, global: false, externalClock: false, screenActive: true, now: later); XCTAssertEqual(s.phase, .closed, "\(answered)"); XCTAssertEqual(s.tempo, 96)
+            _ = s.live(120, now: later); XCTAssertEqual(s.phase, .opening, "\(answered): it opens first")
+            _ = s.report(bpm: 96, now: later); XCTAssertEqual(s.phase, .open); _ = s.close(now: later); _ = s.fired(.reread, now: later)
+            s.dump(tempo: 120, global: false, externalClock: false, screenActive: true, now: later + 2); XCTAssertEqual(s.phase, .open, "opened on the pedal later: believed")
+        }
+    }
 
     /// "state field 60 closes / opens the editor's screen state", with the follow-up write.
     func testStateField60() {
