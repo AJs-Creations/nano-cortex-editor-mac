@@ -151,6 +151,9 @@ const ui = () => remote('/ui');
   const arrive = async (n) => { for (let i = 0; i < 100; i++) { const p = await call('get_current_preset'); if (p.ok && p.result.number === n) return p; await sleep(50); } return { ok: false, error: 'preset ' + n + ' never came' }; };
   const putBack = async () => { const p = await call('set_gate', { reduction: G }); await sleep(400); if (!p.ok) check('the gate is put back between the checks', false, p); };
   const change = (n) => remote('/audition?pedalpreset=' + (n - 1));
+  // After an answer that never came, the next one may go to that question, and effect values are only read again on a new
+  // link (DECISIONS #52): the checks that lose one end with one.
+  const relink = async () => { await remote('/disconnect'); await remote('/demo'); };
   // A knob used before the new state is in starts from the old preset's amount: nothing is sent.
   await remote('/fakehooks?dropstate=1');
   await change(8);
@@ -190,6 +193,7 @@ const ui = () => remote('/ui');
   await remote('/fakehooks?dropstate=0');
   next = await pending; there = await arrive(7);
   check('an edit made while B loads never lands on C', !next.ok && next.error === errors.busy && there.ok && there.result.gate.reduction === G, { next, gate: there.result && there.result.gate });
+  await relink();
   // apply_tone: the preset changes while its writes wait, and while the state is read back (the gate already sent then).
   await putBack();
   await remote('/fakehooks?delay=300');
@@ -221,7 +225,7 @@ const ui = () => remote('/ui');
   await remote('/fakehooks?dropstate=1');
   next = await call('apply_tone', { gate: { reduction: other } });
   check('apply_tone: no success when the pedal does not answer the read-back', !next.ok && /did not answer/.test(next.error), next);
-  await remote('/fakehooks?dropstate=0');
+  await remote('/fakehooks?dropstate=0'); await relink();
   // The preset changes after the call's checks, and after the edit was made but before it goes out: never on the new one.
   for (const [what, on, off, to] of [['while the call is about to act', '/agent?pause=500', '/agent?pause=0', 5], ['between an edit and its write', '/fakehooks?editpause=500', '/fakehooks?editpause=0', 6]]) {
     await arrive((await call('get_current_preset')).result.number); await putBack();
@@ -292,7 +296,7 @@ const ui = () => remote('/ui');
   check('get_current_preset: errors.busy while the new preset can\'t be read', !next.ok && next.error === errors.busy, next);
   next = await call('set_gate', { reduction: 70 });
   check('an edit while a preset loads: errors.busy', !next.ok && next.error === errors.busy, next);
-  await remote('/fakehooks?dropstate=0');
+  await remote('/fakehooks?dropstate=0'); await relink();
   await remote('/reread');
   for (let i = 0; i < 40 && !(next = await call('get_current_preset')).ok; i++) await sleep(50);
   check('back on the first preset', next.ok && next.result.number === pre0.result.number, next);
@@ -381,6 +385,8 @@ const ui = () => remote('/ui');
   r = await call('use_cab_slot', { on: false });
   st = await state();
   check('use_cab_slot off', r.ok && st.cabSlot === 0, { r, cabSlot: st.cabSlot });
+  r = await call('get_current_preset');
+  check('the cab is off: level and filters are null', r.ok && ['level_db', 'high_pass_hz', 'low_pass_hz'].every((k) => r.result.cab[k] === null), r.result && r.result.cab);
   r = await call('use_cab_slot', { slot: cabSlot.slot });
   st = await state();
   check('use_cab_slot back on', r.ok && st.cabSlot === cabSlot.slot, { r, cabSlot: st.cabSlot });
@@ -458,7 +464,7 @@ const ui = () => remote('/ui');
   // The answer comes once the pedal is on the new preset (review #4): no wait before reading it.
   f = await confirmFlow('save_as', { name: 'Assistant Test', number: empty.number }, 'confirm');
   st = await state();
-  check('save_as confirmed → preset ' + empty.number + ' "Assistant Test", now loaded', f.r.ok && f.r.result.number === empty.number && st.presets[empty.number - 1] === 'Assistant Test' && st.presetIndex === empty.number - 1, { r: f.r, name: st.presets[empty.number - 1], presetIndex: st.presetIndex });
+  check('save_as confirmed → preset ' + empty.number + ' "Assistant Test", now loaded', f.r.ok && f.r.result.sent === true && !('saved' in f.r.result) && f.r.result.number === empty.number && st.presets[empty.number - 1] === 'Assistant Test' && st.presetIndex === empty.number - 1, { r: f.r, name: st.presets[empty.number - 1], presetIndex: st.presetIndex });
 
   r = await call('rename', { name: '   a   ' });
   check('rename: "   a   " refused before the dialog (review #10)', !r.ok && /at least 4 characters/.test(r.error) && !(await remote('/agent?status=1')).dialog, r);

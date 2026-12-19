@@ -38,6 +38,8 @@ public enum LiveReport: Equatable, Sendable {
     case fxParam(Slot, index: Int, raw: Float)
     /// Type 31 with an enable slot: the FX block was switched on the pedal.
     case fxEnabled(Slot, on: Bool)
+    /// Type 31 for the gate (9): its switch.
+    case gateEnabled(Bool)
     /// Type 64: the expression pedal's position 0–255.
     case expression(position: Int)
     /// Not enough context to apply (a bare 31, a cab parameter, a report the editor can't read): read the state again.
@@ -89,8 +91,9 @@ public enum LiveReport: Equatable, Sendable {
     }
 
     static func enable(_ f: ProtoFields) -> LiveReport? {
-        guard isReport(f), let e = f.first(3)?.varint, let v = varint(f, 4), v <= 1,
-              let slot = Slot.allCases.first(where: { $0.enableSlot == e }) else { return nil }
+        guard isReport(f), let e = f.first(3)?.varint, let v = varint(f, 4), v <= 1 else { return nil }
+        if e == 9 { return .gateEnabled(v == 0) }
+        guard let slot = Slot.allCases.first(where: { $0.enableSlot == e }) else { return nil }
         return .fxEnabled(slot, on: v == 0)
     }
 }

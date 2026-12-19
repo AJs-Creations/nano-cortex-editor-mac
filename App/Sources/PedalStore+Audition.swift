@@ -130,7 +130,7 @@ extension PedalStore {
     /// Plays a library cab or IR on the pedal without loading it into a slot. A new one replaces the one playing.
     @discardableResult
     func startIRPreview(_ item: IRRef) async -> Bool {
-        guard connected, let session, library != nil, !item.name.isEmpty else { return false }
+        guard connected, !told(firstReadRefusal), let session, library != nil, !item.name.isEmpty else { return false }
         if auditions.ir.busy || auditions.capture.busy || uploading { return false }
         if await session.streamBusy != nil { return false }
         if auditions.capture.phase == .active, !(await stopCapturePreview(quiet: true)) {
@@ -198,7 +198,8 @@ extension PedalStore {
     /// as a preview. Nothing is stored on the pedal. Returns why it didn't start, or nil. The toolbar follows
     /// `auditions.capture`, whose every exit lands in idle or active.
     func startCapturePreview(fetch: @MainActor () async throws -> CaptureBundle) async -> String? {
-        guard connected, let session else { return "Connect your Nano Cortex first, then preview this capture." }
+        guard connected else { return "Connect your Nano Cortex first, then preview this capture." }
+        guard let session else { return firstReadRefusal }
         let streaming = await session.streamBusy != nil
         if uploading || streaming { return "Another transfer to the pedal is still running. Try again when it has finished." }
         if auditions.capture.busy || auditions.ir.busy { return "Wait for the current preview to start or stop, then try again." }
@@ -317,7 +318,8 @@ extension PedalStore {
             return outcome
         }
         tab = .editor
-        guard connected, let session else { return fail("Connect your Nano Cortex first, then send \(name) again.") }
+        guard connected else { return fail("Connect your Nano Cortex first, then send \(name) again.") }
+        guard let session else { return fail(firstReadRefusal ?? "") }
         let streaming = await session.streamBusy != nil
         if uploading || streaming { return fail("Another transfer to the pedal is still running. Try again when it has finished.") }
         if auditioning { return fail("Stop the active preview before sending a Cloud IR.") }
@@ -387,7 +389,7 @@ extension PedalStore {
 
     /// "Delete…" on one of your IRs: the confirmation, saying if a cab slot holds it.
     func requestIRDelete(_ item: IRRef) {
-        guard connected, !item.factory else { return }
+        guard connected, !told(firstReadRefusal), !item.factory else { return }
         Task {
             let streaming = await session?.streamBusy != nil
             if uploading || streaming || auditions.capture.busy || auditions.ir.busy { toast("Finish the current pedal action before deleting an IR."); return }
@@ -407,7 +409,7 @@ extension PedalStore {
     /// shift when an IR is added or removed); then 82 → 83 and the library again.
     func deleteLibraryIR(_ item: IRRef) async {
         auditions.irDelete = nil
-        guard connected, let session, !item.factory else { return }
+        guard connected, !told(firstReadRefusal), let session, !item.factory else { return }
         guard await stopAnyAudition("deleting the IR") else { return }
         uploading = true
         lastAction = "Checking the pedal library…"

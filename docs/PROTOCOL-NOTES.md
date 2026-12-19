@@ -171,11 +171,19 @@ Implementation: `pro/transfer.js` (`NanoTransfer.uploadCapture`), the "Send to N
   any fraction, 0.1 = raw 25.5 for example, so that is not the official scale), 54 present = gate bypassed,
   56 f32 (120.0, likely tempo), 63 tuner muted.
 - **Preset records (field 18)**, always 64, the same form on 2.2.1 and 2.3.0 (read-only session with the test kit, 2026-12-18):
-  - Never saved to: exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text.
+  - Empty: exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text. It is the only
+    entry the editor counts as free (DECISIONS #58). It does not mean "never saved to", nor a blank sound: a preset that had been
+    saved to and deleted two months before has this very entry, and loads with the names of an old capture and an old cab in 32,
+    33 and 35, both bypassed (no 11, no 12).
   - Used: 1 name, 4 author, 5 capture slot from 0, 6 cab slot from 1 (both −1 = straight from the library), 7 capture name,
     8 its whole 64-character hash, 9 cab name, 10 `name/mic/position − 1`. Without a capture and a cab, 5–10 are left out.
   - 7 and 8 are as saved: a preset can name a capture that is no longer in that slot. 9 and 10 often differ from the cab that is in that slot
-    now, so they are probably as saved too. Which one plays after a slot was changed is open.
+    now, so they are as saved too.
+  - **Loading a preset can change its entry, without a save.** Seen once on 2.3.0: "Crunch A" was saved with cab slot 3 (6 = 3) and
+    `412 Example/Ribbon 121/2`; slot 3 has held the same cab with another microphone since. After one load its entry had 6 = −1, also
+    with another preset loaded, and its state said cab slot 6, so it plays the saved cab straight from the library. Nothing else in the
+    three lists changed. So whoever goes by the link (6, probably 5 as well) has to read the lists again after a load. The editor
+    shows only the names from this list and takes capture and cab from the state, which is always read after a load.
 - The capture hash in the state (32.3) is the whole hash, the same as in the preset list and the library.
 - With no capture and no cab, 32 and 33 are `{1: 0, 2: "", 3: ""}`; 34 is there all the same. 48–52 name an effect in every
   slot, also the ones that are off. 40 is the footswitch the preset was chosen with (4 = none, left out = IA).
@@ -304,10 +312,21 @@ last value wins, at least 120 ms apart while a value moves) → once the change 
 2.6 s after a tap, 1.5 s after a metronome change; at once after Enter) or when the metronome window's Pedal tab closes:
 `{3:0}` alone → a state read 300 ms later (the edited flag, the pedal's clamped tempo). Field 4 always carries the
 pedal's mode (state 55) unless the user switches it; field 6 is sent as 0. Save first sends a pending write and closes;
-a preset change drops a pending write and closes without a read. While state 61 is set nothing is written. With no
+a preset change drops a pending write and closes without a read (a close that is refused because another preset is loading goes out once the state
+says that the screen is still open). While state 61 is set nothing is written. With no
 write in flight and no re-read pending, state 60 wins over the editor's idea of the screen (closed: the next write
 opens it again first; open: the next write needs no open), with an Activity line ("Tempo screen: the pedal reports it
-closed / open").
+closed / open"). One exception: an "open" in a state that was asked for before the editor's last close was done may be older
+than that close, so it isn't believed; the state is asked for again, and that answer counts.
+
+Open point: an answer to the open frame that comes after the 300 ms names the tempo the pedal had before, and the editor takes it
+for a change made on the pedal: it shows the old tempo until the next state read and counts it as an edit. Ignoring the first
+report with that tempo was tried and taken out again. When the open frame is never answered (the answer is lost, or the screen was
+open already), a real tap to the old tempo was ignored instead, and `set_tempo` reported success without sending anything. An equal
+tempo alone doesn't say who sent it, and whatever is remembered of the missing answer must end with the next state or load.
+
+Known limit: a footswitch can have loaded another preset before its report (29) reaches the editor. A tempo that is on its way at
+that moment lands in the new preset and marks it edited. Nothing the editor knows at that time tells it.
 
 ```
 open 120 (Preset), default copy (muted, 0 dB, 4/4, 1/4, Blip)
@@ -480,8 +499,8 @@ Then the editors read the preset list (the metadata read) and the state again. T
 one move; the editors ignore 115 while a move is outstanding and take the dirty state from the state read after it.
 Observed moves: 5 → 3 and 36 → 6. How footswitch assignments and the current preset follow a move is read from the pedal
 afterwards, not assumed (the demo pedal moves both with their presets). A failed or unconfirmed move ends with the order
-read from the pedal; if the state read fails, the current preset is unknown and Save, Save as, Discard and Rename stay off
-until a read succeeds. A left-out 144 field reads 0 in both editors.
+read from the pedal; from the 143 until a state asked for after it has been read, the Mac editor takes the number of the
+current preset and the assignments for unknown, and Save, Save as, Discard and Rename stay off. A left-out 144 field reads 0 in both editors.
 
 ## 15. Cloud IRs, auditions and deleting an IR (the Electron edition's INVESTIGATION §6a and §12, from its PR #14)
 

@@ -67,7 +67,7 @@ final class SessionTests: XCTestCase {
         await session.setFXParam(.post3, index: 1, normalized: 0.75)
         await session.readFXParams([.post3])
         var got: [Float]? = nil
-        for await e in session.events { if case .fxParams(.post3, let f) = e { got = f; break } }
+        for await e in session.events { if case .fxParams(.post3, let f, asked: _) = e { got = f; break } }
         XCTAssertEqual(got?[1], 0.75)
         let s = await pedal.state
         XCTAssertEqual(s.fxModel[.post3]!, cave.id)

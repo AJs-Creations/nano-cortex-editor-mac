@@ -130,7 +130,7 @@ final class DevRemote {
             if q("flush") == "1" { await store.flushTempo() }
             try? await Task.sleep(for: .milliseconds(Int(q("wait") ?? "150") ?? 150))
             let ts = store.tempoScreen
-            var out: [String: Any] = ["presetTempo": store.presetTempo ?? 0, "stateTempo": store.state?.tempo ?? 0, "edited": store.dirtyForPrompt, "dirty": store.dirty,
+            var out: [String: Any] = ["presetTempo": store.presetTempo ?? 0, "playingTempo": store.playingTempo ?? 0, "stateTempo": store.state?.tempo ?? 0, "edited": store.dirtyForPrompt, "dirty": store.dirty,
                                       "metroBpm": metro.bpm, "metroFollows": metro.tempoFollowsPreset, "effectiveTempo": metro.effectiveTempo,
                                       "tempo23": store.tempo23, "locked": store.tempoLocked, "global": ts.global, "screen": ts.phase.rawValue,
                                       "pending": ts.pending, "held": ts.held, "timers": ts.timers.map(\.rawValue).sorted()]
@@ -139,7 +139,7 @@ final class DevRemote {
                                      "metronome": ["muted": p.pedalMetronome.muted, "volume": p.pedalMetronome.volume, "timeSig": p.pedalMetronome.timeSig, "note": p.pedalMetronome.note, "sound": p.pedalMetronome.sound] as [String: Any]] as [String: Any]
             }
             return json(out)
-        case "/save": let ok = await store.save(); return json(["ok": ok])
+        case "/save": let r = await store.save(); return json(["ok": r.ok, "error": r.text])
         case "/preset": if let i = Int(q("i") ?? "") { store.selectPreset(i) }; return json(["ok": true])
         case "/amp":
             if let k = AmpKnob(rawValue: q("knob") ?? ""), let v = Int(q("v") ?? "") { store.setAmp(k, v, commit: true); return json(["ok": true]) }
@@ -160,7 +160,7 @@ final class DevRemote {
             guard let t = store.pendingPreset else { return json(["ok": false, "error": "nothing pending"]) }
             switch q("choice") { case "save": store.saveAndSwitch(t); case "discard": store.switchPreset(t); default: store.pendingPreset = nil }
             return json(["ok": true])
-        case "/scan": await store.scanSlotUsage(); return json(["complete": store.usage?.complete ?? false, "captures": Dictionary(uniqueKeysWithValues: (store.usage?.captures ?? [:]).map { ("\($0.key)", $0.value) }), "cabs": Dictionary(uniqueKeysWithValues: (store.usage?.cabs ?? [:]).map { ("\($0.key)", $0.value) })])
+        case "/scan": await store.scanSlotUsage(); return json(["complete": store.usage != nil, "captures": Dictionary(uniqueKeysWithValues: (store.usage?.captures ?? [:]).map { ("\($0.key)", $0.value) }), "cabs": Dictionary(uniqueKeysWithValues: (store.usage?.cabs ?? [:]).map { ("\($0.key)", $0.value) })])
         case "/tab": store.tab = q("t") == "cloud" ? .cloud : .editor; return json(["tab": store.tab == .cloud ? "cloud" : "editor"])
         case "/cloud":
             if let u = q("url").flatMap(URL.init(string:)) { cloud.go(u) }
@@ -484,7 +484,7 @@ final class DevRemote {
                                       "gateOn": store.gateOn, "gate": store.gateReduction.map { $0 as Any } ?? NSNull(), "gateText": store.gate.text, "tuner": store.tunerOn, "amp": Dictionary(uniqueKeysWithValues: store.amp.map { ($0.key.rawValue, $0.value) })]
             out["cab"] = ["on": store.cab.on, "slot": store.cab.slot, "name": store.cab.name, "mic": store.cab.mic, "position": store.cab.position, "libraryIndex": store.cab.libraryIndex ?? -1, "fromLibrary": store.cab.fromLibrary, "positionFromRecord": store.cabPositionFromRecord ?? -1, "fullName": store.cabFullName, "mics": store.cabMics, "level": store.cab.levelDb, "hpf": store.cab.highPassHz, "lpf": store.cab.lowPassHz, "loaded": store.cab.loaded]
             out["blocks"] = Dictionary(uniqueKeysWithValues: store.blocks.map { ($0.key.rawValue, ["model": $0.value.model?.name ?? "", "on": $0.value.on, "values": $0.value.values, "unknownId": $0.value.unknownId ?? "",
-                                                                                     "loaded": $0.value.loaded, "fromSaved": $0.value.fromSaved, "note": $0.value.readNote ?? "",
+                                                                                     "loaded": $0.value.loaded, "fromSaved": $0.value.fromSaved, "note": $0.value.readNote(stopped: store.effectReadsStopped) ?? "",
                                                                                      "known": $0.value.valuesKnown(preset: store.presetIndex)] as [String: Any]) })
             return json(out)
         case "/fxmodel":
@@ -510,7 +510,7 @@ final class DevRemote {
             for _ in 0..<40 where store.footswitch?[slot] != i && q("confirm") != "cancel" { try? await Task.sleep(for: .milliseconds(50)) }
             return json(["ok": store.footswitch?[slot] == i, "footswitch": store.footswitch.map { f in Dictionary(uniqueKeysWithValues: FootswitchSlot.allCases.map { ($0.label.lowercased(), f[$0]) }) } ?? [:]])
         case "/delete": guard let i = Int(q("i") ?? "") else { return json(["ok": false]) }; return json(["error": await store.deletePreset(index: i) ?? ""])
-        case "/saveassheet": store.saveAsOpen = q("on") != "0"; return json(["ok": true])
+        case "/saveassheet": if q("on") == "0" { store.saveAsOpen = false; return json(["ok": true]) }; let open = store.openSaveAs(); return json(["ok": open, "error": store.presetListRefusal ?? ""])
         case "/rename": return json(["error": await store.rename(q("name") ?? "") ?? ""])
         case "/tuner": store.tuner(on: q("on") == "1"); return json(["ok": true])
         case "/library":   // `open=capture|cab` also opens the picker popover

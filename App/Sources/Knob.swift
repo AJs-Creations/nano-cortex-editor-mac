@@ -18,6 +18,9 @@ struct Knob: View {
     var locked = false
     /// The value has no place on this knob (the gate outside its known range); `format` still says what it is.
     var offScale = false
+    /// The pedal hasn't reported it: shown as "?", and only a typed value sets it (a drag or an arrow key would start from a
+    /// number nobody knows).
+    var unknown = false
     let value: Double
     let format: (Double) -> String
     var parse: ((String) -> Double?)? = nil
@@ -55,7 +58,7 @@ struct Knob: View {
                 var track = Path(); track.addArc(center: c, radius: r, startAngle: .degrees(a0), endAngle: .degrees(a0 + sweep), clockwise: false)
                 ctx.stroke(track, with: .color(Theme.groove), style: StrokeStyle(lineWidth: 4, lineCap: .round))
                 let from = a0 + sweep * Swift.min(zero, norm), to = a0 + sweep * Swift.max(zero, norm)
-                if to - from > 0.01 {
+                if to - from > 0.01, !unknown {
                     var arc = Path(); arc.addArc(center: c, radius: r, startAngle: .degrees(from), endAngle: .degrees(to), clockwise: false)
                     ctx.stroke(arc, with: .color(color), style: StrokeStyle(lineWidth: 4, lineCap: .round))
                 }
@@ -64,13 +67,14 @@ struct Knob: View {
                 ctx.fill(Path(ellipseIn: capRect), with: .radialGradient(Gradient(colors: [Color(hex: 0x3D3D3D), Color(hex: 0x1C1C1C)]),
                                                                          center: CGPoint(x: capRect.minX + capRect.width * 0.4, y: capRect.minY + capRect.height * 0.32), startRadius: 0, endRadius: capRect.width * 0.75))
                 ctx.stroke(Path(ellipseIn: capRect.insetBy(dx: 0.5, dy: 0.5)), with: .color(Theme.ws), lineWidth: 1)
+                if unknown { return }
                 let a = (a0 + sweep * norm) * .pi / 180
                 var ptr = Path(); ptr.move(to: CGPoint(x: c.x + cos(a) * 5, y: c.y + sin(a) * 5)); ptr.addLine(to: CGPoint(x: c.x + cos(a) * 12.5, y: c.y + sin(a) * 12.5))
                 ctx.stroke(ptr, with: .color(Color(hex: 0xF3F5F8)), style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
             }
             .frame(width: 54, height: 54)
             .contentShape(Rectangle())
-            .gesture(locked ? nil : DragGesture(minimumDistance: 1).onChanged { g in
+            .gesture(locked || unknown ? nil : DragGesture(minimumDistance: 1).onChanged { g in
                 if drag == nil { drag = KnobDrag(y: g.startLocation.y, norm: norm, scope: scope) }
                 guard var d = drag, d.alive(in: scope) else { return }   // another preset was loaded under the pointer
                 let fine = NSEvent.modifierFlags.contains(.shift) ? 10.0 : 1.0
@@ -78,11 +82,11 @@ struct Knob: View {
                 d.moved(to: v); drag = d
                 live(v)
             }.onEnded { _ in
-                let last = drag?.released(shown: offScale ? nil : value, in: scope, step: step)
+                let last = drag?.released(shown: offScale || unknown ? nil : value, in: scope, step: step)
                 drag = nil
                 if let last { commit(last) }
             })
-            .onTapGesture(count: 2) { if let d = defaultValue, !locked { commit(d) } }
+            .onTapGesture(count: 2) { if let d = defaultValue, !locked, !unknown { commit(d) } }
             .focusable(!locked)
             .focusEffectDisabled()
             .focused($focused)
@@ -97,12 +101,12 @@ struct Knob: View {
                     .background(Theme.ws, in: RoundedRectangle(cornerRadius: 4)).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Theme.focus))
                     .onExitCommand { entry = nil }
             } else {
-                Text(format(value)).font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.text).lineLimit(1).frame(minWidth: 52)
+                Text(unknown ? "?" : format(value)).font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.text).lineLimit(1).frame(minWidth: 52)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(hoverValue && !locked ? Theme.line : .clear))
                     .contentShape(Rectangle())
                     .onHover { hoverValue = $0 }
-                    .onTapGesture { if !locked { entry = KnobEntry(text: format(value), scope: scope) } }
+                    .onTapGesture { if !locked { entry = KnobEntry(text: unknown ? "" : format(value), scope: scope) } }
             }
         }
         .padding(.horizontal, 4).padding(.vertical, 6)
@@ -110,10 +114,11 @@ struct Knob: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? Theme.focus : .clear, lineWidth: 2))
         .opacity(locked ? 0.38 : 1)
         .onChange(of: scope) { entry = nil }
-        .help(locked ? "" : "Drag to adjust. Shift for fine control. Double-click to reset.")
+        .help(locked ? "" : unknown ? "The pedal hasn’t reported this value. Click the “?” to type one." : "Drag to adjust. Shift for fine control. Double-click to reset.")
     }
 
     private func nudge(_ dir: Double) {
+        guard !unknown else { return }
         let fine = NSEvent.modifierFlags.contains(.shift) ? 0.1 : 1.0
         commit(Swift.max(min, Swift.min(max, value + dir * Swift.max(step, (max - min) / 100) * fine)))
     }

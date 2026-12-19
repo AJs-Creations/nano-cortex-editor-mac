@@ -136,7 +136,7 @@ private struct Shortcuts: View {
         Group {
             Button("") { Task { _ = await store.save() } }.keyboardShortcut("s").disabled(!store.connected)
             if AppSettings.shared.devTools { Button("") { showLog.toggle() }.keyboardShortcut("l") }   // Developer tools only
-            Button("") { store.saveAsOpen = true }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!store.connected)
+            Button("") { store.openSaveAs() }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!store.connected)
         }.opacity(0).frame(width: 0, height: 0)
     }
 }
@@ -281,7 +281,7 @@ struct HeaderBar: View {
                     Text(title.name).font(Theme.font(15, .semibold)).tracking(-0.15).lineLimit(1).truncationMode(.tail)
                         .frame(maxWidth: compact ? 160 : 260, alignment: .leading).fixedSize(horizontal: true, vertical: false)
                         .accessibilityIdentifier("presetName").accessibilityValue(title.name)
-                        .onTapGesture(count: 2) { newName = store.presetName(store.presetIndex); renaming = true }
+                        .onTapGesture(count: 2) { store.openRename() }
                     if dirty { Text(compact ? "Unsaved" : "Unsaved changes").font(Theme.font(12)).foregroundStyle(Theme.warn).fixedSize() }
                 }
             }
@@ -290,8 +290,8 @@ struct HeaderBar: View {
                 Button("Tuner") { store.tuner(on: !store.tunerOn) }.buttonStyle(ThemedButton(kind: store.tunerOn ? .primary : .ghost))
                 MuteButton()
                 Button(metro.running ? "♩ \(metro.bpm)" : "Metronome") { metro.open.toggle() }.buttonStyle(ThemedButton(kind: metro.running ? .primary : .ghost)).help("Metronome (⌘M)")
-                Button("Rename") { newName = store.presetName(store.presetIndex); renaming = true }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown)
-                Button("Save as…") { store.saveAsOpen = true }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown).help("Save the current sound into another preset slot (⇧⌘S)")
+                Button("Rename") { store.openRename() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown)
+                Button("Save as…") { store.openSaveAs() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown).help("Save the current sound into another preset slot (⇧⌘S)")
                 if level == 0 { Button("Refresh") { store.refresh() }.buttonStyle(ThemedButton(kind: .ghost)).help("Re-read everything from the pedal (⇧⌘R)") }
             }
             Button(connectLabel) { Task { if store.link == .off { await store.connect() } else { await store.disconnect() } } }
@@ -365,7 +365,6 @@ struct Wordmark: View {
 struct Sidebar: View {
     @Environment(PedalStore.self) private var store
     @Binding var filter: String
-    @State private var renameTarget: Int? = nil
 
     private var rows: [Int] { PresetOrder.rows(names: (0..<max(64, store.presetNames.count)).map(store.presetName), filter: filter) }
 
@@ -375,30 +374,38 @@ struct Sidebar: View {
                 HStack(alignment: .firstTextBaseline) {
                     SectionLabel(text: "Presets")
                     Spacer()
-                    Text("\(store.presetNames.filter { !$0.isEmpty }.count) of 64").font(Theme.font(11)).foregroundStyle(Theme.faint)
+                    Text(store.positions == .unknown ? "" : "\(store.presetNames.indices.filter { !store.presetLooksEmpty($0) }.count) of 64").font(Theme.font(11)).foregroundStyle(Theme.faint)
                 }
                 SearchField(prompt: "Filter presets", text: $filter)
+                if store.positions == .unknown {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("The preset list could not be read after the last change, so which preset is where is not known.")
+                            .font(Theme.font(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                        Button("Try again") { store.refresh() }.buttonStyle(ThemedButton())
+                    }
+                    .accessibilityElement(children: .contain).accessibilityIdentifier("positionsUnknown")
+                }
             }
             .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 8)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(rows, id: \.self) { i in
-                            PresetRow(index: i, name: store.presetName(i), empty: i >= store.presetNames.count || store.presetNames[i].isEmpty, selected: i == store.presetIndex && store.state != nil && !store.reorder.knowledge.unknown)
+                            PresetRow(index: i, name: store.presetName(i), empty: store.presetLooksEmpty(i), selected: i == store.presetIndex && store.state != nil && store.reorder.knowledge.allowsCurrentPresetActions)
                                 .modifier(PresetRowReorder(index: i))   // drag onto another row to move it (PresetReorder.swift)
                                 .id(i)
                                 .onTapGesture { store.selectPreset(i) }
                                 .contextMenu {
                                     Button(i == store.presetIndex ? "Current preset" : "Load") { store.selectPreset(i) }.disabled(i == store.presetIndex)
-                                    Button("Rename…") { if i == store.presetIndex { store.renameRequested = true } else { renameTarget = i; store.selectPreset(i) } }.disabled(i != store.presetIndex && store.dirty)
+                                    Button("Rename…") { store.requestRename(i) }.disabled(i != store.presetIndex && store.dirty)
                                     Divider()
-                                    Button(store.presetName(i) == "Empty" ? "Save current sound here…" : "Save current sound over this preset…") { store.saveAs(into: i) }.disabled(i == store.presetIndex)
+                                    Button(store.presetLooksEmpty(i) ? "Save current sound here…" : "Save current sound over this preset…") { store.openSaveAs(into: i) }.disabled(i == store.presetIndex)
                                     Divider()
                                     ForEach(FootswitchSlot.allCases, id: \.self) { slot in
                                         Button("Assign to footswitch \(slot.label)") { store.requestAssignment(slot, index: i) }.disabled(store.footswitch?[slot] == i)
                                     }
                                     Divider()
-                                    Button("Delete…", role: .destructive) { store.deleteTarget = i }.disabled(store.presetName(i) == "Empty")
+                                    Button("Delete…", role: .destructive) { store.openDelete(i) }.disabled(store.presetLooksEmpty(i))
                                 }
                                 .accessibilityElement(children: .combine).accessibilityLabel("\(i + 1) \(store.presetName(i))").accessibilityIdentifier("preset-\(i)")
                         }
@@ -407,7 +414,7 @@ struct Sidebar: View {
                         }
                     }.padding(.horizontal, 6).padding(.bottom, 10)
                 }
-                .onChange(of: store.presetIndex) { _, i in withAnimation { proxy.scrollTo(i, anchor: .center) }; if renameTarget == i { renameTarget = nil; store.renameRequested = true } }
+                .onChange(of: store.presetIndex) { _, i in withAnimation { proxy.scrollTo(i, anchor: .center) }; store.presetShown(i) }
             }
             Rectangle().fill(Theme.line).frame(height: 1)
             FootswitchStrip()
@@ -447,7 +454,7 @@ private struct FootswitchCell: View {
     @State private var hover = false
     @State private var picking = false
     var body: some View {
-        let empty = name == nil || name == "Empty"
+        let empty = index.map(store.presetLooksEmpty) ?? true
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 0) {
                 Text(slot.label).font(Theme.font(10.5, .semibold)).tracking(Theme.em(0.08, 10.5)).foregroundStyle(current ? Theme.activeNum : Theme.label)
@@ -488,7 +495,7 @@ private struct FootswitchPicker: View {
         let all = Array(0..<max(64, store.presetNames.count))
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         let hits = q.isEmpty ? all : all.filter { store.presetName($0).lowercased().contains(q) || String($0 + 1) == q }
-        let named = hits.filter { store.presetName($0) != "Empty" }, empty = hits.filter { store.presetName($0) == "Empty" }
+        let named = hits.filter { !store.presetLooksEmpty($0) }, empty = hits.filter(store.presetLooksEmpty)
         return [("Presets", named), ("Empty", empty)].filter { !$0.1.isEmpty }
     }
     var body: some View {
@@ -687,9 +694,9 @@ struct ConnectCard: View {
             }.padding(.bottom, 22)
             // A failed connect (red) or a problem while still trying (Bluetooth off or not allowed, no pedal found yet),
             // with a link to the manual's Troubleshooting section.
-            if let e = store.link == .off ? store.error : store.linkProblem {
+            if let e = store.link == .off || failed ? store.error : store.linkProblem {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(e).font(Theme.font(13)).foregroundStyle(store.link == .off ? Theme.danger : Theme.warn).fixedSize(horizontal: false, vertical: true)
+                    Text(e).font(Theme.font(13)).foregroundStyle(store.link == .off || failed ? Theme.danger : Theme.warn).fixedSize(horizontal: false, vertical: true)
                     Button("Troubleshooting") { Links.open(Links.troubleshooting) }.buttonStyle(LinkStyle())
                         .help("The manual's Troubleshooting section (opens your browser)").accessibilityIdentifier("troubleshootingLink")
                 }
@@ -706,6 +713,9 @@ struct ConnectCard: View {
                             .help("The user manual on GitHub (opens your browser)").accessibilityIdentifier("connectManual")
                     }
                     .fixedSize()
+                } else if failed {
+                    Button("Try again") { store.readFirstAgain() }.buttonStyle(ThemedButton(kind: .primary, large: true)).accessibilityIdentifier("syncAgain")
+                    Button("Disconnect") { Task { await store.disconnect() } }.buttonStyle(ThemedButton(large: true))
                 } else {
                     ProgressView().controlSize(.small)
                     Button("Cancel") { Task { await store.disconnect() } }.buttonStyle(ThemedButton(large: true))
@@ -718,8 +728,11 @@ struct ConnectCard: View {
         .overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.04)).frame(height: 1).padding(.horizontal, 14).padding(.top, 1) }
         .shadow(color: .black.opacity(0.8), radius: 35, y: 30)
     }
+    /// Connected, but the first read came to nothing.
+    private var failed: Bool { if store.link == .connected, case .failed = store.firstRead { true } else { false } }
     private var headline: String {
-        switch store.link { case .scanning: "Looking for the pedal…"; case .connecting: "Connecting to \(store.pedalName)…"; case .reconnecting: "Waiting for \(store.pedalName) to come back…"; default: "Syncing…" }
+        if failed { return "Connected, but not synced" }
+        return switch store.link { case .scanning: "Looking for the pedal…"; case .connecting: "Connecting to \(store.pedalName)…"; case .reconnecting: "Waiting for \(store.pedalName) to come back…"; default: "Syncing…" }
     }
     private func step(_ n: Int, _ title: String, _ body: String) -> some View {
         HStack(alignment: .top, spacing: 12) {

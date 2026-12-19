@@ -345,6 +345,53 @@ final class Tempo23Tests: XCTestCase {
         // No frame with field 3 = 1 ever leaves out fields 7–11.
         for w in writes(a) where w != close { XCTAssertTrue(w.hasPrefix("1C C0 18 01")) }
     }
+    /// The link keeps refusing the close: three tries, then no more questions of our own. The next state that comes for another reason has one more.
+    func testARefusedCloseIsNotAskedAboutForEver() {
+        var s = screen(100); _ = s.live(130, now: t0); _ = s.report(bpm: 100, now: t0); XCTAssertTrue(closes(s.close(now: at(1))))
+        for n in 1...5 {
+            let a = s.closeDone(false, at: 2 * n); XCTAssertEqual(a.contains(.reread), n < 3, "refusal \(n)"); XCTAssertFalse(s.timers.contains(.reread), "refusal \(n)")
+            XCTAssertTrue(closes(s.dump(tempo: 130, global: false, externalClock: false, screenActive: true, asked: 2 * n + 1, now: at(2 + Double(n)))), "a state says open: sent again, \(n)")
+        }
+        XCTAssertEqual(s.closeDone(true, at: 20), []); XCTAssertTrue(s.timers.contains(.reread), "done: read again as after every close")
+        _ = s.fired(.reread, now: at(9)); _ = s.live(140, now: at(9)); _ = s.report(bpm: 130, now: at(9)); _ = s.close(now: at(10)); XCTAssertTrue(s.closeDone(false, at: 30).contains(.reread), "counted anew")
+    }
+    private func closes(_ a: [TempoScreen.Action]) -> Bool { a.contains { if case .write(Writes.tempoScreenClose, _) = $0 { true } else { false } } }
+    /// A tempo was set when another preset was loaded: the editor closes the screen. `answered`: the pedal had answered the opening already.
+    private func loaded(answered: Bool) -> TempoScreen {
+        var s = screen(100); _ = s.live(130, now: t0); if answered { _ = s.report(bpm: 100, now: t0) }
+        XCTAssertTrue(closes(s.abandon(now: t0) + (answered ? [] : s.report(bpm: 100, now: t0).actions)), "\(answered)"); _ = s.fired(.reread, now: t0)
+        return s
+    }
+    private func read(_ s: inout TempoScreen, open: Bool, asked: Int?) -> [TempoScreen.Action] { s.dump(tempo: 96, global: false, externalClock: false, screenActive: open, asked: asked, now: at(2)) }
+    /// The state for a load may have been asked for before the close was done: its "open" isn't believed, or the next tempo would go out without
+    /// opening the screen, and the pedal would ignore it. It is asked for again.
+    func testAnOldOpenAfterALoadIsNotBelieved() {
+        for answered in [true, false] {
+            var s = loaded(answered: answered), what = "\(answered)"
+            XCTAssertEqual(read(&s, open: true, asked: 1), [], what); XCTAssertEqual(s.phase, .closed, what)
+            XCTAssertEqual(s.closeDone(true, at: 2), [.reread], "asked again once the close is done"); XCTAssertEqual(s.tempo, 96)
+            for old in [1, 0, nil] { what = "\(answered), \(old ?? -1)"; XCTAssertEqual(read(&s, open: true, asked: old), [.reread], what); XCTAssertEqual(s.phase, .closed, what) }
+            XCTAssertEqual(read(&s, open: false, asked: 3), []); _ = s.live(120, now: at(2)); XCTAssertEqual(s.phase, .opening, "it opens first")
+        }
+    }
+    /// One that was asked for after the close is believed, also when it says "open" (opened on the pedal): the tempo goes out at once.
+    func testAFreshOpenAfterALoadIsBelieved() {
+        for answered in [true, false] {
+            var s = loaded(answered: answered); XCTAssertEqual(s.closeDone(true, at: 2), [])
+            XCTAssertEqual(read(&s, open: true, asked: 3), [.log("Tempo screen: the pedal reports it open")]); XCTAssertEqual(s.phase, .open)
+            XCTAssertEqual(writes(s.live(150, now: at(2))), [short(150)], "no opening first")
+        }
+    }
+    /// The close was refused, or dropped behind a frame that failed: it goes out once the state says that the screen is still open.
+    func testACloseThatNeverWentOutIsSentLater() {
+        for (how, held) in [("refused", false), ("refused", true), ("dropped", false)] {
+            let what = "\(how), held \(held)"; var s = loaded(answered: true); if held { _ = s.setHeld(true, now: t0) }
+            if how == "refused" { XCTAssertEqual(s.closeDone(false, at: 2, loading: true), [], what) } else { _ = s.writeFailed() }
+            var again = s, a = read(&s, open: true, asked: 0); XCTAssertEqual(closes(a), !held, what); XCTAssertEqual(s.phase, held ? .open : .closed, what)
+            if !held { _ = s.closeDone(true, at: 4); _ = s.fired(.reread, now: at(2)); a = read(&s, open: true, asked: 5); XCTAssertFalse(closes(a), "sent once"); XCTAssertEqual(s.phase, .open, what) }
+            XCTAssertEqual(read(&again, open: false, asked: 3), [], what); a = read(&again, open: true, asked: 4); XCTAssertFalse(closes(a), "closed meanwhile, then opened on the pedal"); XCTAssertEqual(again.phase, .open, what)
+        }
+    }
 
     /// "state field 60 closes / opens the editor's screen state", with the follow-up write.
     func testStateField60() {

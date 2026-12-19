@@ -72,41 +72,71 @@ final class ExpressionMathTests: XCTestCase {
     }
 }
 
-final class EditGuardTests: XCTestCase {
+final class EditRecordsTests: XCTestCase {
     let t0 = Date(timeIntervalSince1970: 1_000)
 
     func testAnEditOnItsWayCountsAsUnsaved() {
         // Electron: "an edit write that just went out counts as unsaved for the prompts, before any 115".
-        var g = EditGuard()
-        XCTAssertFalse(g.pending(now: t0))
-        g.began()
-        XCTAssertTrue(g.pending(now: t0), "queued or in flight")
-        XCTAssertTrue(g.pending(now: t0.addingTimeInterval(5)), "still in flight, however long it takes")
-        g.ended(at: t0.addingTimeInterval(5))
-        XCTAssertTrue(g.pending(now: t0.addingTimeInterval(5.2)), "sent under 300 ms ago, no report yet")
-        XCTAssertFalse(g.pending(now: t0.addingTimeInterval(5.31)), "… and no longer once 300 ms pass without a 115")
+        var r = EditRecords()
+        XCTAssertFalse(r.pending(now: t0))
+        let e = r.began("amp:gain")
+        XCTAssertTrue(r.pending(now: t0.addingTimeInterval(5)), "queued or in flight, however long it takes"); XCTAssertTrue(r.waiting("amp:gain")); XCTAssertFalse(r.waiting("amp:bass"))
+        r.ended(e, ok: true, at: t0.addingTimeInterval(5))
+        XCTAssertFalse(r.open)
+        XCTAssertTrue(r.pending(now: t0.addingTimeInterval(5.2)), "sent under 300 ms ago, no report yet")
+        XCTAssertFalse(r.pending(now: t0.addingTimeInterval(5.31)), "… and no longer once 300 ms pass without a 115")
     }
-
     func testThePedalsReportSettlesIt() {
-        var g = EditGuard()
-        g.began(); g.ended(at: t0)
-        g.pedalReported(at: t0.addingTimeInterval(0.05))
-        XCTAssertFalse(g.pending(now: t0.addingTimeInterval(0.06)), "the pedal has spoken: its report is the truth")
-        // A report from before the write doesn't count.
-        g.began(); g.ended(at: t0.addingTimeInterval(1))
-        XCTAssertTrue(g.pending(now: t0.addingTimeInterval(1.1)))
+        var r = EditRecords()
+        r.ended(r.began("a"), ok: true, at: t0)
+        r.pedalReported(at: t0.addingTimeInterval(0.05))
+        XCTAssertFalse(r.pending(now: t0.addingTimeInterval(0.06)), "the pedal has spoken: its report is the truth")
+        r.ended(r.began("a"), ok: true, at: t0.addingTimeInterval(1))
+        XCTAssertTrue(r.pending(now: t0.addingTimeInterval(1.1)), "a report from before the write doesn't count")
     }
-
-    func testSeveralWritesInFlight() {
-        var g = EditGuard()
-        g.began(); g.began()
-        g.ended(at: t0)
-        XCTAssertTrue(g.pending(now: t0.addingTimeInterval(1)), "one still on its way")
-        g.ended(at: t0.addingTimeInterval(1))
-        g.ended(at: t0.addingTimeInterval(1))   // an extra end never goes negative
-        XCTAssertEqual(g.inFlight, 0)
-        g.reset()
-        XCTAssertFalse(g.pending(now: t0.addingTimeInterval(1)))
+    func testAFailedEditStaysUntilTheSameIsWrittenOrRead() {
+        var r = EditRecords()
+        let before = r.asked()
+        XCTAssertTrue(r.ended(r.began("a"), ok: false, at: t0))
+        XCTAssertEqual(r.failed, ["a"]); XCTAssertEqual(r.failures, 1); XCTAssertTrue(r.pending(now: t0.addingTimeInterval(9)))
+        r.seen(before) { _ in true }; XCTAssertEqual(r.failed, ["a"], "an answer to a question from before it")
+        let after = r.asked()
+        r.seen(after) { $0 == "b" }; XCTAssertEqual(r.failed, ["a"], "the answer doesn't show it")
+        r.seen(after) { $0 == "a" }; XCTAssertFalse(r.open); XCTAssertEqual(r.failures, 1, "a save asked for before it still knows")
+        r.ended(r.began("a"), ok: false, at: t0); r.ended(r.began("a"), ok: true, at: t0)
+        XCTAssertFalse(r.open, "written again")
+    }
+    /// Two of the same kind on their way: the newer one decides, in whatever order they end.
+    func testTheNewerOfTwoDecides() {
+        for (first, second, fails) in [(true, false, true), (false, true, false)] {
+            for newerEndsFirst in [false, true] {
+                var r = EditRecords()
+                let a = r.began("a"), b = r.began("a")
+                if newerEndsFirst { r.ended(b, ok: second, at: t0); r.ended(a, ok: first, at: t0) } else { r.ended(a, ok: first, at: t0); XCTAssertTrue(r.waiting); r.ended(b, ok: second, at: t0) }
+                XCTAssertEqual(r.failed.isEmpty, !fails, "\(first), \(second), \(newerEndsFirst)"); XCTAssertFalse(r.waiting)
+            }
+        }
+    }
+    func testALoadEndsThemAll() {
+        var r = EditRecords()
+        let a = r.began("a"); r.ended(r.began("b"), ok: false, at: t0)
+        let n = r.sequence
+        r.loaded()
+        XCTAssertFalse(r.pending(now: t0)); XCTAssertGreaterThan(r.sequence, n, "no save from before covers what plays now")
+        XCTAssertFalse(r.ended(a, ok: false, at: t0)); XCTAssertFalse(r.open, "the old preset's edit says nothing about this one"); XCTAssertEqual(r.failures, 1)
+    }
+    func testWhatASaveCoversAndAnAnswerKnows() {
+        var r = EditRecords()
+        let n = r.sequence, ask = r.asked()
+        XCTAssertFalse(r.newer("a", than: ask))
+        let e = r.began("a"); XCTAssertGreaterThan(r.sequence, n); XCTAssertTrue(r.newer("a", than: ask)); XCTAssertEqual(r.newer(than: ask), ["a"])
+        r.ended(e, ok: true, at: t0); XCTAssertTrue(r.newer("a", than: ask), "asked before it was made")
+        let f = r.began("b"), between = r.asked(); r.ended(f, ok: true, at: t0); XCTAssertTrue(r.newer("b", than: between), "asked before the pedal took it"); XCTAssertFalse(r.newer("a", than: r.asked()))
+        let m = r.sequence; r.changedOnPedal(); XCTAssertGreaterThan(r.sequence, m); XCTAssertFalse(r.open)
+    }
+    func testNothingSentIsNoEdit() {
+        var r = EditRecords()
+        r.cancelled(r.began("a")); XCTAssertFalse(r.pending(now: t0))
     }
 }
 
@@ -182,7 +212,9 @@ final class PresetOrderTests: XCTestCase {
         var k = PresetKnowledge()
         XCTAssertTrue(k.allowsCurrentPresetActions)
         XCTAssertEqual(k.header(number: 22, name: "JP2C Lead 3").number, "Preset 22")
-        k.moveReadFailed()
+        k.readFailed(); XCTAssertTrue(k.allowsCurrentPresetActions, "nothing was under way")
+        k.changeBegins(); XCTAssertTrue(k.changing); XCTAssertFalse(k.unknown); XCTAssertFalse(k.allowsCurrentPresetActions); XCTAssertFalse(k.header(number: 5, name: "Clean").number.contains("5"))
+        k.readFailed()
         XCTAssertTrue(k.unknown)
         XCTAssertFalse(k.allowsCurrentPresetActions, "Save, Save as, Discard and Rename stay off")
         XCTAssertEqual(k.header(number: 22, name: "JP2C Lead 3").number, "Preset ?")
@@ -190,7 +222,7 @@ final class PresetOrderTests: XCTestCase {
         XCTAssertEqual(PresetKnowledge.status, "Current preset unknown: Refresh to read it")
         k.stateRead()
         XCTAssertFalse(k.unknown, "a successful state read clears it")
-        k.moveReadFailed(); k.reset()
+        k.changeBegins(); k.readFailed(); k.reset()
         XCTAssertFalse(k.unknown, "disconnecting clears it")
     }
 }

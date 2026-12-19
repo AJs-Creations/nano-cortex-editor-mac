@@ -66,7 +66,11 @@ final class LiveReportsTests: XCTestCase {
 
     func testBareStateChangeKeepsTheModels() {
         XCTAssertEqual(report("06 C0 08 01 1F 00 00 00"), .stateChanged(keepModels: true))
-        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09, 0x20, 0x01], 31), .stateChanged(keepModels: true), "the gate's enable slot: read back like Electron")
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x0A, 0x20, 0x01], 31), .stateChanged(keepModels: true), "an enable slot the editor doesn't know")
+    }
+    func testTheGatesSwitch() {
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09, 0x20, 0x01], 31), .gateEnabled(false))
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09], 31), .gateEnabled(true), "on = 0, left out")
     }
 
     // MARK: 64, 94, 66
@@ -251,11 +255,12 @@ final class LiveReportsTests: XCTestCase {
         _ = try await session.connect()
         let idle = await session.isBusy
         XCTAssertFalse(idle)
+        await pedal.holdStates(true); let before = await pedal.writes.count
         async let st = session.requestState()
-        try await Task.sleep(for: .milliseconds(50))
+        while await pedal.writes.count == before { try await Task.sleep(for: .milliseconds(2)) }
         let busy = await session.isBusy
         XCTAssertTrue(busy)
-        _ = try await st
+        await pedal.holdStates(false); _ = try await st
         let after = await session.isBusy
         XCTAssertFalse(after)
     }

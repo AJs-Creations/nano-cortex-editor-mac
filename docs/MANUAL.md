@@ -60,6 +60,8 @@ this off in Settings → [Advanced](#advanced).
    Privacy & Security → Bluetooth**.
 
 Syncing takes about two seconds: the preset names, the capture and cab slots and the current preset.
+If it fails, the card says why; **Try again** reads the pedal once more. Until it has been read, nothing can be saved,
+renamed, deleted, moved or assigned.
 
 If connecting doesn't get anywhere, the card says why while it keeps trying: Bluetooth is off, the app isn't allowed
 to use Bluetooth, or no pedal has turned up after about 20 seconds. **Troubleshooting** under the message opens
@@ -101,7 +103,7 @@ Settings → Device).
 
 <img src="images/sidebar.png" alt="The preset list with a filter field, the current preset highlighted, and the Footswitches strip with IA, IB, IIA and IIB below" width="249">
 
-The 64 presets with their numbers; empty slots read *Empty*. Type in **Filter presets** to narrow the list by name or
+The 64 presets with their numbers; the ones the pedal lists as empty read *Empty*. Type in **Filter presets** to narrow the list by name or
 number. Under the list, the **Footswitches** strip shows which preset each footswitch slot holds (see
 [Footswitches](#6-footswitches)).
 
@@ -146,7 +148,8 @@ preset:
 
 <img src="images/switch-prompt.png" alt="Save changes to JP2C Lead? Switching presets discards edits that haven't been saved to the pedal. Cancel, Don't save, Save and switch" width="420">
 
-**Save** (⌘S) writes the live sound into the current preset.
+**Save** (⌘S) writes the live sound into the current preset. It waits until your last edits are on the pedal; if one did not
+arrive, nothing is saved, the editor reads the pedal again and says so.
 
 **Save as…** (⇧⌘S) writes the current sound, including unsaved edits, into another slot under a new name, then
 switches to it. The preset you started from keeps what it had. Pick a slot (empty ones are at the end) and press
@@ -158,7 +161,8 @@ switches to it. The preset you started from keeps what it had. Pick a slot (empt
 stored preset immediately; no Save needed.
 
 **Delete** (**Pedal → Delete Preset…** or the row's menu): the slot becomes empty. There is no undo; if you might want
-it back, use Save as… to copy it to a free slot first.
+it back, use Save as… to copy it to a free slot first. An empty preset may still show the names of the capture and cab it once
+had, switched off: that is what the pedal loads.
 
 **Discard** (header button or **Pedal → Discard Edits…**) throws your unsaved edits away and reloads the preset as it
 was last saved:
@@ -171,10 +175,12 @@ opens Save as with that slot picked), **Assign to footswitch IA / IB / IIA / IIB
 **Reordering.** Drag a preset onto another row to move it there; the presets in between shift by one place (an
 insert, not a swap). The row under the pointer shows a ⋮⋮ grip at its right end as a hint; you can drag by it or by
 any other part of the row. It works with the filter on, too. With unsaved edits the editor asks first, as for a switch. After
-the move it reads the preset list and the current preset back from the pedal, so what you see is the pedal's order. If
-that read fails, the header shows **Preset ?** and Save, Save as, Rename and Discard stay off until a read succeeds
-(**Refresh**, or pick a preset). Check your footswitch assignments after moving presets. Reordering is off while a
-slot usage scan (**Usage…** in the Capture inspector) runs.
+the move it reads the preset list and the current preset back from the pedal, so what you see is the pedal's order. Until
+both are in, a moment as a rule, nothing can be changed, saved or assigned. If the current preset can't be read, the header
+shows **Preset ?** and that stays so until a read succeeds: the editor tries again by itself, or use **Refresh**, or pick a
+preset. When the new list can't be read after moving, saving, renaming or deleting, the sidebar
+says so and offers **Try again**; until then presets go by their numbers and can't be chosen, saved or renamed. Check your
+footswitch assignments after moving presets. Reordering is off while a slot usage scan (**Usage…** in the Capture inspector) runs.
 
 **Changes on the pedal itself** show up as you make them: turning a knob, switching an effect with a footswitch (or the
 expression pedal's switch, or a MIDI CC over USB), or moving the expression pedal updates the knobs and lights in the
@@ -219,6 +225,7 @@ The **Amp** section has Gain, Bass, Mid, Treble, Level and **Capture volume** (d
 lists the 25 capture slots, named **1A–5E** (bank and position). Click a slot to use it in this preset. A small
 number on a slot tells how many presets use it, after a scan: **Usage…** switches through every preset to find out
 (save or discard your edits first) and lists which presets each slot feeds and which slots are free.
+A scan that stops early shows nothing, because a preset it missed may use any slot.
 
 **Load from library…** opens the pedal's library, factory captures and your own:
 
@@ -238,7 +245,8 @@ Info shows **Open in Cortex Cloud** there instead, which opens the capture's pag
 
 <img src="images/inspector-cab.png" alt="The Cab / IR inspector: Level, High pass and Low pass knobs, the microphone and position pickers, the five cab slots, and From the library with a search box, factory cabs and your IRs, each with a ▶ button" width="1000">
 
-**Tone**: Level, High pass and Low pass. **Microphone**: five mics and positions 1–6. Note that mic and position
+**Tone**: Level, High pass and Low pass. A **?** on one of them means that the pedal doesn't report it (the cab is off, or
+plays straight from the library): click it to type a value. **Microphone**: five mics and positions 1–6. Note that mic and position
 are stored **in the cab slot itself**: changing them changes every preset that uses the slot, and no save is needed.
 **Cabs and IRs on the pedal** lists the five cab slots; **Bypass cab** turns the cab off; **Load from library…** works
 as for captures.
