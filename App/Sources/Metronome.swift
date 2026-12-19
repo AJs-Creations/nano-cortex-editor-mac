@@ -121,6 +121,14 @@ final class Metronome {
     }
     /// `PedalStore.loads.scope`: another one means that another sound was loaded since. Set by `PedalStore.attach`.
     var editScope: () -> Int = { 0 }
+    /// What is typed into the window's tempo field is for the sound it was begun on, while it follows the preset.
+    private var fieldScope: Int { tempoFollowsPreset ? editScope() : 0 }
+    func fieldText(_ entry: KnobEntry?) -> String { if let entry, entry.scope == fieldScope { entry.text } else { "\(bpm)" } }
+    func typing(_ text: String, in entry: KnobEntry?) -> KnobEntry {
+        var e = entry.flatMap { $0.scope == fieldScope ? $0 : nil } ?? KnobEntry(text: "\(bpm)", scope: fieldScope)
+        e.type(text); return e
+    }
+    func typed(_ entry: KnobEntry?) { if let v = entry?.submitted(in: fieldScope).flatMap({ Int($0) }) { set(bpm: v) } }
     @ObservationIgnored private var heldIn: Int?
     /// The tempo slider is taken, or let go. While it follows the preset it changes only the one it was taken for (DECISIONS #56).
     func holdSlider(_ held: Bool) { heldIn = held ? editScope() : nil }

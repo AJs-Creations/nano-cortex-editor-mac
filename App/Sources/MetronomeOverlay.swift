@@ -102,20 +102,20 @@ private struct MetroDivider: View {
 private struct TempoControl: View {
     @Environment(Metronome.self) private var metro
     @Environment(PedalStore.self) private var store
-    @State private var bpmText = ""
+    /// Open while something is typed (KnobEntry).
+    @State private var entry: KnobEntry?
     @FocusState private var bpmFocused: Bool
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 16) {
                 Button { metro.set(bpm: metro.bpm - 1) } label: { Image(systemName: "minus") }.buttonStyle(ThemedButton())
-                TextField("", text: $bpmText, onCommit: { if let v = Int(bpmText) { metro.set(bpm: v) }; bpmText = "\(metro.bpm)" })
+                TextField("", text: Binding(get: { metro.fieldText(entry) }, set: { entry = metro.typing($0, in: entry) }), onCommit: { commit() })
                     .textFieldStyle(.plain).font(Theme.font(56, .semibold)).monospacedDigit().foregroundStyle(metro.running ? Theme.accentHi : Theme.text).multilineTextAlignment(.center)
                     .frame(width: 136, height: 64)
                     .focused($bpmFocused)
-                    .onExitCommand { bpmText = "\(metro.bpm)"; bpmFocused = false }
+                    .onExitCommand { entry = nil; bpmFocused = false }
                     .onChange(of: bpmFocused) { _, f in metro.editingField = f ? "bpm" : (metro.editingField == "bpm" ? nil : metro.editingField) }
-                    .onAppear { bpmText = "\(metro.bpm)" }.onChange(of: metro.bpm) { _, v in bpmText = "\(v)" }
-                    .onChange(of: store.loads.scope) { if metro.tempoFollowsPreset { bpmText = "\(metro.bpm)" } }   // typed for the preset before
+                    .onChange(of: metro.bpm) { entry = nil }
                 Button { metro.set(bpm: metro.bpm + 1) } label: { Image(systemName: "plus") }.buttonStyle(ThemedButton())
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -129,6 +129,7 @@ private struct TempoControl: View {
                 .tint(Theme.accent).frame(width: 320).padding(.top, MetroLayout.rowGap)
         }
     }
+    private func commit() { let typed = entry; entry = nil; metro.typed(typed) }
 }
 
 /// The overlay's Output field.
