@@ -231,6 +231,26 @@ final class PresetListTests: XCTestCase {
         await s.sessionLost(); await pedal.mutate { p in p.captureNames = p.captureNames.map { "New " + $0 } }; await pedal.setReplyDelay(2); await s.startSession()
         guard case .failure = await asking.value else { return XCTFail("answered") }; await s.disconnect()
     }
+    /// "Unsaved" from the last connection opens no question about a preset that has not been read.
+    func testTheOldMarkAsksNothingBeforeTheFirstRead() async throws {
+        let s = store(); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal); while await s.session!.isBusy { try await Task.sleep(for: .milliseconds(3)) }
+        s.dirty = true; await s.sessionLost(); await pedal.setReplyDelay(300); let from = await pedal.writes.count, back = Task { await s.startSession() }
+        try await until("the question") { await pedal.writes.count > from }
+        s.selectPreset(4); XCTAssertNil(s.pendingPreset); XCTAssertTrue(s.notice?.contains("still reading") == true, s.notice ?? "silent"); await back.value; XCTAssertNil(s.pendingPreset); await s.disconnect()
+    }
+    /// A footswitch brings a fresh state, the lists are still missing: an edit neither shows nor goes out. Once the first read has
+    /// failed, a state alone doesn't put the sound back on screen: the card with "Try again" stays.
+    func testAStateAloneIsNoFirstRead() async throws {
+        let s = store(); await s.connect(demo: true, demoReplyMs: 2); let pedal = try XCTUnwrap(s.demoPedal); while await s.session!.isBusy { try await Task.sleep(for: .milliseconds(3)) }
+        func press(_ i: Int) async { await pedal.mutate { $0.presetIndex = i }; await pedal.notifyAsPedal(type: 29, body: ProtoWriter().int(1, 1).int(4, UInt64(i)).build()) }
+        await s.sessionLost(); await pedal.setListAnswer { _ in nil }; let from = await pedal.writes.count, back = Task { await s.startSession() }; try await until("the question") { await pedal.writes.count > from }
+        await press(5); try await until("the fresh state") { s.presetIndex == 5 && !s.loads.loading }
+        let gain = s.amp[.gain]; s.notice = nil; s.setAmp(.gain, 3, commit: true); XCTAssertEqual(s.amp[.gain], gain, "nothing shows that did not happen"); XCTAssertTrue(s.notice?.contains("still reading") == true, s.notice ?? "silent")
+        await back.value; guard case .failed = s.firstRead else { return XCTFail("\(s.firstRead)") }; XCTAssertNil(s.state)
+        let asked = await pedal.writes.filter { $0 == Writes.stateRequest }.count; await press(7); try await until("the state") { await pedal.writes.filter { $0 == Writes.stateRequest }.count > asked }
+        try await Task.sleep(for: .milliseconds(150)); XCTAssertNil(s.state, "the card stays")
+        let sent = await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) }; XCTAssertTrue(Self.questions.isSuperset(of: sent), "\(sent)"); await s.disconnect()
+    }
     /// All the lists and no state: zeros would pass for preset 1.
     func testListsWithoutAStateAreNoFirstRead() async throws {
         let s = store(); s.prepareDemoPedal = { p in await p.mutate { $0.presetIndex = 20 }
