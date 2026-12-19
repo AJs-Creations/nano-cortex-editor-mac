@@ -205,21 +205,28 @@ extension PedalStore {
 
     private func count(_ kind: String) { live.applied[kind, default: 0] += 1 }
 
+    /// A report for a control. `differs` from what is shown: turned on the pedal, because it doesn't say back what the editor
+    /// wrote (PROTOCOL-NOTES, the write table), so a save that has gone out doesn't cover it. That counts also while the
+    /// control is held, when the report isn't shown yet: it is read again (`read`) once the control is let go. True when it is held.
+    private func turned(_ key: String, differs: Bool, read: (() -> Void)? = nil) -> Bool { turned(differs: differs, held: { self.held(key) }, read: read) }
+    private func turned(differs: Bool, held: @escaping () -> Bool, read: (() -> Void)? = nil) -> Bool {
+        if differs { live.edits.changedOnPedal() }
+        guard held() else { return false }
+        if differs { Task { while held() { try? await Task.sleep(for: .milliseconds(50)) }; if let read { read() } else { scheduleStateRefresh(keepModels: true) } } }
+        return true
+    }
     private func applyControl(_ c: LiveControl, raw: Int) {
         count("control")
         switch c {
         case .amp(let k):
-            guard !held("amp:\(k.rawValue)") else { return }
-            if amp[k] != raw { live.edits.changedOnPedal() }
+            if turned("amp:\(k.rawValue)", differs: amp[k] != raw) { return }
             amp[k] = raw
             switch k { case .gain: state?.gain = raw; case .level: state?.level = raw; case .bass: state?.bass = raw; case .mid: state?.mid = raw; case .treble: state?.treble = raw }
         case .captureVolume:
-            guard !held("capture-volume") else { return }
-            if Capture.dbToRaw(captureVolumeDb) != raw { live.edits.changedOnPedal() }
+            if turned("capture-volume", differs: Capture.dbToRaw(captureVolumeDb) != raw) { return }
             captureVolumeDb = Capture.rawToDb(raw); state?.captureVolumeRaw = raw
         case .gateReduction:
-            guard !held("gate-reduction") else { return }
-            if gate != GateReduction(raw: raw) { live.edits.changedOnPedal() }
+            if turned("gate-reduction", differs: gate != GateReduction(raw: raw)) { return }
             gate = GateReduction(raw: raw); state?.gate = gate
         }
     }
@@ -230,10 +237,11 @@ extension PedalStore {
         guard var b = blocks[slot], b.unknownId == nil, let m = b.model, let (index, p) = m.param(wire: wire) else { return false }
         count("fxParam")
         live.recentFXParam = (raw, Date())
-        guard !held("fx:\(slot.rawValue):\(index)") else { return true }
         let value = Self.paramValue(Double(raw) / 255, meta: p.meta)
+        // Half a step of the pedal's is the same value, rounded.
+        let differs = index >= b.values.count || b.values[index] != value && abs(Double(FXParams.normalized(b.values[index], meta: p.meta)) * 255 - Double(raw)) > 0.5
+        if turned("fx:\(slot.rawValue):\(index)", differs: differs, read: { self.readAfterEnable(slot) }) { return true }   // the state doesn't have it
         guard index >= b.values.count || b.values[index] != value else { return true }
-        if index >= b.values.count || abs(Double(FXParams.normalized(b.values[index], meta: p.meta)) * 255 - Double(raw)) > 0.5 { live.edits.changedOnPedal() }   // not our own write, rounded
         b.set(value, at: index, preset: presetIndex)
         blocks[slot] = b
         saveCurrentValues(slot)   // only this value is now known: a saved set stays marked as saved
@@ -245,10 +253,10 @@ extension PedalStore {
 
     private func applyEnable(_ slot: Slot, on: Bool) {
         count("enable")
-        if live.bypass.keepsLocal("on:\(slot.rawValue)", reportedOn: on, preset: presetIndex, now: Date()) { return }
         guard var b = blocks[slot] else { return }
+        if turned(differs: b.on != on, held: { self.live.bypass.keepsLocal("on:\(slot.rawValue)", reportedOn: on, preset: self.presetIndex, now: Date()) }) { return }
         let turnedOn = on && !b.on
-        if b.on != on { live.edits.changedOnPedal(); b.on = on; blocks[slot] = b }
+        if b.on != on { b.on = on; blocks[slot] = b }
         state?.fx[slot.rawValue]?.on = on
         if turnedOn, b.model != nil, b.unknownId == nil { readAfterEnable(slot) }   // the pedal reports an effect only while it is on
     }

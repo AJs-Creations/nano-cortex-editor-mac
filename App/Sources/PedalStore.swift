@@ -1040,7 +1040,7 @@ final class PedalStore {
             guard let self, !Task.isCancelled else { return }
             self.enableReads[slot] = nil
             guard self.connected, let session = self.session, let b = self.blocks[slot], b.on, b.unknownId == nil, !(b.model?.params.isEmpty ?? true) else { return }
-            await session.readFXParams([slot])
+            await session.readFXParams([slot], asked: self.live.edits.asked())
         }
     }
 
