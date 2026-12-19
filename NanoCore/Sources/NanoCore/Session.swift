@@ -84,6 +84,8 @@ public actor Session {
     private var statesAsked: [Int] = []
     private enum StateAnswers { case certain, doubtful, checking }
     private var stateAnswers = StateAnswers.certain
+    /// `clock` at each question for the lists that may still be answered, and at the last message that can change them.
+    private var listsAsked: [Int] = [], listChangedAt = 0
     /// Last known footswitch assignments (state dumps, device-side changes): field 9 of a preset change needs them.
     public private(set) var footswitch: Footswitches?
 
@@ -111,12 +113,24 @@ public actor Session {
 
     /// Re-reads everything the initial sync reads: preset, capture and IR names plus the current state.
     public func readAll() async throws -> (Metadata, StateDump) {
-        let reply = try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: 10)
-        let lists = try Self.complete(reply)
+        let (lists, reply) = try await askForLists(timeout: 10)
         guard StateDump.isState(reply) else { throw TransportError.refused("the pedal did not say which preset is loaded") }
         return (lists, StateDump.parse(reply))
     }
 
+    /// The lists as they are after everything that went out before. Answers carry no number: when one to a question from before
+    /// the last change may still come, as many more answers have to agree. One of them at least was asked for afterwards then.
+    private func askForLists(timeout: TimeInterval) async throws -> (Metadata, [UInt8]) {
+        let old = listsAsked.filter { $0 < listChangedAt }.count
+        var heard: Metadata?, same = 0
+        for _ in 0...(old == 0 ? 0 : old + 2) {
+            let reply = try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: timeout)
+            let lists = try Self.complete(reply)
+            same = lists == heard ? same + 1 : 1; heard = lists
+            if same > old { return (lists, reply) }
+        }
+        throw TransportError.refused("the pedal's answers about its presets did not agree")
+    }
     private static func complete(_ reply: [UInt8]) throws -> Metadata {
         guard let m = Metadata.complete(reply) else { throw TransportError.refused("the pedal's lists of presets and slots were not complete") }
         return m
@@ -139,7 +153,7 @@ public actor Session {
         queue.removeAll()
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: TransportError.notConnected) } }
         waiters.removeAll()
-        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain
+        resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain; listsAsked = []
         emit.yield(.disconnected)
     }
 
@@ -150,6 +164,7 @@ public actor Session {
         guard let (body, type) = reassembler.feed(packet) else { return }
         if type == 2 { footswitch = StateDump.parse(body).footswitch; presetUnread = false }
         let lists = type == 2 && Metadata.hasLists(body)
+        if lists, !listsAsked.isEmpty { listsAsked.removeFirst() }
         let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst()
@@ -279,6 +294,7 @@ public actor Session {
                 if Frame.type(of: job.bytes) == 1 {
                     if !statesAsked.isEmpty { stateAnswers = .doubtful }
                     statesAsked.append(clock)
+                    if job.bytes == Writes.metadataRequest { listsAsked.append(clock) }
                 }
                 do { try await transport.write(job.bytes); ok = true }
                 catch { emit.yield(.log("ERROR: write failed for \(job.label): \(error)")) }
@@ -358,8 +374,11 @@ public actor Session {
         cancelFXParamReads()
     }
     /// The same for what the editor is about to write.
+    /// Save, delete, rename and move: what can change an entry of the preset list.
+    private static let listChanges: Set<UInt32> = [3, 50, 111, PresetMove.request]
     private func noteLoad(_ bytes: [UInt8]) {
         let f = Frame.body(of: bytes).map(ProtoFields.parse)
+        if let type = Frame.type(of: bytes), Self.listChanges.contains(type) { clock += 1; listChangedAt = clock }
         switch Frame.type(of: bytes) {
         case MessageType.setPresetSlots.rawValue:   // a preset change, or a footswitch assignment (-1), which reloads the same one
             let i = Int32(truncatingIfNeeded: f?.int(4) ?? 0); presetLoads(i < 0 ? loadedIndex : Int(i))
@@ -477,9 +496,7 @@ public actor Session {
         return f.int(4) == 1
     }
     /// Re-reads the names (presets, captures, IRs) without touching the current preset.
-    public func requestMetadata() async throws -> Metadata {
-        try Self.complete(try await request(Writes.metadataRequest, label: "FE metadata request", expecting: 2, timeout: 10))
-    }
+    public func requestMetadata(timeout: TimeInterval = 10) async throws -> Metadata { try await askForLists(timeout: timeout).0 }
 
     public func rename(index: Int, name: String) async throws -> Bool {
         let reply = try await request(Messages.renamePreset(index: index, name: name), label: "Rename preset \(index + 1) to \"\(name)\"", expecting: 112)

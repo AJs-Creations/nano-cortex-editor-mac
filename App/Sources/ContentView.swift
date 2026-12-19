@@ -374,9 +374,17 @@ struct Sidebar: View {
                 HStack(alignment: .firstTextBaseline) {
                     SectionLabel(text: "Presets")
                     Spacer()
-                    Text("\(store.presetNames.indices.filter { !store.presetIsEmpty($0) }.count) of 64").font(Theme.font(11)).foregroundStyle(Theme.faint)
+                    Text(store.positions == .unknown ? "" : "\(store.presetNames.indices.filter { !store.presetIsEmpty($0) }.count) of 64").font(Theme.font(11)).foregroundStyle(Theme.faint)
                 }
                 SearchField(prompt: "Filter presets", text: $filter)
+                if store.positions == .unknown {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("The preset list could not be read after the last change, so which preset is where is not known.")
+                            .font(Theme.font(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                        Button("Try again") { store.refresh() }.buttonStyle(ThemedButton())
+                    }
+                    .accessibilityElement(children: .contain).accessibilityIdentifier("positionsUnknown")
+                }
             }
             .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 8)
             ScrollViewReader { proxy in

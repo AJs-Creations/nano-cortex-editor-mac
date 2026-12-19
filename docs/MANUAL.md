@@ -176,8 +176,9 @@ insert, not a swap). The row under the pointer shows a ⋮⋮ grip at its right 
 any other part of the row. It works with the filter on, too. With unsaved edits the editor asks first, as for a switch. After
 the move it reads the preset list and the current preset back from the pedal, so what you see is the pedal's order. If
 that read fails, the header shows **Preset ?** and Save, Save as, Rename and Discard stay off until a read succeeds
-(**Refresh**, or pick a preset). Check your footswitch assignments after moving presets. Reordering is off while a
-slot usage scan (**Usage…** in the Capture inspector) runs.
+(**Refresh**, or pick a preset). When the new list can't be read after moving, saving, renaming or deleting, the sidebar
+says so and offers **Try again**; until then presets go by their numbers and can't be chosen, saved or renamed. Check your
+footswitch assignments after moving presets. Reordering is off while a slot usage scan (**Usage…** in the Capture inspector) runs.
 
 **Changes on the pedal itself** show up as you make them: turning a knob, switching an effect with a footswitch (or the
 expression pedal's switch, or a MIDI CC over USB), or moving the expression pedal updates the knobs and lights in the

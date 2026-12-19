@@ -138,6 +138,7 @@ final class AgentBridge {
             let load = store.loads.load, pedal = MCPRules.needsPedal(name)
             // Nothing is told or done before this connection's first read is complete: what is still shown is the last one's.
             if pedal { try await firstRead() }
+            if Self.byPosition.contains(name) { try await positionsRead() }
             let list = store.firstRead.number
             let acts = tool.kind == .live || tool.kind == .confirm || (name == "get_slot_usage" && a["scan"]?.boolValue == true)
             let needsPreset = acts || name == "get_current_preset" || name == "cloud_preview"
@@ -171,6 +172,16 @@ final class AgentBridge {
     /// The live tools that edit the preset. One whose preset is gone by the end has changed nothing that lasts.
     static let presetEdits: Set<String> = ["apply_tone", "set_amp", "set_effect", "set_effect_param", "set_gate", "set_cab_tone",
                                            "use_capture_slot", "use_cab_slot", "set_tempo"]
+
+    /// The tools that go by the place of a preset, or tell it. While a change is on its way they wait for its end; without a list
+    /// after it they say that it is not known.
+    static let byPosition: Set<String> = ["list_presets", "select_preset", "save", "save_as", "rename", "assign_footswitch", "get_slot_usage"]
+    private func positionsRead() async throws {
+        await store.changeEnds(within: 8)
+        if let why = store.positionsRefusal { throw MCPRefusal(why) }
+    }
+    /// The name of the current preset goes by its place as well; its sound doesn't.
+    private var currentName: JSONValue { store.positions == .known ? .string(store.presetName(store.presetIndex)) : .null }
 
     private func firstRead() async throws {
         _ = await until(seconds: 5) { !self.store.connected || self.store.firstRead != .reading }
@@ -416,7 +427,7 @@ final class AgentBridge {
         return ["editor": ["edition": "native", "version": .string(Self.version)],
                 "connected": .bool(connected),
                 "pedal": connected ? ["name": .string(store.demo ? "Demo pedal" : store.pedalName), "firmware": store.state?.firmware.map(JSONValue.string) ?? .null] : .null,
-                "preset": connected ? ["number": .number(Double(store.presetIndex + 1)), "name": .string(store.presetName(store.presetIndex)), "unsaved": .bool(store.dirtyForPrompt)] : .null,
+                "preset": connected ? ["number": .number(Double(store.presetIndex + 1)), "name": currentName, "unsaved": .bool(store.dirtyForPrompt)] : .null,
                 "audition": audition,
                 "cloud": ["signedIn": store.demo ? true : cloud.signedIn.map(JSONValue.bool) ?? .null],
                 "assistants": ["clients": .array((server?.clientNames ?? []).map(JSONValue.string))]]
@@ -430,7 +441,7 @@ final class AgentBridge {
     func currentPreset() -> JSONValue {
         let s = store, c = s.cab, factoryCab = s.state?.cabMicAndPosition != nil
         let i = s.presetIndex
-        return ["number": .number(Double(i + 1)), "name": .string(s.presetName(i)), "unsaved": .bool(s.dirtyForPrompt),
+        return ["number": .number(Double(i + 1)), "name": currentName, "unsaved": .bool(s.dirtyForPrompt),
                 "amp": ampJSON(),
                 "capture": ["on": .bool(s.captureOn), "slot": s.captureFromLibrary ? .null : s.captureSlot.map { .number(Double($0)) } ?? .null,
                             "name": .string(s.captureName), "fromLibrary": .bool(s.captureFromLibrary)],
@@ -593,9 +604,11 @@ final class AgentBridge {
         if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
         let i = store.presetIndex, name = store.presetName(i)
         if let r = MCPRules.save(unsaved: store.dirtyForPrompt, number: i + 1, messages: messages) { throw r }
+        let seen = store.listSeen
         guard try await confirm("save", askedBy: client, title: "Save changes to preset \(i + 1) “\(name)”?",
                             lines: ["The unsaved edits are written into this preset on the pedal, replacing what it has stored."], button: "Save")
         else { throw MCPRefusal(errors.cancelled) }
+        if let why = store.positionsRefusal(since: seen) { throw MCPRefusal(why) }   // the question may have been open for minutes
         guard await store.save() else { throw MCPRefusal("The pedal did not save the preset (see the editor's message).") }
         let summary = "saved preset \(i + 1) “\(store.presetName(i))”"
         return (["saved": true, "number": .number(Double(i + 1)), "name": .string(store.presetName(i))], summary)
@@ -700,8 +713,10 @@ final class AgentBridge {
         var lines: [String] = []
         if let now = store.footswitch?[fs] { lines.append("Footswitch \(fs.label) plays preset \(now + 1) “\(store.presetName(now))” now.") }
         if store.dirtyForPrompt { lines.append("The current preset has unsaved edits; the editor asks about them next (the pedal reloads it when it assigns).") }
+        let seen = store.listSeen
         guard try await confirm("assign_footswitch", askedBy: client, title: "Assign preset \(number) “\(store.presetName(index))” to footswitch \(fs.label)?", lines: lines, button: "Assign")
         else { throw MCPRefusal(errors.cancelled) }
+        if let why = store.positionsRefusal(since: seen) { throw MCPRefusal(why) }
         // The path of the user's click: with unsaved edits the editor's own prompt first (requestAssignment).
         // The answer is what the pedal did, not what the footswitch already showed (review #7).
         store.lastAssignmentChoice = nil; store.assignmentTask = nil

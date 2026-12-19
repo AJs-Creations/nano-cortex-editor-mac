@@ -335,7 +335,10 @@ public actor FakePedal: NanoTransport {
 
     // Replies are queued during write() and emitted later, in order, like the real pedal's notifications.
     private var pending: [(body: [UInt8], type: UInt32)] = []
-    private func reply(body: [UInt8], type: UInt32) { pending.append((body, type)) }
+    private func reply(body: [UInt8], type: UInt32) { if !lostReplies.contains(type) { pending.append((body, type)) } }
+    /// These answers get lost on their way; what was asked for is done all the same.
+    public func loseReplies(_ types: Set<UInt32>) { lostReplies = types }
+    private var lostReplies: Set<UInt32> = []
     private func dirty(_ on: Bool) { state.dirty = on; reply(body: on ? ProtoWriter().int(3, 1).build() : [], type: 115) }
     /// After an edit the pedal reports whether the preset still matches what is saved: an edit put back is clean again.
     private func edited() {

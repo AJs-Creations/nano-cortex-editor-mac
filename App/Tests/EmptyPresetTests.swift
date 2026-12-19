@@ -43,11 +43,15 @@ final class EmptyPresetTests: XCTestCase {
         let here = s.metadata, there = try await s.session?.requestMetadata(); XCTAssertEqual(here, there, "as the pedal has it")
         let deleted = await s.deletePreset(index: 41); XCTAssertNil(deleted); XCTAssertTrue(s.presetIsEmpty(41)); await rig.close()
     }
-    /// No answer to a save: the preset may be in use now.
+    /// No answer to a save: the preset may be in use now, and the list then says it.
     func testASaveWithoutAnAnswerMayHaveUsedIt() async throws {
-        let rig = try await StoreRig(), s = rig.store; s.selectPreset(40); try await rig.until("preset 41") { s.presetIndex == 40 && !s.loads.loading }
-        await rig.pedal.setReplyDelay(60_000); let saved = await s.save(); XCTAssertFalse(saved); XCTAssertFalse(s.presetIsEmpty(40))
-        let why = await s.saveAs(index: 41, name: "Maybe there"); XCTAssertNotNil(why); XCTAssertFalse(s.presetIsEmpty(41)); await rig.close()
+        for other in [false, true] {
+            let rig = try await StoreRig(), s = rig.store, i = other ? 41 : 40; await rig.pedal.rememberPresets()
+            s.selectPreset(40); try await rig.until("preset 41") { s.presetIndex == 40 && !s.loads.loading }; XCTAssertTrue(s.presetIsEmpty(i)); await rig.pedal.loseReplies([4])
+            if other { let why = await s.saveAs(index: 41, name: "Maybe there"); XCTAssertNotNil(why) } else { let saved = await s.save(); XCTAssertFalse(saved) }
+            XCTAssertFalse(s.presetIsEmpty(i)); XCTAssertFalse(s.openSaveAs(), "not before the list"); s.saveAsOpen = false
+            try await rig.until("the list") { s.presetListRefusal == nil }; XCTAssertEqual(s.presetNames[i], other ? "Maybe there" : "Preset 41"); XCTAssertFalse(s.presetIsEmpty(i)); XCTAssertTrue(s.openSaveAs()); await rig.close()
+        }
     }
     /// An empty preset can load the names of an old capture and cab, bypassed: the editor shows them, and nothing as playing.
     func testALoadedEmptyPresetShowsWhatThePedalReports() async throws {
