@@ -103,7 +103,7 @@ Settings → Device).
 
 <img src="images/sidebar.png" alt="The preset list with a filter field, the current preset highlighted, and the Footswitches strip with IA, IB, IIA and IIB below" width="249">
 
-The 64 presets with their numbers; empty slots read *Empty*. Type in **Filter presets** to narrow the list by name or
+The 64 presets with their numbers; the ones the pedal lists as empty read *Empty*. Type in **Filter presets** to narrow the list by name or
 number. Under the list, the **Footswitches** strip shows which preset each footswitch slot holds (see
 [Footswitches](#6-footswitches)).
 
@@ -160,7 +160,8 @@ switches to it. The preset you started from keeps what it had. Pick a slot (empt
 stored preset immediately; no Save needed.
 
 **Delete** (**Pedal → Delete Preset…** or the row's menu): the slot becomes empty. There is no undo; if you might want
-it back, use Save as… to copy it to a free slot first.
+it back, use Save as… to copy it to a free slot first. An empty preset may still show the names of the capture and cab it once
+had, switched off: that is what the pedal loads.
 
 **Discard** (header button or **Pedal → Discard Edits…**) throws your unsaved edits away and reloads the preset as it
 was last saved:
@@ -173,10 +174,12 @@ opens Save as with that slot picked), **Assign to footswitch IA / IB / IIA / IIB
 **Reordering.** Drag a preset onto another row to move it there; the presets in between shift by one place (an
 insert, not a swap). The row under the pointer shows a ⋮⋮ grip at its right end as a hint; you can drag by it or by
 any other part of the row. It works with the filter on, too. With unsaved edits the editor asks first, as for a switch. After
-the move it reads the preset list and the current preset back from the pedal, so what you see is the pedal's order. If
-that read fails, the header shows **Preset ?** and Save, Save as, Rename and Discard stay off until a read succeeds
-(**Refresh**, or pick a preset). Check your footswitch assignments after moving presets. Reordering is off while a
-slot usage scan (**Usage…** in the Capture inspector) runs.
+the move it reads the preset list and the current preset back from the pedal, so what you see is the pedal's order. Until
+both are in, a moment as a rule, nothing can be changed, saved or assigned. If the current preset can't be read, the header
+shows **Preset ?** and that stays so until a read succeeds: the editor tries again by itself, or use **Refresh**, or pick a
+preset. When the new list can't be read after moving, saving, renaming or deleting, the sidebar
+says so and offers **Try again**; until then presets go by their numbers and can't be chosen, saved or renamed. Check your
+footswitch assignments after moving presets. Reordering is off while a slot usage scan (**Usage…** in the Capture inspector) runs.
 
 **Changes on the pedal itself** show up as you make them: turning a knob, switching an effect with a footswitch (or the
 expression pedal's switch, or a MIDI CC over USB), or moving the expression pedal updates the knobs and lights in the

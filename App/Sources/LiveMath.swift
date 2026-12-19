@@ -217,21 +217,31 @@ enum ReorderRefusal: Equatable {
     }
 }
 
-/// Whether the editor knows which preset the pedal is on. A move can shift it; when the state read after a move fails,
-/// it doesn't, and what acts on "the current preset" (Save, Save as, Discard, Rename) stays off until a read succeeds.
+/// Whether the editor knows which preset the pedal is on, and what is on the footswitches. A move can shift both, so from the
+/// moment it goes out until a state asked for after it has been read, what acts on "the current preset" (Save, Save as,
+/// Discard, Rename) stays off (DECISIONS #59).
 struct PresetKnowledge: Equatable {
     static let message = "The editor doesn’t know which preset the pedal is on. Refresh (or pick a preset) to read it again."
     static let status = "Current preset unknown: Refresh to read it"
-    private(set) var unknown = false
+    /// `changing`: a move, or the delete of the loaded preset, went out, and no state asked for after it has been read yet.
+    private enum Number { case known, changing, unknown }
+    private var number = Number.known
+    var unknown: Bool { number == .unknown }
+    var changing: Bool { number == .changing }
 
-    mutating func moveReadFailed() { unknown = true }
-    /// Any current-state read that completes (Refresh, a preset switch, reconnecting).
-    mutating func stateRead() { unknown = false }
-    mutating func reset() { unknown = false }
+    mutating func changeBegins() { number = .changing }
+    mutating func readFailed() { if number == .changing { number = .unknown } }
+    /// Any current-state read that completes (after the change, Refresh, a preset switch, reconnecting).
+    mutating func stateRead() { number = .known }
+    mutating func reset() { number = .known }
 
-    var allowsCurrentPresetActions: Bool { !unknown }
+    var allowsCurrentPresetActions: Bool { number == .known }
     /// The header's "Preset N" and name.
-    func header(number: Int, name: String) -> (number: String, name: String) {
-        unknown ? ("Preset ?", "Not known yet") : ("Preset \(number)", name)
+    func header(number n: Int, name: String) -> (number: String, name: String) {
+        switch number {
+        case .known: ("Preset \(n)", name)
+        case .changing: ("Preset …", "Reading")
+        case .unknown: ("Preset ?", "Not known yet")
+        }
     }
 }

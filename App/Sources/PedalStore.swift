@@ -204,7 +204,8 @@ final class PedalStore {
     var presetNames: [String] { metadata?.presetNames ?? [] }
     var presetIndex: Int { state?.presetIndex ?? 0 }
     /// Footswitch slots IA, IB, IIA, IIB (0-based presets), from the state dump and footswitch presses.
-    var footswitch: Footswitches? { assignments == .unknown ? nil : state?.footswitch }
+    /// nil while a change that can shift them, or an assignment that may have been taken or not, is not read back.
+    var footswitch: Footswitches? { assignments == .unknown || !reorder.knowledge.allowsCurrentPresetActions ? nil : state?.footswitch }
     /// After a state: the session says whether an assignment that went out is settled by it, or still may go either way.
     func settleAssignments() async {
         guard assignments == .unknown, let session = rawSession, let now = await session.settledFootswitch, assignments == .unknown, rawSession === session else { return }
@@ -215,7 +216,22 @@ final class PedalStore {
     var cabSlotCount: Int { max(5, metadata?.irNames.count ?? 0) }
     /// Hardware-style label: banks 1–5 × A–E for the first 25, plain numbers beyond.
     static func slotLabel(_ slot: Int) -> String { slot <= 25 ? "\((slot - 1) / 5 + 1)\(["A", "B", "C", "D", "E"][(slot - 1) % 5])" : "\(slot)" }
-    func presetName(_ i: Int) -> String { i < presetNames.count && !presetNames[i].isEmpty ? presetNames[i] : "Empty" }
+    /// Free to save over, by the pedal's own list (`Metadata.emptyPresets`); never by the name, nor while the list may be out of date.
+    func presetIsEmpty(_ i: Int) -> Bool { positions == .known && metadata?.emptyPresets.contains(i) == true }
+    /// The same for the screen only, which keeps what it shows during a change.
+    func presetLooksEmpty(_ i: Int) -> Bool { positions != .unknown && metadata?.emptyPresets.contains(i) == true }
+    /// Where Save as goes unless told otherwise: the first free preset, else the next one (the sheet then warns).
+    var saveAsDefault: Int {
+        let count = max(64, presetNames.count)
+        return (0..<count).first { $0 != presetIndex && presetIsEmpty($0) } ?? (presetIndex + 1) % count
+    }
+    /// For the screen. A preset in use whose name can't be read goes by its number, and so do all while it is not known which is where.
+    func presetName(_ i: Int) -> String { presetLooksEmpty(i) ? "Empty" : positions != .unknown && i < presetNames.count && !presetNames[i].isEmpty ? presetNames[i] : "Preset \(i + 1)" }
+    /// Whether the list still says which preset is where (PedalStore+PresetList.swift).
+    var positions = Positions.known
+    /// Counts what went out that can change the list, and the lists that were different from the one before.
+    @ObservationIgnored var listChanges = 0
+    @ObservationIgnored var listNumber = 0
 
     static let logFile: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appending(path: "Logs/Nano Cortex Editor/activity.log")
     /// Written for every user, Developer tools or not; rotates to `activity.1.log` past ~2 MB (DECISION #21).
@@ -380,7 +396,7 @@ final class PedalStore {
     /// False: an older answer, for another preset than the one that is loading. Nothing of it is used (review).
     @discardableResult
     func applyState(_ st: StateDump, presetLoad: Bool, keepModels: Bool = false) async -> Bool {
-        let previous = state
+        let previous = state, presetLoad = presetLoad || loads.loading   // whoever asked: it ends that load
         var st = st
         if keepModels, !presetLoad, let p = previous { for (k, v) in p.fx { st.fx[k]?.modelIdHex = v.modelIdHex } }
         let scope = loads.scope
@@ -460,7 +476,7 @@ final class PedalStore {
 
     private func handle(_ e: SessionEvent) async {
         switch e {
-        case .metadata(let m): metadata = m
+        case .metadata: break   // a list comes in through `readTheList`, where it is known what it was asked after
         case .state(let s):
             if case .failed = firstRead { return }   // without the lists it would pass for a synced pedal
             await applyState(s, presetLoad: false)
@@ -501,6 +517,7 @@ final class PedalStore {
     /// Switches presets; with unsaved edits it asks first (`pendingPreset` drives the prompt).
     func selectPreset(_ index: Int) {
         if told(firstReadRefusal) { return }   // before the question: "unsaved" is the last connection's until then
+        if positions != .known || presetsChanging { afterTheChange { self.selectPreset(index) }; return }
         guard index != presetIndex || reorder.knowledge.unknown else { return }
         if dirtyForPrompt { pendingPreset = index; return }
         switchPreset(index)
@@ -510,11 +527,12 @@ final class PedalStore {
     @discardableResult
     func switchPreset(_ index: Int) -> Task<Bool, Never>? {
         guard !told(firstReadRefusal), let session else { return nil }
-        let list = firstRead.number
+        let seen = listSeen
         pendingPreset = nil
         abandonTempo()   // pending tempo writes belong to the old preset
         return Task {
-            guard await stopAnyAudition("the preset switch"), !told(firstReadRefusal(since: list)) else { return false }
+            await changeEnds()
+            guard !told(positionsRefusal(since: seen)), await stopAnyAudition("the preset switch"), !told(positionsRefusal(since: seen)) else { return false }
             let load = loads.began(expecting: index); defer { finishLoad(load) }
             do { return await applyState(try await session.selectPreset(index: index), presetLoad: true) }
             catch { append("Preset change failed: \(error)"); return false }
@@ -535,6 +553,7 @@ final class PedalStore {
                 guard loads.loading else { return }
                 try? await Task.sleep(for: .seconds(1))
             }
+            if loads.load == load { reorder.knowledge.readFailed() }
         }
     }
     /// An assignment waiting on the "save changes?" prompt (the pedal drops unsaved edits on an assignment).
@@ -613,13 +632,18 @@ final class PedalStore {
     func save() async -> Bool {
         if let why = await beginByTheList("Save") { toast(why); return false }   // its name comes from the list too
         guard let session, let st = state else { return false }
+        let seen = listSeen
         await flushTempo()   // 2.3+: the pending tempo write and the screen's close go out before the save frame
+        if let why = presetListRefusal(since: seen) ?? (presetIndex == st.presetIndex ? nil : Self.otherPreset) { toast(why); return false }
+        let name = presetIsEmpty(st.presetIndex) ? "Preset \(st.presetIndex + 1)" : presetName(st.presetIndex)
+        let change = changeBegins(); usage = nil   // the preset may play from other slots now
         do {
-            let ok = try await session.save(index: st.presetIndex, name: presetName(st.presetIndex) == "Empty" ? "Preset \(st.presetIndex + 1)" : presetName(st.presetIndex))
+            let ok = try await session.save(index: st.presetIndex, name: name)
+            if ok { changeConfirmed(change, preset: st.presetIndex, name: name) } else { changeUnsure(change) }
             append(ok ? "Saved preset \(st.presetIndex + 1)" : "Save refused by the pedal")
             if ok { dirty = false }
             return ok
-        } catch { append("Save failed: \(error)"); return false }
+        } catch { append("Save failed: \(error)"); changeUnsure(change, preset: st.presetIndex); return false }
     }
     /// Writes the live state into another preset slot under `name`, then switches to it. The original keeps
     /// its saved state (the pedal drops the unsaved edits on the switch). Only ever from an explicit user action.
@@ -629,13 +653,13 @@ final class PedalStore {
         if trimmed.utf8.count > 64 { return "Preset name is too long." }
         if let why = await beginByTheList("Save as") { return why }
         guard let session else { return "Not connected" }
+        let change = changeBegins(); usage = nil
         do {
-            guard try await session.save(index: index, name: trimmed) else { return "The pedal refused to save." }
-            metadata?.presetNames[index] = trimmed
+            guard try await session.save(index: index, name: trimmed) else { changeUnsure(change); return "The pedal refused to save." }
+            changeConfirmed(change, preset: index, name: trimmed)
             append("Saved the live state as preset \(index + 1) \"\(trimmed)\"")
             toast("Saved as preset \(index + 1), \(trimmed).")
             dirty = false
-            usage = nil
             let switching = switchPreset(index)
             // An assistant's save_as: its call answers once the pedal is on the new preset (so the next call reads that
             // one), and the sheet is closed first so a queued call doesn't find it open (review #4).
@@ -646,22 +670,26 @@ final class PedalStore {
                 resolveAgent(.saveAs, .saved(index + 1, trimmed))
             }
             return nil
-        } catch { return "Save failed: \(error)" }
+        } catch { changeUnsure(change, preset: index); return "Save failed: \(error)" }
     }
 
     /// Empties a preset slot on the pedal (type 50, PROTOCOL-NOTES §9). Confirmed by the user in a sheet first.
     func deletePreset(index: Int) async -> String? {
         if let why = await beginByTheList("Delete") { return why }
         guard let session else { return "Not connected" }
+        let change = changeBegins(); usage = nil
+        let load = index == presetIndex ? shiftBegins() : nil   // what it plays is gone: the same as a load
         do {
-            guard try await session.deletePreset(index: index) else { return "The pedal refused to delete preset \(index + 1)." }
+            guard try await session.deletePreset(index: index) else {
+                changeUnsure(change); if let load { _ = await shiftEnds(load) }
+                return "The pedal refused to delete preset \(index + 1)."
+            }
             append("Deleted preset \(index + 1)")
-            if let m = try? await session.requestMetadata() { metadata = m } else { metadata?.presetNames[index] = "" }
-            usage = nil
-            if index == presetIndex { if let st = try? await session.requestState() { await applyState(st, presetLoad: true) } }
-            toast("Preset \(index + 1) deleted.")
+            let listed = await readTheList()   // free again only when the list says so
+            if let load { _ = await shiftEnds(load) }
+            toast("Preset \(index + 1) deleted" + (listed ? "." : ", but the preset list could not be read after it. Press Try again."))
             return nil
-        } catch { return "Delete failed: \(error)" }
+        } catch { changeUnsure(change); if let load { _ = await shiftEnds(load) }; return "Delete failed: \(error)" }
     }
 
     func rename(_ name: String) async -> String? {
@@ -670,26 +698,38 @@ final class PedalStore {
         if trimmed.utf8.count > 64 { return "Preset name is too long." }
         if let why = await beginByTheList("Rename") { return why }
         guard let session, let st = state else { return "Not connected" }
+        if presetIsEmpty(st.presetIndex) { usage = nil }   // a preset the scan left out
+        let change = changeBegins()
         do {
-            guard try await session.rename(index: st.presetIndex, name: trimmed) else { return "The pedal refused the new name." }
-            metadata?.presetNames[st.presetIndex] = trimmed
+            guard try await session.rename(index: st.presetIndex, name: trimmed) else { changeUnsure(change); return "The pedal refused the new name." }
+            changeConfirmed(change, preset: st.presetIndex, name: trimmed)
             resolveAgent(.rename, .renamed(st.presetIndex + 1, trimmed))
             return nil
-        } catch { return "Rename failed: \(error)" }
+        } catch { changeUnsure(change, preset: st.presetIndex); return "Rename failed: \(error)" }
     }
     /// Re-reads everything from the pedal (names and the current state), like the initial sync. Read-only.
     func refresh() {
         if case .failed = firstRead { readFirstAgain(); return }
-        guard let session else { return }
-        guard firstRead.number != nil else { return }   // it is being read for the first time
+        guard session != nil else { return }   // it is being read for the first time
         toast("Reading presets and captures from the pedal")
+        if positions == .unknown { positions = .changing }   // right away: "Try again" goes, and a second click waits for this one
+        else if presetsChanging { afterTheChange { self.refresh() }; return }
         Task {
-            do { let (m, s) = try await session.readAll(); metadata = m; library = nil; await applyState(s, presetLoad: true) }
-            catch { append("Refresh failed: \(error)"); toast("Refresh failed. The names and the sound shown are the ones read before.") }
+            var now: StateDump?
+            guard await readTheList({ let (m, s) = try await $0.readAll(); now = s; return m }), let now else {
+                toast(positions == .known ? "Refresh failed. The names and the sound shown are the ones read before." : Self.positionsUnknown)
+                return
+            }
+            library = nil; await applyState(now, presetLoad: true)
         }
     }
     /// ⌘↑ / ⌘↓: the neighbouring preset (asks first when there are unsaved edits).
-    func stepPreset(_ delta: Int) { guard state != nil else { return }; selectPreset(max(0, min(max(64, presetNames.count) - 1, presetIndex + delta))) }
+    func stepPreset(_ delta: Int) {
+        guard state != nil else { return }
+        if presetsChanging { afterTheChange { self.stepPreset(delta) }; return }   // the neighbours of the number it has then
+        if refuseIfPresetUnknown() { return }
+        selectPreset(max(0, min(max(64, presetNames.count) - 1, presetIndex + delta)))
+    }
 
     func requestState() { guard rawSession != nil else { return }; Task { await refreshState() } }
     /// Reads the current state and applies it (no preset load); returns when it has, false when no answer came or it
@@ -1134,13 +1174,14 @@ final class PedalStore {
     func scanSlotUsage() async -> Bool {
         guard !told(firstReadRefusal), let session, state != nil, scanning == nil else { return false }
         let list = firstRead.number
-        guard await stopAnyAudition("the scan"), !told(firstReadRefusal(since: list)), let st = state else { return false }
+        guard !told(positionsRefusal(since: listSeen)), await stopAnyAudition("the scan"), !told(firstReadRefusal(since: list)), !told(positionsRefusal(since: listSeen)), let st = state else { return false }
+        let changes = listChanges, number = listNumber
         let origin = st.presetIndex
         var caps: [Int: [Int]] = [:], cabs: [Int: [Int]] = [:]
         scanning = 0; usage = nil
         let load = loads.began(expecting: origin); defer { finishLoad(load) }
         var complete = true
-        for i in 0..<presetNames.count where !presetNames[i].isEmpty {
+        for i in 0..<presetNames.count where !presetIsEmpty(i) {
             do {
                 let s = try await session.selectPreset(index: i)
                 guard s.presetIndex == i else { throw TransportError.refused("the pedal is on preset \(s.presetIndex + 1)") }
@@ -1150,7 +1191,7 @@ final class PedalStore {
             scanning = i + 1
         }
         if let back = try? await session.selectPreset(index: origin) { await applyState(back, presetLoad: true) }
-        complete = complete && self.session === session   // a new session per connection, there after its first read
+        complete = complete && self.session === session && listChanges == changes && listNumber == number   // a new session per connection, there after its first read
         if complete { usage = SlotUsage(captures: caps, cabs: cabs, date: Date()) }
         scanning = nil
         append(complete ? "Slot usage scanned: \(caps.count) capture slots and \(cabs.count) cab slots in use" : "Slot usage scan incomplete")

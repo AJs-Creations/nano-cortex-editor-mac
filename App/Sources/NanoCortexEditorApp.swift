@@ -120,7 +120,7 @@ struct NanoCortexEditorApp: App {
                 Button("Save As…") { store.openSaveAs() }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(store.presetListRefusal != nil)
                 Button("Previous preset") { store.stepPreset(-1) }.keyboardShortcut(.upArrow).disabled(!store.connected)
                 Button("Next preset") { store.stepPreset(+1) }.keyboardShortcut(.downArrow).disabled(!store.connected)
-                Button("Delete Preset…") { store.openDelete(store.presetIndex) }.disabled(store.presetListRefusal != nil || store.presetName(store.presetIndex) == "Empty")
+                Button("Delete Preset…") { store.openDelete(store.presetIndex) }.disabled(store.presetListRefusal != nil || store.presetIsEmpty(store.presetIndex))
                 Divider()
                 Button("Refresh from the pedal") { store.refresh() }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(!store.connected)
                 Button("Tuner") { store.tuner(on: !store.tunerOn) }.keyboardShortcut("t").disabled(!store.connected)
@@ -196,8 +196,8 @@ struct MenuBarContent: View {
         Text(store.connected ? (store.demo ? "Demo pedal" : store.pedalName) : "Not connected")
         if store.state != nil {
             Text("\(store.presetIndex + 1)  \(store.presetName(store.presetIndex))" + (store.dirty ? "  •" : ""))
-            Button("Previous preset") { store.selectPreset(max(0, store.presetIndex - 1)) }.keyboardShortcut("[")
-            Button("Next preset") { store.selectPreset(min(63, store.presetIndex + 1)) }.keyboardShortcut("]")
+            Button("Previous preset") { store.stepPreset(-1) }.keyboardShortcut("[")
+            Button("Next preset") { store.stepPreset(+1) }.keyboardShortcut("]")
             Divider()
             Button(store.tunerOn ? "Tuner off" : "Tuner") { store.tuner(on: !store.tunerOn) }
         } else {

@@ -88,6 +88,12 @@ needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
 
+### 2026-12-18 — Which presets are empty (older problems, presets, second part)
+**Did:** only the pedal's own empty entry counts as free; entries keep their place whatever is in them. The fake pedal can keep
+the names of a deleted preset's capture and cab. PROTOCOL-NOTES §7 corrected: an empty entry is not "never saved to", and a load
+can change an entry.
+**Decisions:** #58.
+
 ### 2026-12-18 — No Save as before the presets were read (older problems, presets, first part)
 **Did:** everything that goes by the preset list asks `presetListRefusal`, when it opens and right before its message goes out;
 a first sync that failed can be repeated. The app unit tests compile `App/Sources` and run the store against the fake pedal.

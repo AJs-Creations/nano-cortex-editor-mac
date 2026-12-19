@@ -47,10 +47,10 @@ final class SlotScanTests: XCTestCase {
         let lost = Task { await s.sessionLost(); await s.startSession() }; _ = await scan.value; await lost.value; try await rig.settled()
         try await notKnown(rig, "reconnected"); await rig.close()
     }
-    /// No answer, one that is no state, one about another preset: the scan stops, and the presets it missed may use any slot.
+    /// No answer, one that is no state, also with the right preset number, one about another preset: the scan stops, and the presets it missed may use any slot.
     func testAScanThatStopsTellsNothing() async throws {
         let other = StateEncoder.dump(.demo(), withLists: false), cases: [(String, @Sendable ([UInt8]) -> [UInt8]?)] = [
-            ("no answer", { _ in nil }), ("no state", { _ in ProtoWriter().int(1, 1).build() }), ("another preset", { _ in other })]
+            ("no answer", { _ in nil }), ("no state", { _ in ProtoWriter().int(1, 1).build() }), ("only the number", { ProtoWriter().int(1, 1).int(13, ProtoFields.parse($0).int(13) ?? 0).build() }), ("another preset", { _ in other })]
         let all = cases.map { what, answer in Task {
             let rig = try await StoreRig(), s = rig.store; try await self.scanned(rig)
             await rig.pedal.setReplyDelay(10); let scan = Task { await s.scanSlotUsage() }; try await rig.until("the scan") { (s.scanning ?? 0) >= 6 }

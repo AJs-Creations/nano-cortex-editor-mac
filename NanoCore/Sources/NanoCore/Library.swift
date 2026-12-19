@@ -6,7 +6,10 @@
 import Foundation
 
 public struct Metadata: Equatable, Sendable {
-    public var presetNames: [String]      // 64 entries, "" where unreadable
+    public var presetNames: [String]      // 64 entries, "" where empty or unreadable
+    /// The presets (from 0) the pedal itself lists as empty. Only these count as free, never one without a readable name or
+    /// one that is called "Empty" (DECISIONS #58). It says nothing about the sound such a preset loads.
+    public var emptyPresets: Set<Int>
     public var captureNames: [String]     // ≥ 25 entries
     public var irNames: [String]          // ≥ 5 entries
 
@@ -19,14 +22,18 @@ public struct Metadata: Equatable, Sendable {
     /// Whether an answer of type 2 carries the lists, not just the state.
     static func hasLists(_ body: [UInt8]) -> Bool { let top = ProtoFields.parse(body); return [17, 18, 19].contains { !top[$0].isEmpty } }
 
+    /// The list entry of an empty preset, whole: no name, and an author of two empty texts (PROTOCOL-NOTES §7).
+    static let emptyPresetEntry: [UInt8] = [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00]
+
+    /// The position in a list is the number of the preset or slot, so an entry that can't be read keeps its place, without a name.
     public static func parse(_ body: [UInt8]) -> Metadata {
         let top = ProtoFields.parse(body)
         // At least 25 capture / 5 IR / 64 preset entries; the pedal may list more (firmware 2.2.1 reports capture slot 26 and cab slot 6 in use).
         func pad(_ a: [String], _ n: Int) -> [String] { var x = a; while x.count < n { x.append("") }; return x }
-        let captures = top[17].compactMap(\.bytes).map { ProtoFields.parse($0).string(2) ?? "" }
-        let presets = top[18].compactMap(\.bytes).map { ProtoFields.parse($0).string(1) ?? "" }.filter { $0.count <= 120 }
-        let irs = top[19].compactMap(\.bytes).map { ProtoFields.parse($0).string(1) ?? "" }
-        return Metadata(presetNames: pad(presets, 64), captureNames: pad(captures, 25), irNames: pad(irs, 5))
+        func names(_ list: Int, _ field: Int) -> [String] { top[list].map { $0.bytes.flatMap { ProtoFields.parse($0).string(field) } ?? "" } }
+        let presets = names(18, 1).map { $0.count > 120 ? "" : $0 }
+        return Metadata(presetNames: pad(presets, 64), emptyPresets: Set(top[18].indices.filter { top[18][$0].bytes == emptyPresetEntry }),
+                        captureNames: pad(names(17, 2), 25), irNames: pad(names(19, 1), 5))
     }
 }
 
