@@ -388,7 +388,7 @@ final class PedalStore {
     /// false: a Refresh, which reads the same preset again without the pedal loading it.
     @discardableResult
     func applyState(_ st: StateDump, presetLoad: Bool, keepModels: Bool = false, reload: Bool = true, asked: Int? = nil) async -> Bool {
-        let previous = state
+        let previous = state, presetLoad = presetLoad || loads.loading   // whoever asked: it ends that load
         var st = st
         if keepModels, !presetLoad, let p = previous { for (k, v) in p.fx { st.fx[k]?.modelIdHex = v.modelIdHex } }
         let scope = loads.scope
@@ -653,16 +653,44 @@ final class PedalStore {
     func deletePreset(index: Int) async -> String? {
         guard let session else { return "Not connected" }
         if let refusal = await auditionRefusal("Delete") { return refusal }
+        let wanted = index == presetIndex ? waitingTempo : nil, load = index == presetIndex ? shiftBegins() : nil
+        if load != nil { await flushTempo() }   // 2.3+: the screen's close goes out before it
         do {
-            guard try await session.deletePreset(index: index) else { return "The pedal refused to delete preset \(index + 1)." }
+            guard try await session.deletePreset(index: index) else {
+                let why = "The pedal refused to delete preset \(index + 1)."
+                guard let load else { return why }
+                let back = await shiftEnds(load)
+                guard let wanted else { return why }
+                guard back, presetIndex == index, !loads.loading else { return why + Self.tempoDropped }
+                setTempo(wanted, live: false)   // the preset is still there, so it gets what was set
+                return why
+            }
             append("Deleted preset \(index + 1)")
-            if index == presetIndex { abandonTempo() }   // what was set belonged to it
             if let m = try? await session.requestMetadata() { metadata = m } else { metadata?.presetNames[index] = "" }
             usage = nil
-            if index == presetIndex { if let st = try? await session.requestState() { await applyState(st, presetLoad: true) } }
+            if let load { _ = await shiftEnds(load) }
             toast("Preset \(index + 1) deleted.")
             return nil
-        } catch { return "Delete failed: \(error)" }
+        } catch {
+            if let load { _ = await shiftEnds(load) }
+            return "Delete failed: \(error)" + (wanted == nil ? "" : Self.tempoDropped)
+        }
+    }
+    private static let tempoDropped = " The tempo you had just set was not kept."
+    /// Right before the delete of the loaded preset goes out. It is a load (DECISIONS #56): until a state asked for after it has
+    /// been read, nothing is edited, and nothing known of the sound before counts, the values of its effects included.
+    private func shiftBegins() -> Int {
+        abandonTempo()
+        for slot in blocks.keys { blocks[slot]?.preset = nil }
+        expressionPreset = nil
+        return loads.began(expecting: nil)
+    }
+    /// Reads that state. When it doesn't come, the tries every load makes may still bring one; until then the preset counts as loading.
+    private func shiftEnds(_ load: Int) async -> Bool {
+        defer { finishLoad(load) }
+        guard let session else { return false }
+        do { return await applyState(try await session.requestState(), presetLoad: true) }
+        catch { append("State read after the delete failed: \(error)"); return false }
     }
 
     func rename(_ name: String) async -> String? {
@@ -730,7 +758,7 @@ final class PedalStore {
     /// the preset too, which marks it edited; Save keeps it. On 2.3+ both go through the tempo screen (live: written,
     /// closed later; not live: written and closed at once).
     func setTempo(_ bpm: Double, live: Bool) {
-        guard live && !tempo23 || mayEdit() else { return }
+        guard live && !tempo23 ? !loads.loading : mayEdit() else { return }   // a trainer's step in a load: the next one plays again
         if tempo23 { changeTempo(live ? tempoScreen.live(bpm, now: Date()) : tempoScreen.commit(bpm, now: Date())); return }
         let v = Double(max(30, min(300, Int(bpm.rounded()))))
         if !live { presetTempo = v }
@@ -748,7 +776,7 @@ final class PedalStore {
         setTempo(v, live: false)
     }
     /// The preset has this tempo, the pedal has confirmed nothing else, and plays it.
-    func hasTempo(_ v: Double) -> Bool { v == presetTempo && playingTempo == nil && !live.edits.open("tempo") }
+    func hasTempo(_ v: Double) -> Bool { !loads.loading && v == presetTempo && playingTempo == nil && !live.edits.open("tempo") }
     /// Plays `bpm` now; it goes into the preset later (`settleTempoStep`) and counts as an edit from here on.
     private func stepTempo(_ bpm: Double) {
         guard mayEdit() else { return }
@@ -777,6 +805,8 @@ final class PedalStore {
     }
     /// 2.3+: the tempo screen still has something to send.
     var tempoBusy: Bool { tempo23 && (tempoPump != nil || tempoScreen.phase != .closed) }
+    /// Set here, and not on its way to the preset yet.
+    private var waitingTempo: Double? { tempo23 ? (tempoScreen.pending ? tempoScreen.tempo : nil) : tempoStep?.bpm }
     /// The tempo on screen is the user's and not yet what a state read would say.
     var tempoIsOurs: Bool { tempo23 ? tempoScreen.busy(now: Date()) : tempoStep != nil }
     /// A step, a tap or a metronome change: live now, committed into the preset once it has settled for `settle` s

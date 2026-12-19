@@ -278,6 +278,15 @@ public actor FakePedal: NanoTransport {
     /// Replies of these types get lost.
     public func setLostReplies(_ types: Set<UInt32>) { lostReplies = types }
     private var lostReplies: Set<UInt32> = []
+    /// Answers with only the state wait, as they were when asked for, until this is off again.
+    public func holdStates(_ on: Bool) {
+        holdsStates = on
+        if !on { for body in heldStates { reply(body: body, type: 2) }; heldStates = []; flush() }
+    }
+    private var holdsStates = false, heldStates: [[UInt8]] = []
+    /// A delete is answered with a status that isn't 1, and nothing is deleted.
+    public func refuseDeletes(_ on: Bool) { refusesDeletes = on }
+    private var refusesDeletes = false
     /// The tempo changes on the pedal itself (hold footswitch I and tap): it plays it and says so with an unsolicited echo.
     public func tapTempoOnPedal(bpm: Double) {
         state.liveTempo = Tempo.clamp(bpm)
@@ -480,6 +489,7 @@ public actor FakePedal: NanoTransport {
         switch type {
         case 1:   // metadata (1:3 only) or state request
             if f.int(3) != nil, hooks.dropStateReads { break }
+            if f.int(3) != nil, holdsStates { heldStates.append(StateEncoder.dump(state, withLists: false, sounds: stored)); break }
             reply(body: StateEncoder.dump(state, withLists: f.int(3) == nil, sounds: stored), type: 2)
         case 3 where hooks.confirmsAnotherSave: reply(body: ProtoWriter().int(3, (f.int(3) ?? 0) + 1).int(4, 1).build(), type: 4)
         case 3 where hooks.refuseSaves: reply(body: ProtoWriter().int(3, f.int(3) ?? 0).build(), type: 4)
@@ -546,6 +556,7 @@ public actor FakePedal: NanoTransport {
             reply(body: w.message(8, p).build(), type: 96)
         case 50:  // delete preset → empty slot, notice 31, ack 51
             let i = Int(f.int(3) ?? 0)
+            if refusesDeletes { reply(body: ProtoWriter().int(1, 6).int(3, UInt64(i)).int(4, 0).build(), type: 51); break }
             if i < state.presetNames.count { state.presetNames[i] = "" }
             if stored.indices.contains(i) {
                 stored[i] = state.emptied(); state.presetTempos[i] = nil
