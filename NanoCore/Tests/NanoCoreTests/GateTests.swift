@@ -418,14 +418,17 @@ final class PresetChangeQueueTests: XCTestCase {
     /// Switched on here; before that write is through, the pedal says off, or loads another preset.
     func testAnEnableThatEndsAfterNewerNewsDoesNotAllowARead() async throws {
         for load in [false, true] {
-            let (pedal, session) = try await connected()
-            await slow(pedal, 200)
+            let (pedal, session) = try await connected(), write = HeldWrite()
+            while await session.isBusy { try await Task.sleep(for: .milliseconds(5)) }
+            await pedal.setWriteGate { if Frame.type(of: $0) == 31 { await write.pass() } }
             async let on: Bool = session.setFX(.pre2, on: true)
-            while await !session.isBusy { await Task.yield() }
-            try await Task.sleep(for: .milliseconds(40))
-            var h = FakePedal.Hooks(); h.writeDelayMs = 200; h.dropStateReads = true; await pedal.setHooks(h)
-            if load { await pressed(pedal, 5) }
-            else { await pedal.notifyAsPedal(type: 31, body: ProtoWriter().int(1, 1).int(3, Slot.pre2.enableSlot).int(4, 1).build()) }
+            try await wait("the write") { await write.arrived }
+            var h = FakePedal.Hooks(); h.dropStateReads = true; await pedal.setHooks(h)
+            if load {
+                let seen = Seen(), listening = Task { for await e in session.events { if case .presetChangedOnDevice = e { await seen.mark(); return } } }
+                await pressed(pedal, 5); try await wait("the new preset") { await seen.yes }; listening.cancel()
+            } else { try await switchedThere(pedal, session, .pre2, on: false) }
+            await write.open()
             await on
             await pedal.mutate { $0.fxOn[.pre2] = false }
             await session.readFXParams([.pre2])
