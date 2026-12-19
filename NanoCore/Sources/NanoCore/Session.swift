@@ -88,7 +88,7 @@ public actor Session {
     /// (`.doubtful`). None of those counts. When all have come the state is asked for once more (`.checking`), and only that
     /// answer, or a new link, allows reads again.
     private var statesAsked: [Int] = []
-    /// `clock` when the delete of the loaded preset went out. Each answer takes the oldest question off `statesAsked`,
+    /// `clock` when a move or the delete of the loaded preset went out. Each answer takes the oldest question off `statesAsked`,
     /// whichever it was for, so one that takes a later question than this was asked for afterwards at least.
     private var shiftedAt = 0
     private struct OutdatedState: Error {}
@@ -388,7 +388,7 @@ public actor Session {
         case MessageType.setPresetSlots.rawValue:   // a preset change, or a footswitch assignment (-1), which reloads the same one
             let i = Int32(truncatingIfNeeded: f?.int(4) ?? 0); presetLoads(i < 0 ? loadedIndex : Int(i))
         case 50 where Int(f?.int(3) ?? 0) == loadedIndex: presetLoads(loadedIndex); presetsShift()   // the loaded preset is emptied
-        case PresetMove.request: loadedIndex = nil   // the loaded preset may get another number
+        case PresetMove.request: loadedIndex = nil; presetsShift()   // the loaded preset may get another number
         default: break
         }
     }

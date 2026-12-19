@@ -39,7 +39,11 @@ final class TempoEditTests: XCTestCase {
                 if how == "a move" {
                     let moving = Task { await store.movePreset(from: 20, to: 22) }; try await rig.until("the question") { store.reorder.prompt != nil }; store.reorder.resolve("discard")
                     let moved = await moving.value; XCTAssertTrue(moved, what)
-                } else { await rig.pedal.mutate { $0.tempo = own; $0.liveTempo = own }; let why = await store.deletePreset(index: store.presetIndex); XCTAssertNil(why, what) }
+                } else {
+                    await rig.pedal.setReplyDelay(60); let sent = await rig.sent(), deleting = Task { await store.deletePreset(index: store.presetIndex) }
+                    try await rig.until("the delete") { await rig.types(since: sent).contains(50) }; await rig.pedal.mutate { $0.tempo = own; $0.liveTempo = own }   // the emptied preset's
+                    let why = await deleting.value; XCTAssertNil(why, what); await rig.pedal.setReplyDelay(5)
+                }
                 XCTAssertLessThan(Date().timeIntervalSince(begun), settle, "\(what): before the step's time is up"); let from = await rig.sent()
                 try await Task.sleep(for: .seconds(max(0, settle + 0.3 - Date().timeIntervalSince(begun)))); try await rig.settled()
                 let n = await stored(rig, since: from), now = await rig.pedal.state

@@ -57,26 +57,30 @@ final class DeleteLoadedPresetTests: XCTestCase {
             }
         }
     }
-    /// Refused: the preset is still there and gets the tempo that waited. When it can't be read back, the user is told.
-    func testARefusedDeleteKeepsTheWaitingTempo() async throws {
-        for firmware in Self.firmwares { for answered in [true, false] {
+    /// The tempo that waited goes out before the delete, so a preset that is still there has it: refused, or never answered.
+    func testATempoThatWaitedGoesOutBeforeTheDelete() async throws {
+        for firmware in Self.firmwares { for how in ["refused", "refused, no state", "not answered"] {
             try await StoreRig.with(firmware: firmware) { rig in
-                let s = rig.store, what = "\(firmware), \(answered ? "read back" : "no state")"; await rig.pedal.refuseDeletes(true)
-                if !answered { var h = await rig.pedal.hooks; h.dropStateReads = true; await rig.pedal.setHooks(h) }
-                s.nudgeTempo(153, settle: Tempo23.settleTap)
-                let why = await s.deletePreset(index: s.presetIndex); XCTAssertTrue(why?.contains("refused") == true, what); XCTAssertEqual(why?.contains("was not kept"), !answered, why ?? what)
-                guard answered else { return }
-                try await rig.until("the tempo: \(what)") { await rig.pedal.state.tempo == 153 }; try await rig.settled(); XCTAssertEqual(s.presetTempo, 153, what); XCTAssertTrue(s.dirtyForPrompt, what)
+                let s = rig.store, what = "\(firmware), \(how)"
+                if how == "not answered" { await rig.pedal.setLostReplies([51]) }; await rig.pedal.refuseDeletes(true)
+                if how == "refused, no state" { var h = await rig.pedal.hooks; h.dropStateReads = true; await rig.pedal.setHooks(h) }
+                s.nudgeTempo(153, settle: Tempo23.settleTap); let begun = await rig.sent()
+                let why = await s.deletePreset(index: s.presetIndex); XCTAssertNotNil(why, what); XCTAssertFalse(why?.contains("not kept") == true, why ?? what)
+                let sent = await rig.types(since: begun); XCTAssertFalse(sent.drop { $0 != 50 }.contains(145), "\(what): \(sent)"); let there = await rig.pedal.state; XCTAssertEqual(there.tempo, 153, what); XCTAssertTrue(there.dirty, what)
+                guard how == "refused" else { return }
+                try await rig.settled(); XCTAssertEqual(s.presetTempo, 153, what); XCTAssertTrue(s.dirtyForPrompt, what)
                 let saved = await s.save(); XCTAssertTrue(saved.ok, saved.text); let stored = await rig.pedal.saved.tempo; XCTAssertEqual(stored, 153, what)
             }
         } }
     }
-    /// The delete is not answered at all: nobody knows, so nothing is written, and the user is told about the tempo.
-    func testAnUnansweredDeleteSaysWhatWasDropped() async throws {
-        try await StoreRig.with(firmware: "2.2.1") { rig in
-            let s = rig.store; await rig.pedal.setLostReplies([51]); s.nudgeTempo(153, settle: Tempo23.settleTap); let from = await rig.sent()
-            let why = await s.deletePreset(index: s.presetIndex); XCTAssertTrue(why?.contains("was not kept") == true, why ?? "deleted"); try await rig.until("the state") { !s.loads.loading }
-            let n = await rig.pedal.writes.dropFirst(from).filter { Frame.type(of: $0) == 145 && Frame.body(of: $0).map { ProtoFields.parse($0).int(3) == 0 } == true }.count; XCTAssertEqual(n, 0)
+    /// It did not reach the pedal, and the delete is refused: the user is told.
+    func testARefusedDeleteSaysWhenTheTempoIsGone() async throws {
+        for firmware in Self.firmwares {
+            try await StoreRig.with(firmware: firmware) { rig in
+                let s = rig.store, own = s.presetTempo!; await rig.pedal.refuseDeletes(true); rig.gate.fail(145, 9); s.nudgeTempo(153, settle: Tempo23.settleTap)
+                let why = await s.deletePreset(index: s.presetIndex); XCTAssertTrue(why?.contains("not kept") == true, "\(firmware): \(why ?? "deleted")"); rig.gate.open()
+                try await rig.until("the state") { !s.loads.loading }; try await rig.settled(); XCTAssertEqual(s.presetTempo, own, firmware)
+            }
         }
     }
     /// What an assistant's limits compare with: the values of an effect that is on are read again, and the old ones are gone until then.

@@ -65,18 +65,20 @@ extension PedalStore {
         reorder.moving = true
         reorder.last = ["from": from, "to": to]
         defer { reorder.moving = false; reorder.awaitingMove = false }
+        settleTempoStep()   // a step or a tap that waits is an edit of this preset
         guard await prepareForPresetChange("the reorder"), await askBeforeReorder(from: from, to: to), connected, let session = self.session else {
             reorder.last["result"] = "cancelled"
             return false
         }
         let before = presetNames
         reorder.awaitingMove = true
+        let load = shiftBegins()
         var reply: PresetMove.Reply?
         do { reply = try await session.movePreset(from: from, to: to) } catch { append("Preset reorder: \(error)") }
         let ackOk = reply?.confirms(from: from, to: to) == true
         append("Preset reorder \(ackOk ? "acknowledged" : "NOT confirmed"): type 144 " + (reply.map { "source=\($0.from) destination=\($0.to) status=\($0.status)" } ?? "no reply"))
         // Read back whatever happened, confirmed or not: the pedal's order and its current preset are the truth.
-        let (listed, read) = await rereadAfterMove()
+        let (listed, read) = await rereadAfterMove(load)
         reorder.awaitingMove = false
         append("Preset reorder read-back: list=\(listed), state=\(read)")
         if listed, ackOk {
@@ -100,12 +102,11 @@ extension PedalStore {
     private func finish(_ message: String) { toast(message); reorder.last["toast"] = message }
 
     /// The preset list and the state again, the way a connect reads them (the metadata read, then the state).
-    private func rereadAfterMove() async -> (listed: Bool, read: Bool) {
-        guard let session else { return (false, false) }
-        var listed = false, read = false
+    private func rereadAfterMove(_ load: Int) async -> (listed: Bool, read: Bool) {
+        guard let session else { return (false, await shiftEnds(load)) }
+        var listed = false
         do { metadata = try await session.requestMetadata(); listed = true } catch { append("Preset list read after the move failed: \(error)") }
-        do { let st = try await session.requestState(); read = await applyState(st, presetLoad: true) } catch { append("State read after the move failed: \(error)") }
-        return (listed, read)
+        return (listed, await shiftEnds(load))
     }
 
     /// Edits are dropped when the pedal moves presets around (the phone app asks first, too).
