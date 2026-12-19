@@ -20,7 +20,7 @@ stays with the preset you made it for. There are no new features, and updating c
   says why.
 - **Save as, Rename, Delete, moving presets and footswitch assignments** are reported as done only when the pedal confirms
   them for the right preset. When it refuses, doesn't answer or the connection is lost, the editor says so and doesn't
-  send it again by itself.
+  send it again by itself. A late answer to a first try no longer counts for a second one.
 - **Save as right after connecting:** pressed on the keyboard while the editor still said "Syncing…", it could overwrite
   preset 2 without a warning.
 - **After moving a preset**, a quick Save or Save as could overwrite the wrong preset. The editor now waits for the pedal's

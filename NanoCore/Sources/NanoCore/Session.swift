@@ -64,8 +64,44 @@ public actor Session {
     /// Replies carry no number, but come in the order of the questions: one answers the oldest question that has gone out,
     /// never one still in the queue. `c` nil: a question of the session's own, its answer goes to the event stream.
     /// `lists`: asked for the lists too. Their answer has the same type as one with only the state, but each goes to its own question.
-    private struct Waiter { let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var lists = false; var sent = false }
+    private struct Waiter {
+        let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var lists = false; var sent = false
+        /// A message of `PresetWrite` that went out while answers to earlier ones like it were missing. `good`: no answer since was a no.
+        var retry: PresetWrite? = nil, good = true
+    }
     private var waiters: [UInt32: [Waiter]] = [:]
+    /// A save, delete, rename or move, and the preset it is for (a move: both positions).
+    private struct PresetWrite: Hashable {
+        static let answers: [UInt32: UInt32] = [4: 3, 51: 50, 112: 111, PresetMove.reply: PresetMove.request]
+        let type: UInt32, preset: UInt64, to: UInt64?
+        /// nil for any other message, and for an answer that doesn't name it.
+        init?(type: UInt32, _ body: [UInt8]) {
+            let f = ProtoFields.parse(body)
+            guard Self.answers.values.contains(type), let preset = f.int(3), type != PresetMove.request || f.int(4) != nil else { return nil }
+            self.type = type; self.preset = preset; to = type == PresetMove.request ? f.int(4) : nil
+        }
+        static func isYes(_ type: UInt32, _ body: [UInt8]) -> Bool { ProtoFields.parse(body).int(type == PresetMove.reply ? 5 : 4) == 1 }
+    }
+    /// How many answers to each of them are still missing on this connection. While one is, an answer may be the late one to an earlier
+    /// try, so it confirms nothing alone: all have to be in, and good. Otherwise what is read from the pedal afterwards decides
+    /// (`.otherAnswer`, DECISIONS #60). An answer that names no preset can't be counted, so one stays missing then.
+    private var missing: [PresetWrite: Int] = [:]
+    /// How long the rest may take once one has come.
+    static let restPatience: Duration = .milliseconds(1500)
+    /// Counts an answer. True when a second try waits for more than this one.
+    private func isHeldBack(_ type: UInt32, _ body: [UInt8]) -> Bool {
+        guard let asked = PresetWrite.answers[type], let about = PresetWrite(type: asked, body) else { return false }
+        if let n = missing[about] { missing[about] = n > 1 ? n - 1 : nil }
+        guard let i = waiters[type]?.firstIndex(where: \.sent), waiters[type]![i].retry == about else { return false }
+        if !PresetWrite.isYes(type, body) { waiters[type]![i].good = false }
+        let w = waiters[type]![i]
+        if missing[about] != nil {
+            Task { try? await Task.sleep(for: Self.restPatience); self.fail(waiter: w.id, type: type, with: TransportError.otherAnswer) }
+            return true
+        }
+        if !w.good { fail(waiter: w.id, type: type, with: TransportError.otherAnswer); return true }
+        return false
+    }
     /// Cab questions (95) that are out: waiter → what they came with.
     private var cabAsked: [UInt64: Int] = [:]
     private var nextWaiterId: UInt64 = 0
@@ -193,7 +229,7 @@ public actor Session {
         for job in queue { job.waiters.forEach { $0.resume(returning: false) } }
         queue.removeAll()
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: $0.sent ? TransportError.notConnected : .notSent("connection lost")) } }
-        waiters.removeAll(); cabAsked = [:]
+        waiters.removeAll(); cabAsked = [:]; missing = [:]
         resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain; unsettled = [:]; listsAsked = []
         emit.yield(.disconnected)
     }
@@ -211,6 +247,7 @@ public actor Session {
         }
         let lists = type == 2 && Metadata.hasLists(body)
         if lists, !listsAsked.isEmpty { listsAsked.removeFirst() }
+        if isHeldBack(type, body) { return }
         let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst().clock
@@ -306,8 +343,8 @@ public actor Session {
         if waiters[type]!.isEmpty { waiters[type] = nil }
         return w
     }
-    private func markSent(_ request: UInt64) {
-        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; return } }
+    private func markSent(_ request: UInt64, retry: PresetWrite?) {
+        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; waiters[type]![i].retry = retry; return } }
     }
     /// An edit the editor did not hand over, because the preset it was made for is gone.
     public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
@@ -356,7 +393,9 @@ public actor Session {
             if connected {
                 emit.yield(.log("TX " + job.label))
                 tap?(.tx, job.bytes, job.label)
-                if let r = job.request { markSent(r) }
+                let write = Frame.message(in: job.bytes).flatMap { PresetWrite(type: $0.type, $0.body) }, earlier = write.flatMap { missing[$0] } ?? 0
+                if let write { missing[write] = earlier + 1 }
+                if let r = job.request { markSent(r, retry: earlier > 0 ? write : nil) }
                 let asksState = Frame.type(of: job.bytes) == 1
                 if asksState {
                     if !statesAsked.isEmpty { stateAnswers = .doubtful }
@@ -367,6 +406,7 @@ public actor Session {
                 catch {
                     emit.yield(.log("ERROR: write failed for \(job.label): \(error)"))
                     if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
+                    if let write, missing[write] ?? 0 > earlier { missing[write] = earlier > 0 ? earlier : nil }   // the pedal has nothing to answer
                 }
             }
             // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
@@ -401,7 +441,8 @@ public actor Session {
     }
     private func timedOut(_ id: UInt64, type: UInt32, label: String) {
         if let i = queue.firstIndex(where: { $0.request == id }) { queue.remove(at: i).waiters.forEach { $0.resume(returning: false) } }
-        fail(waiter: id, type: type, with: TransportError.timeout(label), unsent: .notSent(label))   // a no-op once this waiter was answered
+        let retry = waiters[type]?.first { $0.id == id }?.retry != nil
+        fail(waiter: id, type: type, with: retry ? TransportError.otherAnswer : .timeout(label), unsent: .notSent(label))   // a no-op once this waiter was answered
     }
     /// Fails one waiter only: a timer that fires after its request was answered must not touch later requests of the same type.
     /// `unsent`: the error instead when its question never went out.
