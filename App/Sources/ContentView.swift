@@ -26,6 +26,9 @@ struct ContentView: View {
                     FirmwareBanner(text: n) { store.firmwareNotice = nil }
                     Rectangle().fill(Theme.line).frame(height: 1)
                 }
+                if let marker = store.backup.interruptedMarker {
+                    BackupRecoveryBanner(marker: marker)
+                }
             }
             HStack(spacing: 0) {
                 if store.tab == .editor {
@@ -72,6 +75,7 @@ struct ContentView: View {
         .sheet(item: $store.offerSlot) { OfferSlotSheet(offer: $0) }
         .sheet(isPresented: $store.shortcutsOpen) { ShortcutsSheet() }
         .sheet(item: $store.presetImportReport) { PresetImportReportSheet(report: $0) }
+        .modifier(BackupSheets())
         .modifier(AuditionSheets())   // Cloud IR send, IR delete (IRLibraryView.swift)
         .confirmationDialog("Sign out of Cortex Cloud?", isPresented: $store.confirmSignOut) {
             Button("Sign out", role: .destructive) { Task { await cloud.signOut() } }
@@ -81,7 +85,7 @@ struct ContentView: View {
         .background(Shortcuts(showLog: $store.showLog))
         .background(QuestionMarkKey { if !store.tunerOn && !metro.open { store.shortcutsOpen = true } }.frame(width: 0, height: 0))
         .background(TrafficLightCentering().frame(width: 0, height: 0))
-        .onAppear { store.editorWindowOpen = true }
+        .onAppear { store.editorWindowOpen = true; store.refreshBackupRecoveryBanner() }
         .onDisappear { store.editorWindowOpen = false }
     }
 
@@ -291,12 +295,12 @@ struct HeaderBar: View {
                 Button("Tuner") { store.tuner(on: !store.tunerOn) }.buttonStyle(ThemedButton(kind: store.tunerOn ? .primary : .ghost))
                 MuteButton()
                 Button(metro.running ? "♩ \(metro.bpm)" : "Metronome") { metro.open.toggle() }.buttonStyle(ThemedButton(kind: metro.running ? .primary : .ghost)).help("Metronome (⌘M)")
-                Button("Rename") { store.openRename() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown)
-                Button("Save as…") { store.openSaveAs() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown).help("Save the current sound into another preset slot (⇧⌘S)")
+                Button("Rename") { store.openRename() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown || store.backup.running)
+                Button("Save as…") { store.openSaveAs() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown || store.backup.running).help("Save the current sound into another preset slot (⇧⌘S)")
                 if level == 0 {
                     Button("Export") { PresetFilePanels.exportCurrentPreset(store: store) }.buttonStyle(ThemedButton(kind: .ghost)).disabled(store.presetFileRefusal != nil).help("Export the current preset to a JSON file (⇧⌘E)").accessibilityIdentifier("exportPresetButton")
                     Button("Import") { PresetFilePanels.importPreset(store: store) }.buttonStyle(ThemedButton(kind: .ghost)).disabled(store.presetFileRefusal != nil).help("Import a preset JSON file as unsaved live edits (⌘O)").accessibilityIdentifier("importPresetButton")
-                    Button("Refresh") { store.refresh() }.buttonStyle(ThemedButton(kind: .ghost)).help("Re-read everything from the pedal (⇧⌘R)")
+                    Button("Refresh") { store.refresh() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(store.backup.running).help("Re-read everything from the pedal (⇧⌘R)")
                 }
             }
             Button(connectLabel) { Task { if store.link == .off { await store.connect() } else { await store.disconnect() } } }
@@ -308,7 +312,7 @@ struct HeaderBar: View {
                 // As in Electron: Save turns purple only when there is something to save.
                 Button { saving = true; Task { _ = await store.save(); saving = false } } label: {
                     HStack(spacing: 7) { Text(saving ? "Saving…" : "Save").fixedSize(); if !compact { Kbd("⌘S") } }
-                }.buttonStyle(ThemedButton(kind: dirty ? .primary : .normal)).disabled(saving || unknown).help("Commit the live edits to the preset")
+                }.buttonStyle(ThemedButton(kind: dirty ? .primary : .normal)).disabled(saving || unknown || store.backup.running).help("Commit the live edits to the preset")
             }
         }
     }
@@ -830,6 +834,7 @@ struct ShortcutsSheet: View {
         ("⇧⌘S", "Save as a new preset, in another slot"),
         ("⇧⌘E", "Export the current preset to a JSON file"),
         ("⌘O", "Import a preset JSON file as unsaved live edits"),
+        ("⇧⌘B", "Back up all 64 presets (muted)"),
         ("⌘,", "Settings: accent colour, metronome sounds, connection"),
         ("⌘↑  /  ⌘↓", "Previous / next preset"),
         ("Pedal menu", "Rename, Discard Edits…, Delete Preset…, Demo mode"),

@@ -23,7 +23,12 @@ public struct Metadata: Equatable, Sendable {
     static func hasLists(_ body: [UInt8]) -> Bool { let top = ProtoFields.parse(body); return [17, 18, 19].contains { !top[$0].isEmpty } }
 
     /// The list entry of an empty preset, whole: no name, and an author of two empty texts (PROTOCOL-NOTES §7).
-    static let emptyPresetEntry: [UInt8] = [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00]
+    public static let emptyPresetEntry: [UInt8] = [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00]
+
+    /// Authoritative empty preset entry byte comparison (never classify emptiness by preset name `"Empty"`).
+    public static func isEmptyPresetEntryBytes(_ bytes: [UInt8]) -> Bool {
+        bytes == emptyPresetEntry
+    }
 
     /// The position in a list is the number of the preset or slot, so an entry that can't be read keeps its place, without a name.
     public static func parse(_ body: [UInt8]) -> Metadata {

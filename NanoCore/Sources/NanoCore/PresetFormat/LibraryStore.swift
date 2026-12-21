@@ -28,6 +28,7 @@ import Glibc
 
 public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
     case invalidPresetID(String)
+    case invalidBackupID(String)
     case invalidPath(String)
     case symlinkRejected(String)
     case nonRegularFile(String)
@@ -35,7 +36,13 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
     case captureFileRejected(String)
     case privacyViolation(String)
     case notAPreset(NanoPresetFileKind?)
+    case notABackup(NanoPresetFileKind?)
     case invalidPreset([PresetFormatFinding])
+    case invalidBackup([PresetFormatFinding])
+    case invalidManifest(String)
+    case backupFinalized(String)
+    case backupNotFound(String)
+    case unresolvedRecoveryMarker(String)
     case invalidMetadata(String)
     case entryNotFound(String)
     case integrityMismatch(String)
@@ -47,6 +54,8 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
         switch self {
         case .invalidPresetID(let id):
             return "Invalid preset ID: \(id)"
+        case .invalidBackupID(let id):
+            return "Invalid backup ID: \(id)"
         case .invalidPath(let path):
             return "Invalid library path: \(path)"
         case .symlinkRejected(let path):
@@ -61,14 +70,26 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
             return "Preset rejected for privacy rule: \(reason)"
         case .notAPreset(let kind):
             return "Expected a nano-preset file, got \(kind?.rawValue ?? "unknown")."
+        case .notABackup(let kind):
+            return "Expected a nano-backup file, got \(kind?.rawValue ?? "unknown")."
         case .invalidPreset(let errors):
             return errors.first?.message ?? "Preset validation failed."
+        case .invalidBackup(let errors):
+            return errors.first?.message ?? "Backup validation failed."
+        case .invalidManifest(let reason):
+            return "Invalid backup manifest: \(reason)"
+        case .backupFinalized(let id):
+            return "Backup folder “\(id)” is already finalized and cannot be overwritten."
+        case .backupNotFound(let id):
+            return "Backup not found: \(id)"
+        case .unresolvedRecoveryMarker(let id):
+            return "An unresolved backup recovery marker exists for “\(id)”; resolve or dismiss it first."
         case .invalidMetadata(let reason):
             return "Invalid library metadata: \(reason)"
         case .entryNotFound(let id):
             return "Preset not found in library: \(id)"
         case .integrityMismatch(let id):
-            return "The stored preset file failed integrity verification (sha256 mismatch) for \(id)."
+            return "The stored file failed integrity verification (sha256 mismatch) for \(id)."
         case .alreadyExists(let path):
             return "Refused to overwrite existing file: \(path)"
         case .unsupportedIndexVersion(let version):
@@ -430,6 +451,38 @@ public struct LibraryTrashResult: Equatable, Sendable {
     public let trashedFile: String
 }
 
+public struct LibraryBackupCreateResult: Equatable, Sendable {
+    public let backupId: String
+    public let relDir: String
+    public let manifest: BackupManifest
+}
+
+public struct LibraryBackupSaveResult: Equatable, Sendable {
+    public let backupId: String
+    public let bytes: Int
+    public let sha256: String?
+    public let manifest: BackupManifest?
+    public let warnings: [PresetFormatFinding]
+}
+
+public struct LibraryBackupListItem: Equatable, Sendable {
+    public let backupId: String
+    public let relDir: String
+    public let hasBackupFile: Bool
+    public let backupBytes: Int
+    public let manifest: BackupManifest?
+    public let manifestValid: Bool
+    public let manifestError: String?
+}
+
+public struct LibraryBackupRecord: Equatable, Sendable {
+    public let backupId: String
+    public let backup: JSONValue
+    public let rawData: Data
+    public let manifest: BackupManifest
+    public let warnings: [PresetFormatFinding]
+}
+
 // MARK: - LibraryStore
 
 public final class LibraryStore: @unchecked Sendable {
@@ -442,9 +495,13 @@ public final class LibraryStore: @unchecked Sendable {
     public static let trashDirectoryName = ".trash"
     public static let presetFileSuffix = ".nano-preset.json"
     public static let backupFileSuffix = ".nano-backup.json"
+    public static let backupFileName = "backup.nano-backup.json"
+    public static let manifestFileName = "manifest.json"
+    public static let interruptedBackupFileName = "interrupted-backup.json"
 
     public static let maxPresetBytes = NanoPresetChecker.maxBytesPreset // 256 KB
     public static let maxBackupBytes = NanoPresetChecker.maxBytesBackup // 4 MB
+    public static let maxManifestBytes = 1 * 1024 * 1024                // 1 MB
     public static let maxIndexBytes = 16 * 1024 * 1024
 
     public static let maxTags = 20
@@ -481,6 +538,10 @@ public final class LibraryStore: @unchecked Sendable {
     private let lock = NSLock()
     private let clock: @Sendable () -> Date
     private let idHexGenerator: @Sendable () -> String
+    /// Test hook invoked immediately before `renameat` commits `manifest.json` during `saveBackup`.
+    var onBeforeBackupManifestRename: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately before rollback `renameat` restores `backup.nano-backup.json` after a failed manifest rename.
+    var onBeforeBackupRollbackRename: (@Sendable () throws -> Void)? = nil
 
     /// Default shared library folder:
     /// - macOS: `~/Documents/Nano Cortex Library/` (shared with Electron)
@@ -910,6 +971,504 @@ public final class LibraryStore: @unchecked Sendable {
                 index.updatedAt = Self.formatISO8601(clock())
                 try writeIndexAtomically(rootFD: rootFD, index: index)
                 return LibraryTrashResult(id: id, trashedFile: "\(Self.trashDirectoryName)/\(trashName)")
+            }
+        }
+    }
+
+    // MARK: - Phase B: Muted 64-preset backup storage (backups/<id>/)
+
+    /// Allocates a unique `backups/<YYYY-MM-DD-HHmmss>/` folder under persistent `.index.lock`,
+    /// writes the initial `manifest.json`, and optionally writes `backups/interrupted-backup.json`.
+    @discardableResult
+    public func createBackup(
+        startedAt: Date? = nil,
+        manifest: BackupManifest? = nil,
+        interruptedMarker: BackupInterruptedMarker? = nil
+    ) throws -> LibraryBackupCreateResult {
+        try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                let now = clock()
+                let baseDate = startedAt ?? now
+                let (backupID, backupDirFD) = try allocateBackupDirectory(backupsFD: backupsFD, startedAt: baseDate)
+                defer { close(backupDirFD) }
+
+                let rawManifest = manifest ?? BackupManifest(
+                    backupId: backupID,
+                    state: .inProgress,
+                    inProgress: true,
+                    startedAt: BackupManifestValidator.formatISO8601(baseDate)
+                )
+                let cleanManifest = BackupManifestValidator.sanitizeManifest(rawManifest, backupID: backupID, now: now)
+                let manifestData = try encodeJSONModel(cleanManifest, maxBytes: Self.maxManifestBytes)
+                try validateEncodedMetadataSafety(manifestData)
+
+                var markerData: Data? = nil
+                if let marker = interruptedMarker {
+                    if let existingMarker = try readExistingInterruptedMarkerIfPresent(backupsFD: backupsFD),
+                       existingMarker.backupId != backupID {
+                        throw LibraryStoreError.unresolvedRecoveryMarker(existingMarker.backupId)
+                    }
+                    var withID = marker
+                    withID.backupId = backupID
+                    guard let cleanMarker = BackupManifestValidator.sanitizeInterruptedMarker(withID, fallbackBackupID: backupID, now: now) else {
+                        throw LibraryStoreError.invalidManifest("Invalid interrupted backup marker.")
+                    }
+                    let encoded = try encodeJSONModel(cleanMarker, maxBytes: Self.maxManifestBytes)
+                    try validateEncodedMetadataSafety(encoded)
+                    markerData = encoded
+                }
+
+                try writeAtomicRegularFile(dirFD: backupDirFD, name: Self.manifestFileName, prefix: "manifest", data: manifestData)
+                if let markerData {
+                    try writeAtomicRegularFile(dirFD: backupsFD, name: Self.interruptedBackupFileName, prefix: "interrupted", data: markerData)
+                }
+
+                return LibraryBackupCreateResult(
+                    backupId: backupID,
+                    relDir: "\(Self.backupsDirectoryName)/\(backupID)",
+                    manifest: cleanManifest
+                )
+            }
+        }
+    }
+
+    /// Saves `backup.nano-backup.json`, `manifest.json`, and/or `backups/interrupted-backup.json` atomically
+    /// under persistent `.index.lock`. Refuses overwriting finalized, corrupt, or invalid-shape manifests,
+    /// validates ALL payloads before writing ANY file, and keeps `backup.nano-backup.json` and `manifest.backupSha256`
+    /// strictly consistent.
+    @discardableResult
+    public func saveBackup(
+        backupId: String,
+        backupData: Data? = nil,
+        manifest: BackupManifest? = nil,
+        interruptedMarker: BackupMarkerUpdate = .unchanged
+    ) throws -> LibraryBackupSaveResult {
+        guard BackupManifestValidator.isValidBackupID(backupId) else {
+            throw LibraryStoreError.invalidBackupID(backupId)
+        }
+        return try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                let backupDirFD = try openExistingSubdirectoryFD(
+                    parentFD: backupsFD,
+                    name: backupId,
+                    displayPath: "\(Self.backupsDirectoryName)/\(backupId)"
+                )
+                defer { close(backupDirFD) }
+
+                // Finalized-folder & strict shape guard BEFORE ANY WRITE:
+                // Never turn `{}` or malformed JSON into `inProgress: true` or permit silent overwrite!
+                let existingManifest = try readValidatedExistingManifestIfPresent(
+                    backupDirFD: backupDirFD,
+                    backupId: backupId
+                )
+                if let existingManifest {
+                    if existingManifest.isFinalized {
+                        throw LibraryStoreError.backupFinalized(backupId)
+                    }
+                } else {
+                    // Refuse overwriting a folder that already has backup.nano-backup.json without a valid in-progress manifest.
+                    var bst = stat()
+                    if fstatat(backupDirFD, Self.backupFileName, &bst, AT_SYMLINK_NOFOLLOW) == 0 {
+                        throw LibraryStoreError.backupFinalized(backupId)
+                    } else if errno != ENOENT {
+                        throw LibraryStoreError.ioError("Failed to inspect \(Self.backupFileName): \(Self.errnoMessage(errno))")
+                    }
+                }
+
+                let now = clock()
+
+                // Phase 1: Validate ALL inputs before writing ANY file!
+                var validatedBackupBytes: Data? = nil
+                var computedSHA256: String? = nil
+                var backupWarnings: [PresetFormatFinding] = []
+
+                if let rawBackup = backupData {
+                    let checked = try validateBackupPayload(rawBackup)
+                    validatedBackupBytes = rawBackup
+                    computedSHA256 = Self.sha256Hex(rawBackup)
+                    backupWarnings = checked.warnings
+                }
+
+                // P1 (6a): On manifest-only updates (`backupData == nil`), VERIFY existing backup.nano-backup.json
+                // SHA-256 against `existingManifest.backupSha256` instead of blessing changed/tampered bytes!
+                var verifiedExistingDiskSHA: String? = nil
+                if validatedBackupBytes == nil {
+                    var bst = stat()
+                    if fstatat(backupDirFD, Self.backupFileName, &bst, AT_SYMLINK_NOFOLLOW) == 0 {
+                        let (diskBytes, _) = try readConfinedRegularFile(
+                            dirFD: backupDirFD,
+                            name: Self.backupFileName,
+                            maxBytes: Self.maxBackupBytes,
+                            displayPath: "\(Self.backupsDirectoryName)/\(backupId)/\(Self.backupFileName)"
+                        )
+                        let diskSHA = Self.sha256Hex(diskBytes)
+                        guard let expectedSHA = existingManifest?.backupSha256,
+                              BackupManifestValidator.isValidSHA256(expectedSHA),
+                              diskSHA == expectedSHA else {
+                            throw LibraryStoreError.integrityMismatch(backupId)
+                        }
+                        verifiedExistingDiskSHA = diskSHA
+                    } else if errno == ENOENT {
+                        if existingManifest?.backupSha256 != nil {
+                            throw LibraryStoreError.integrityMismatch(backupId)
+                        }
+                    } else {
+                        throw LibraryStoreError.ioError("Failed to inspect \(Self.backupFileName): \(Self.errnoMessage(errno))")
+                    }
+                }
+
+                var savedManifest: BackupManifest? = nil
+                var manifestBytesToWrite: Data? = nil
+                if var incoming = manifest {
+                    if let sha = computedSHA256 {
+                        incoming.backupSha256 = sha
+                    } else if let diskSHA = verifiedExistingDiskSHA {
+                        incoming.backupSha256 = diskSHA
+                    } else {
+                        incoming.backupSha256 = nil
+                    }
+                    let clean = BackupManifestValidator.sanitizeManifest(incoming, backupID: backupId, now: now)
+                    let encoded = try encodeJSONModel(clean, maxBytes: Self.maxManifestBytes)
+                    try validateEncodedMetadataSafety(encoded)
+                    savedManifest = clean
+                    manifestBytesToWrite = encoded
+                } else if let sha = computedSHA256 {
+                    // Backup-only save: ALWAYS update manifest.json so backup.nano-backup.json and backupSha256 never diverge!
+                    var base = existingManifest ?? BackupManifest(
+                        backupId: backupId,
+                        state: .inProgress,
+                        inProgress: true,
+                        startedAt: BackupManifestValidator.formatISO8601(now)
+                    )
+                    base.backupSha256 = sha
+                    let clean = BackupManifestValidator.sanitizeManifest(base, backupID: backupId, now: now)
+                    let encoded = try encodeJSONModel(clean, maxBytes: Self.maxManifestBytes)
+                    try validateEncodedMetadataSafety(encoded)
+                    savedManifest = clean
+                    manifestBytesToWrite = encoded
+                }
+
+                // P1 (5): Inspect existing interrupted-backup.json under .index.lock so a later run
+                // can NEVER clear or clobber an earlier backup's unresolved recovery marker!
+                let existingMarker = try readExistingInterruptedMarkerIfPresent(backupsFD: backupsFD)
+                var markerBytesToWrite: Data? = nil
+                var shouldClearMarker = false
+                switch interruptedMarker {
+                case .unchanged:
+                    break
+                case .clear:
+                    if let existingMarker, existingMarker.backupId != backupId {
+                        throw LibraryStoreError.unresolvedRecoveryMarker(existingMarker.backupId)
+                    }
+                    shouldClearMarker = true
+                case .set(var m):
+                    if let existingMarker, existingMarker.backupId != backupId {
+                        throw LibraryStoreError.unresolvedRecoveryMarker(existingMarker.backupId)
+                    }
+                    m.backupId = backupId
+                    guard let clean = BackupManifestValidator.sanitizeInterruptedMarker(m, fallbackBackupID: backupId, now: now) else {
+                        throw LibraryStoreError.invalidManifest("Invalid interrupted backup marker.")
+                    }
+                    let encoded = try encodeJSONModel(clean, maxBytes: Self.maxManifestBytes)
+                    try validateEncodedMetadataSafety(encoded)
+                    markerBytesToWrite = encoded
+                }
+
+                // Phase 2: Publish atomically ONLY after every payload has passed validation!
+                // P1 (6b): When writing BOTH backup.nano-backup.json and manifest.json, stage+fsync BOTH temps
+                // first and hard-link rollback the previous backup file so a failed second rename can NEVER
+                // leave backup.nano-backup.json and manifest.json with mismatched hashes!
+                if let backupBytes = validatedBackupBytes, let manifestBytes = manifestBytesToWrite {
+                    try writePairedBackupAndManifestAtomically(
+                        dirFD: backupDirFD,
+                        backupData: backupBytes,
+                        manifestData: manifestBytes
+                    )
+                } else {
+                    if let backupBytes = validatedBackupBytes {
+                        try writeAtomicRegularFile(dirFD: backupDirFD, name: Self.backupFileName, prefix: "backup", data: backupBytes)
+                    }
+                    if let manifestBytes = manifestBytesToWrite {
+                        if let hook = onBeforeBackupManifestRename { try hook() }
+                        try writeAtomicRegularFile(dirFD: backupDirFD, name: Self.manifestFileName, prefix: "manifest", data: manifestBytes)
+                    }
+                }
+                if shouldClearMarker {
+                    try unlinkConfinedRegularFileIfPresent(
+                        dirFD: backupsFD,
+                        name: Self.interruptedBackupFileName,
+                        displayPath: "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
+                    )
+                } else if let markerBytes = markerBytesToWrite {
+                    try writeAtomicRegularFile(dirFD: backupsFD, name: Self.interruptedBackupFileName, prefix: "interrupted", data: markerBytes)
+                }
+
+                return LibraryBackupSaveResult(
+                    backupId: backupId,
+                    bytes: validatedBackupBytes?.count ?? 0,
+                    sha256: computedSHA256 ?? savedManifest?.backupSha256,
+                    manifest: savedManifest,
+                    warnings: backupWarnings
+                )
+            }
+        }
+    }
+
+    /// Lists all backup folders in reverse chronological order, flagging invalid/corrupt manifests cleanly.
+    public func listBackups() throws -> [LibraryBackupListItem] {
+        try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                let names = try listDirectoryEntryNames(dirFD: backupsFD).sorted(by: >)
+                var items: [LibraryBackupListItem] = []
+                for name in names {
+                    guard BackupManifestValidator.isValidBackupID(name) else { continue }
+                    var st = stat()
+                    guard fstatat(backupsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                    let kind = st.st_mode & S_IFMT
+                    guard kind == S_IFDIR else { continue }
+
+                    let dirFD = openat(backupsFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    guard dirFD >= 0 else { continue }
+                    defer { close(dirFD) }
+
+                    var manifest: BackupManifest? = nil
+                    var manifestValid = false
+                    var manifestError: String? = nil
+                    do {
+                        if let m = try readValidatedExistingManifestIfPresent(backupDirFD: dirFD, backupId: name) {
+                            manifest = m
+                            manifestValid = true
+                        } else {
+                            manifestError = "manifest.json is missing."
+                        }
+                    } catch {
+                        manifestError = error.localizedDescription
+                    }
+
+                    var hasBackupFile = false
+                    var backupBytes = 0
+                    var bst = stat()
+                    if fstatat(dirFD, Self.backupFileName, &bst, AT_SYMLINK_NOFOLLOW) == 0,
+                       (bst.st_mode & S_IFMT) == S_IFREG {
+                        hasBackupFile = true
+                        backupBytes = Int(min(bst.st_size, Int64(Int.max)))
+                    }
+
+                    items.append(LibraryBackupListItem(
+                        backupId: name,
+                        relDir: "\(Self.backupsDirectoryName)/\(name)",
+                        hasBackupFile: hasBackupFile,
+                        backupBytes: backupBytes,
+                        manifest: manifest,
+                        manifestValid: manifestValid,
+                        manifestError: manifestError
+                    ))
+                }
+                return items
+            }
+        }
+    }
+
+    /// Reads and validates a stored backup, strictly enforcing manifest shape AND SHA-256 verification
+    /// (flags missing/corrupt/invalid manifests cleanly instead of skipping the hash check).
+    public func getBackup(backupId: String) throws -> LibraryBackupRecord {
+        guard BackupManifestValidator.isValidBackupID(backupId) else {
+            throw LibraryStoreError.invalidBackupID(backupId)
+        }
+        return try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                let dirFD = try openExistingSubdirectoryFD(
+                    parentFD: backupsFD,
+                    name: backupId,
+                    displayPath: "\(Self.backupsDirectoryName)/\(backupId)"
+                )
+                defer { close(dirFD) }
+
+                // Strictly require a valid manifest.json with a recorded SHA-256 — NEVER skip hash check!
+                guard let manifest = try readValidatedExistingManifestIfPresent(backupDirFD: dirFD, backupId: backupId) else {
+                    throw LibraryStoreError.invalidManifest("manifest.json is missing for backup “\(backupId)”.")
+                }
+                guard let expectedSHA = manifest.backupSha256, BackupManifestValidator.isValidSHA256(expectedSHA) else {
+                    throw LibraryStoreError.invalidManifest("manifest.json for backup “\(backupId)” is missing a valid backupSha256.")
+                }
+
+                let relBackup = "\(Self.backupsDirectoryName)/\(backupId)/\(Self.backupFileName)"
+                let (bytes, _) = try readConfinedRegularFile(
+                    dirFD: dirFD,
+                    name: Self.backupFileName,
+                    maxBytes: Self.maxBackupBytes,
+                    displayPath: relBackup
+                )
+
+                let actualSHA = Self.sha256Hex(bytes)
+                guard actualSHA == expectedSHA else {
+                    throw LibraryStoreError.integrityMismatch(backupId)
+                }
+
+                let checked = try validateBackupPayload(bytes)
+                guard let dataObj = checked.data else {
+                    throw LibraryStoreError.invalidBackup(checked.errors)
+                }
+                return LibraryBackupRecord(
+                    backupId: backupId,
+                    backup: dataObj,
+                    rawData: bytes,
+                    manifest: manifest,
+                    warnings: checked.warnings
+                )
+            }
+        }
+    }
+
+    /// Returns the active interrupted-backup / unrestored-mute recovery marker, or falls back to
+    /// scanning newest valid manifests for leftover `in_progress` or unrestored forced-mute states.
+    public func interruptedBackup() throws -> BackupInterruptedMarker? {
+        try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+                let now = clock()
+
+                var mst = stat()
+                if fstatat(backupsFD, Self.interruptedBackupFileName, &mst, AT_SYMLINK_NOFOLLOW) == 0 {
+                    try Self.ensureRegularStat(mst, displayPath: "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)")
+                    let (bytes, _) = try readConfinedRegularFile(
+                        dirFD: backupsFD,
+                        name: Self.interruptedBackupFileName,
+                        maxBytes: Self.maxManifestBytes,
+                        displayPath: "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
+                    )
+                    if let parsed = try? JSONValue.parse(bytes),
+                       let clean = BackupManifestValidator.sanitizeInterruptedMarker(from: parsed, now: now) {
+                        return clean
+                    }
+                    // Corrupt marker JSON falls through to newest valid manifest scan.
+                } else if errno != ENOENT {
+                    throw LibraryStoreError.ioError("Failed to inspect interrupted backup marker: \(Self.errnoMessage(errno))")
+                }
+
+                let names = try listDirectoryEntryNames(dirFD: backupsFD).sorted(by: >)
+                for name in names {
+                    guard BackupManifestValidator.isValidBackupID(name) else { continue }
+                    var st = stat()
+                    guard fstatat(backupsFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                          (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+                    let dirFD = openat(backupsFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    guard dirFD >= 0 else { continue }
+                    defer { close(dirFD) }
+
+                    guard let manifest = try? readValidatedExistingManifestIfPresent(backupDirFD: dirFD, backupId: name) else {
+                        continue
+                    }
+                    if !manifest.recoveryDismissed && (manifest.inProgress || (manifest.interrupted && manifest.muteWasForcedOn && !manifest.muteRestored)) {
+                        return BackupInterruptedMarker(
+                            backupId: name,
+                            state: manifest.inProgress ? .inProgress : .interrupted,
+                            startedAt: manifest.startedAt,
+                            updatedAt: manifest.finishedAt ?? manifest.startedAt,
+                            originPreset: manifest.originPreset,
+                            originSkippedEmpty: manifest.originSkippedEmpty,
+                            originalMuteOutput: manifest.originalMuteOutput,
+                            muteConfirmed: manifest.muteConfirmed,
+                            muteWasForcedOn: manifest.muteWasForcedOn,
+                            muteRestored: manifest.muteRestored,
+                            lastCompletedPreset: manifest.lastCompletedPreset,
+                            reason: manifest.inProgress
+                                ? "The previous backup did not finish cleanly."
+                                : "The previous backup was interrupted."
+                        )
+                    }
+                }
+                return nil
+            }
+        }
+    }
+
+    /// Clears `backups/interrupted-backup.json` and updates the referenced backup's valid `manifest.json`
+    /// (`muteRestored` / `recoveryDismissed` / `inProgress = false`) atomically under `.index.lock`.
+    public func clearInterruptedBackup(
+        backupId: String? = nil,
+        muteRestored: Bool = false,
+        dismissed: Bool = false
+    ) throws {
+        try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                // Round-2 P1 (4): Compare marker identity inside `.index.lock` BEFORE unlinking so a stale banner
+                // from an older run A can NEVER delete a newer recovery marker created by run B!
+                let existingMarker = try readExistingInterruptedMarkerIfPresent(backupsFD: backupsFD)
+                let shouldUnlinkMarker: Bool
+                if let existingMarker {
+                    if let targetId = backupId, existingMarker.backupId == targetId {
+                        shouldUnlinkMarker = true
+                    } else {
+                        shouldUnlinkMarker = false
+                    }
+                } else {
+                    // Missing or corrupt marker file; safe to clean up if present.
+                    shouldUnlinkMarker = true
+                }
+                if shouldUnlinkMarker {
+                    try unlinkConfinedRegularFileIfPresent(
+                        dirFD: backupsFD,
+                        name: Self.interruptedBackupFileName,
+                        displayPath: "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
+                    )
+                }
+
+                guard let backupId, BackupManifestValidator.isValidBackupID(backupId) else { return }
+                var st = stat()
+                guard fstatat(backupsFD, backupId, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                      (st.st_mode & S_IFMT) == S_IFDIR else { return }
+                let dirFD = openat(backupsFD, backupId, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard dirFD >= 0 else { return }
+                defer { close(dirFD) }
+
+                guard var prev = try? readValidatedExistingManifestIfPresent(backupDirFD: dirFD, backupId: backupId) else {
+                    return
+                }
+                if prev.state == .inProgress {
+                    prev.state = .interrupted
+                    prev.inProgress = false
+                    prev.interrupted = true
+                }
+                if muteRestored { prev.muteRestored = true }
+                if dismissed { prev.recoveryDismissed = true }
+                let clean = BackupManifestValidator.sanitizeManifest(prev, backupID: backupId, now: clock())
+                let encoded = try encodeJSONModel(clean, maxBytes: Self.maxManifestBytes)
+                try writeAtomicRegularFile(dirFD: dirFD, name: Self.manifestFileName, prefix: "manifest", data: encoded)
             }
         }
     }
@@ -1503,6 +2062,272 @@ public final class LibraryStore: @unchecked Sendable {
             unlinkat(rootFD, tmpName, 0)
             throw LibraryStoreError.ioError("Failed to replace index.json: \(Self.errnoMessage(errno))")
         }
+    }
+
+    // MARK: - Backup POSIX & validation helpers
+
+    private func allocateBackupDirectory(backupsFD: Int32, startedAt: Date) throws -> (String, Int32) {
+        let base = BackupManifestValidator.formatBackupID(date: startedAt)
+        for i in 0...99 {
+            let candidate = i == 0 ? base : "\(base)-\(String(format: "%02d", i))"
+            guard BackupManifestValidator.isValidBackupID(candidate) else { continue }
+            if mkdirat(backupsFD, candidate, 0o755) == 0 {
+                let fd = openat(backupsFD, candidate, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                if fd < 0 {
+                    let e = errno
+                    if e == ELOOP { throw LibraryStoreError.symlinkRejected("\(Self.backupsDirectoryName)/\(candidate)") }
+                    throw LibraryStoreError.ioError("Failed to open created backup directory \(candidate): \(Self.errnoMessage(e))")
+                }
+                return (candidate, fd)
+            }
+            let e = errno
+            if e == EEXIST { continue }
+            throw LibraryStoreError.ioError("Failed to create backup directory \(candidate): \(Self.errnoMessage(e))")
+        }
+        throw LibraryStoreError.ioError("Could not allocate a unique backup folder name.")
+    }
+
+    private func openExistingSubdirectoryFD(parentFD: Int32, name: String, displayPath: String) throws -> Int32 {
+        try Self.validateSingleComponent(name)
+        var st = stat()
+        if fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            let e = errno
+            if e == ENOENT { throw LibraryStoreError.backupNotFound(name) }
+            throw LibraryStoreError.ioError("Failed to inspect \(displayPath): \(Self.errnoMessage(e))")
+        }
+        let kind = st.st_mode & S_IFMT
+        if kind == S_IFLNK { throw LibraryStoreError.symlinkRejected(displayPath) }
+        if kind != S_IFDIR { throw LibraryStoreError.nonRegularFile(displayPath) }
+
+        let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        if fd < 0 {
+            let e = errno
+            if e == ELOOP { throw LibraryStoreError.symlinkRejected(displayPath) }
+            if e == ENOTDIR { throw LibraryStoreError.nonRegularFile(displayPath) }
+            throw LibraryStoreError.ioError("Failed to open \(displayPath): \(Self.errnoMessage(e))")
+        }
+        return fd
+    }
+
+    private func readValidatedExistingManifestIfPresent(backupDirFD: Int32, backupId: String) throws -> BackupManifest? {
+        let display = "\(Self.backupsDirectoryName)/\(backupId)/\(Self.manifestFileName)"
+        var st = stat()
+        if fstatat(backupDirFD, Self.manifestFileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            let e = errno
+            if e == ENOENT { return nil }
+            throw LibraryStoreError.ioError("Failed to inspect \(display): \(Self.errnoMessage(e))")
+        }
+        try Self.ensureRegularStat(st, displayPath: display)
+        let (bytes, _) = try readConfinedRegularFile(
+            dirFD: backupDirFD,
+            name: Self.manifestFileName,
+            maxBytes: Self.maxManifestBytes,
+            displayPath: display
+        )
+        let parsed: JSONValue
+        do {
+            parsed = try JSONValue.parse(bytes)
+        } catch {
+            throw LibraryStoreError.invalidManifest("\(display) is corrupt JSON; refusing to use or overwrite it.")
+        }
+        guard let manifest = BackupManifestValidator.parseExistingManifest(parsed, expectedBackupID: backupId, now: clock()) else {
+            throw LibraryStoreError.invalidManifest("\(display) failed shape validation; refusing to use or overwrite it.")
+        }
+        return manifest
+    }
+
+    private func writeAtomicRegularFile(dirFD: Int32, name: String, prefix: String, data: Data) throws {
+        try Self.validateSingleComponent(name)
+        var st = stat()
+        if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            try Self.ensureRegularStat(st, displayPath: name)
+        } else if errno != ENOENT {
+            throw LibraryStoreError.ioError("Failed to inspect \(name): \(Self.errnoMessage(errno))")
+        }
+        let (tmpName, _) = try writeTempFile(dirFD: dirFD, prefix: prefix, data: data)
+        if renameat(dirFD, tmpName, dirFD, name) != 0 {
+            unlinkat(dirFD, tmpName, 0)
+            throw LibraryStoreError.ioError("Failed to replace \(name): \(Self.errnoMessage(errno))")
+        }
+    }
+
+    /// Reads `backups/interrupted-backup.json` if present and valid (rejects symlink/non-regular file).
+    private func readExistingInterruptedMarkerIfPresent(backupsFD: Int32) throws -> BackupInterruptedMarker? {
+        let display = "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
+        var st = stat()
+        if fstatat(backupsFD, Self.interruptedBackupFileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            let e = errno
+            if e == ENOENT { return nil }
+            throw LibraryStoreError.ioError("Failed to inspect \(display): \(Self.errnoMessage(e))")
+        }
+        try Self.ensureRegularStat(st, displayPath: display)
+        let (bytes, _) = try readConfinedRegularFile(
+            dirFD: backupsFD,
+            name: Self.interruptedBackupFileName,
+            maxBytes: Self.maxManifestBytes,
+            displayPath: display
+        )
+        guard let parsed = try? JSONValue.parse(bytes) else { return nil }
+        return BackupManifestValidator.sanitizeInterruptedMarker(from: parsed, now: clock())
+    }
+
+    /// Stages and fsyncs BOTH `backup.nano-backup.json` and `manifest.json` temp files before renaming either,
+    /// creating a hard-link rollback of any existing `backup.nano-backup.json`. If the second rename (`manifest.json`)
+    /// fails, rolls back `backup.nano-backup.json` so disk state and recorded SHA-256 remain strictly consistent!
+    private func writePairedBackupAndManifestAtomically(
+        dirFD: Int32,
+        backupData: Data,
+        manifestData: Data
+    ) throws {
+        var existingBackupStat = stat()
+        let hadPreviousBackup: Bool
+        if fstatat(dirFD, Self.backupFileName, &existingBackupStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            try Self.ensureRegularStat(existingBackupStat, displayPath: Self.backupFileName)
+            hadPreviousBackup = true
+        } else if errno == ENOENT {
+            hadPreviousBackup = false
+        } else {
+            throw LibraryStoreError.ioError("Failed to inspect \(Self.backupFileName): \(Self.errnoMessage(errno))")
+        }
+
+        var existingManifestStat = stat()
+        if fstatat(dirFD, Self.manifestFileName, &existingManifestStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            try Self.ensureRegularStat(existingManifestStat, displayPath: Self.manifestFileName)
+        } else if errno != ENOENT {
+            throw LibraryStoreError.ioError("Failed to inspect \(Self.manifestFileName): \(Self.errnoMessage(errno))")
+        }
+
+        // 1. Stage + fsync BOTH temp files BEFORE mutating either live file.
+        let (tmpBackup, _) = try writeTempFile(dirFD: dirFD, prefix: "backup", data: backupData)
+        var tmpBackupAlive = true
+        defer { if tmpBackupAlive { unlinkat(dirFD, tmpBackup, 0) } }
+
+        let (tmpManifest, _) = try writeTempFile(dirFD: dirFD, prefix: "manifest", data: manifestData)
+        var tmpManifestAlive = true
+        defer { if tmpManifestAlive { unlinkat(dirFD, tmpManifest, 0) } }
+
+        // 2. Snapshot previous backup file via same-directory hard link for instant rollback.
+        var rollbackName: String? = nil
+        if hadPreviousBackup {
+            let candidate = ".backup-rollback.\(Self.randomHex(byteCount: 6)).tmp"
+            if linkat(dirFD, Self.backupFileName, dirFD, candidate, 0) != 0 {
+                throw LibraryStoreError.ioError("Failed to snapshot previous \(Self.backupFileName) for rollback: \(Self.errnoMessage(errno))")
+            }
+            rollbackName = candidate
+        }
+        var backupReplaced = false
+        defer {
+            // Round-2 P1 (5): ONLY unlink the rollback hard link if Step 3 never replaced `backup.nano-backup.json`!
+            // If Step 3 replaced `backup.nano-backup.json` and Step 4 + rollback BOTH failed, `rollbackName` is the
+            // ONLY surviving directory entry pointing to the old valid backup inode — NEVER delete it!
+            if !backupReplaced, let rb = rollbackName {
+                unlinkat(dirFD, rb, 0)
+            }
+        }
+
+        // 3. First rename: commit backup.nano-backup.json
+        if renameat(dirFD, tmpBackup, dirFD, Self.backupFileName) != 0 {
+            throw LibraryStoreError.ioError("Failed to replace \(Self.backupFileName): \(Self.errnoMessage(errno))")
+        }
+        tmpBackupAlive = false
+        backupReplaced = true
+
+        // 4. Second rename: commit manifest.json (roll back backup.nano-backup.json on ANY failure!)
+        do {
+            if let hook = onBeforeBackupManifestRename { try hook() }
+            if renameat(dirFD, tmpManifest, dirFD, Self.manifestFileName) != 0 {
+                throw LibraryStoreError.ioError("Failed to replace \(Self.manifestFileName): \(Self.errnoMessage(errno))")
+            }
+            tmpManifestAlive = false
+            // Both renames succeeded — now safe to unlink the rollback link.
+            if let rb = rollbackName {
+                _ = unlinkat(dirFD, rb, 0)
+                rollbackName = nil
+            }
+        } catch {
+            // Roll back backup.nano-backup.json so on-disk bytes and manifest.backupSha256 NEVER diverge!
+            if let rb = rollbackName {
+                let hookOk: Bool
+                if let hook = onBeforeBackupRollbackRename {
+                    hookOk = (try? hook()) != nil
+                } else {
+                    hookOk = true
+                }
+                if hookOk && renameat(dirFD, rb, dirFD, Self.backupFileName) == 0 {
+                    rollbackName = nil
+                }
+                // On failed rollback, deliberately leave `rb` intact on disk so the old valid backup is preserved!
+            } else {
+                _ = unlinkat(dirFD, Self.backupFileName, 0)
+            }
+            throw error
+        }
+    }
+
+    private func unlinkConfinedRegularFileIfPresent(dirFD: Int32, name: String, displayPath: String) throws {
+        try Self.validateSingleComponent(name)
+        var st = stat()
+        if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            let e = errno
+            if e == ENOENT { return }
+            throw LibraryStoreError.ioError("Failed to inspect \(displayPath): \(Self.errnoMessage(e))")
+        }
+        try Self.ensureRegularStat(st, displayPath: displayPath)
+        if unlinkat(dirFD, name, 0) != 0 {
+            let e = errno
+            if e != ENOENT {
+                throw LibraryStoreError.ioError("Failed to remove \(displayPath): \(Self.errnoMessage(e))")
+            }
+        }
+    }
+
+    private func encodeJSONModel<T: Encodable>(_ model: T, maxBytes: Int) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var data = try encoder.encode(model)
+        data.append(0x0A)
+        guard data.count <= maxBytes else {
+            throw LibraryStoreError.oversizeFile(bytes: data.count, limit: maxBytes)
+        }
+        return data
+    }
+
+    private func validateEncodedMetadataSafety(_ data: Data) throws {
+        let parsed = try JSONValue.parse(data)
+        try Self.inspectValueForForbiddenContent(parsed, path: "")
+    }
+
+    private func validateBackupPayload(_ data: Data) throws -> PresetFormatCheckResult {
+        guard data.count <= Self.maxBackupBytes else {
+            throw LibraryStoreError.oversizeFile(bytes: data.count, limit: Self.maxBackupBytes)
+        }
+        let checked = checker.check(data)
+        if !checked.ok {
+            if checked.kind == .preset {
+                throw LibraryStoreError.notABackup(.preset)
+            }
+            throw LibraryStoreError.invalidBackup(checked.errors)
+        }
+        guard checked.kind == .backup, let root = checked.data else {
+            throw LibraryStoreError.notABackup(checked.kind)
+        }
+        if let presets = root["presets"]?.arrayValue {
+            for (idx, item) in presets.enumerated() {
+                if let wavFile = item["preset"]?["cab"]?["wav"]?["file"]?.stringValue {
+                    let parts = wavFile.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                    if parts.contains(".") || parts.contains("..") || wavFile.hasPrefix("/") {
+                        throw LibraryStoreError.invalidPath("presets[\(idx)].preset.cab.wav.file: \(wavFile)")
+                    }
+                }
+            }
+        }
+        try Self.inspectValueForForbiddenContent(root, path: "")
+        let unknownFields = checked.warnings.filter { $0.code == "field.unknown" }
+        if !unknownFields.isEmpty {
+            let paths = unknownFields.map(\.path).joined(separator: ", ")
+            throw LibraryStoreError.invalidMetadata("Backup JSON contains unknown extra field(s) (\(paths)).")
+        }
+        return checked
     }
 
     private static func ensureRegularStat(_ st: stat, displayPath: String) throws {
