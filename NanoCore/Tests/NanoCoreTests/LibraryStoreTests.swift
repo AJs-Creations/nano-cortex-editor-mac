@@ -332,12 +332,283 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(preserved.notes, "important")
         XCTAssertTrue(preserved.favorite)
 
-        // 2. Corrupt index.json triggers automatic safe rebuild
-        try Data("{corrupt json".utf8).write(to: tempRoot.appendingPathComponent("index.json"))
+        // 2. Corrupt index.json triggers automatic safe rebuild AND preserves original corrupt sidecar
+        let corruptBytes = Data("{corrupt json".utf8)
+        try corruptBytes.write(to: tempRoot.appendingPathComponent("index.json"))
         let rebuilt = try store.loadIndex()
         XCTAssertEqual(rebuilt.schemaVersion, 1)
         XCTAssertEqual(rebuilt.entries.count, 1)
         XCTAssertNotNil(rebuilt.entries[saved.id], "ID derived from -<short8>.nano-preset.json should stay stable")
+
+        let rootContents = try FileManager.default.contentsOfDirectory(atPath: tempRoot.path)
+        let corruptSidecar = try XCTUnwrap(rootContents.first { $0.hasPrefix("index.json.corrupt-") }, "Corrupt index.json must be preserved")
+        XCTAssertEqual(try Data(contentsOf: tempRoot.appendingPathComponent(corruptSidecar)), corruptBytes)
+    }
+
+    // MARK: - Review regressions (PR #52)
+
+    func testNewerSchemaVersionRefusedWithoutModifyingIndex() throws {
+        let store = makeStore()
+        try store.ensureLayout()
+        let futureIndex = Data("""
+        {
+          "schemaVersion": 2,
+          "updatedAt": "2027-01-01T00:00:00Z",
+          "folders": [],
+          "entries": {},
+          "futureField": true
+        }
+        """.utf8)
+        let indexURL = tempRoot.appendingPathComponent("index.json")
+        try futureIndex.write(to: indexURL)
+
+        let data = try fixtureData("examples/blues-club.nano-preset.json")
+
+        XCTAssertThrowsError(try store.loadIndex()) { err in
+            XCTAssertEqual(err as? LibraryStoreError, .unsupportedIndexVersion(2))
+        }
+        XCTAssertThrowsError(try store.rebuildIndex()) { err in
+            XCTAssertEqual(err as? LibraryStoreError, .unsupportedIndexVersion(2))
+        }
+        XCTAssertThrowsError(try store.savePreset(data: data)) { err in
+            XCTAssertEqual(err as? LibraryStoreError, .unsupportedIndexVersion(2))
+        }
+        XCTAssertThrowsError(try store.updateMetadata(id: "p_9f2c1a7b", favorite: true)) { err in
+            XCTAssertEqual(err as? LibraryStoreError, .unsupportedIndexVersion(2))
+        }
+        XCTAssertThrowsError(try store.trashPreset(id: "p_9f2c1a7b")) { err in
+            XCTAssertEqual(err as? LibraryStoreError, .unsupportedIndexVersion(2))
+        }
+
+        // Original index.json must remain byte-for-byte intact with no corrupt sidecar created
+        XCTAssertEqual(try Data(contentsOf: indexURL), futureIndex)
+        let rootContents = try FileManager.default.contentsOfDirectory(atPath: tempRoot.path)
+        XCTAssertFalse(rootContents.contains { $0.hasPrefix("index.json.corrupt-") })
+    }
+
+    func testCorruptIndexPreservedOnExplicitRebuild() throws {
+        let store = makeStore()
+        _ = try store.savePreset(data: fixtureData("examples/blues-club.nano-preset.json"))
+
+        let badIndex = Data("{\"schemaVersion\":1,\"entries\":\"not-an-object\"}".utf8)
+        try badIndex.write(to: tempRoot.appendingPathComponent("index.json"))
+
+        let (rebuilt, report) = try store.rebuildIndex()
+        XCTAssertEqual(rebuilt.entries.count, 1)
+        let sidecarName = try XCTUnwrap(report.preservedCorruptIndex)
+        XCTAssertTrue(sidecarName.hasPrefix("index.json.corrupt-"))
+        XCTAssertEqual(try Data(contentsOf: tempRoot.appendingPathComponent(sidecarName)), badIndex)
+    }
+
+    func testRebuildFailsSafelyOnScanPermissionError() throws {
+        guard geteuid() != 0 else { return } // root bypasses chmod 0000
+        let store = makeStore()
+        let saved = try store.savePreset(
+            data: fixtureData("examples/blues-club.nano-preset.json"),
+            metadata: LibraryPresetMetadata(tags: ["keepme"], favorite: true)
+        )
+        let indexURL = tempRoot.appendingPathComponent("index.json")
+        let beforeIndex = try Data(contentsOf: indexURL)
+
+        let presetURL = tempRoot.appendingPathComponent(saved.entry.file)
+        XCTAssertEqual(chmod(presetURL.path, 0o000), 0)
+        defer { _ = chmod(presetURL.path, 0o644) }
+
+        XCTAssertThrowsError(try store.rebuildIndex()) { err in
+            if case .ioError? = err as? LibraryStoreError { return }
+            XCTFail("Expected ioError on unreadable preset file, got \(err)")
+        }
+        // Existing index.json must remain untouched
+        XCTAssertEqual(try Data(contentsOf: indexURL), beforeIndex)
+    }
+
+    func testRebuildPrefersExactPathMatchOverSortedEarlierDuplicate() throws {
+        let store = makeStore()
+        let data = try fixtureData("examples/blues-club.nano-preset.json")
+        try store.ensureLayout()
+
+        // Plant an existing entry at `z-original-9f2c1a7b.nano-preset.json`
+        let origFile = "presets/z-original-9f2c1a7b.nano-preset.json"
+        try data.write(to: tempRoot.appendingPathComponent(origFile))
+        let dupFile = "presets/a-duplicate-00000001.nano-preset.json"
+        try data.write(to: tempRoot.appendingPathComponent(dupFile))
+
+        let saved = try store.savePreset(data: data, metadata: LibraryPresetMetadata(tags: ["dummy"]))
+        // Remove the extra file created by savePreset and point index entry directly at z-original
+        try? FileManager.default.removeItem(at: tempRoot.appendingPathComponent(saved.entry.file))
+        let now = "2026-12-20T22:00:00Z"
+        let customEntry = LibraryIndexEntry(
+            file: origFile,
+            sha256: saved.entry.sha256,
+            mtimeMs: saved.entry.mtimeMs,
+            name: "My Original",
+            tags: ["original", "live"],
+            folder: "Live Set",
+            favorite: true,
+            notes: "Keep this note on z-original",
+            irMd5: nil,
+            addedAt: now,
+            updatedAt: now,
+            summary: saved.entry.summary
+        )
+        let customIndex = LibraryIndex(updatedAt: now, folders: ["Live Set"], entries: ["p_9f2c1a7b": customEntry])
+        let enc = JSONEncoder()
+        try enc.encode(customIndex).write(to: tempRoot.appendingPathComponent("index.json"))
+
+        let (rebuilt, report) = try store.rebuildIndex()
+        XCTAssertEqual(report.indexedCount, 2)
+        XCTAssertEqual(report.preservedMetadataCount, 1)
+
+        // Exact path `z-original-9f2c1a7b.nano-preset.json` MUST keep p_9f2c1a7b and all its metadata
+        let kept = try XCTUnwrap(rebuilt.entries["p_9f2c1a7b"])
+        XCTAssertEqual(kept.file, origFile)
+        XCTAssertEqual(kept.name, "My Original")
+        XCTAssertEqual(kept.tags, ["original", "live"])
+        XCTAssertEqual(kept.folder, "Live Set")
+        XCTAssertTrue(kept.favorite)
+        XCTAssertEqual(kept.notes, "Keep this note on z-original")
+
+        // Sorted-earlier duplicate MUST receive a different ID and fresh empty metadata
+        let dupEntry = try XCTUnwrap(rebuilt.entries.first { $0.value.file == dupFile })
+        XCTAssertNotEqual(dupEntry.key, "p_9f2c1a7b")
+        XCTAssertTrue(dupEntry.value.tags.isEmpty)
+        XCTAssertNil(dupEntry.value.notes)
+        XCTAssertFalse(dupEntry.value.favorite)
+    }
+
+    func testConcurrentTwoStoreUpdatesDoNotLoseUpdates() throws {
+        let storeA = makeStore()
+        let storeB = makeStore()
+        let data = try fixtureData("examples/hand-written.nano-preset.json")
+
+        let iterations = 16
+        final class IDCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var ids: [String] = []
+            func append(_ id: String) {
+                lock.lock()
+                ids.append(id)
+                lock.unlock()
+            }
+        }
+        let collector = IDCollector()
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "test.concurrent.stores", attributes: .concurrent)
+
+        for i in 0..<iterations {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                let store = (i % 2 == 0) ? storeA : storeB
+                do {
+                    let res = try store.savePreset(
+                        data: data,
+                        metadata: LibraryPresetMetadata(tags: ["t\(i)"], folder: "F\(i % 4)")
+                    )
+                    collector.append(res.id)
+                } catch {
+                    XCTFail("Concurrent save \(i) failed: \(error)")
+                }
+            }
+        }
+        group.wait()
+
+        XCTAssertEqual(collector.ids.count, iterations)
+        let finalIndex = try storeA.loadIndex()
+        XCTAssertEqual(finalIndex.entries.count, iterations, "No concurrent save may be lost")
+        for id in collector.ids {
+            XCTAssertNotNil(finalIndex.entries[id], "Missing ID \(id) after concurrent updates")
+        }
+
+        // Also hammer concurrent metadata updates on one shared entry across both stores
+        let targetID = collector.ids[0]
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            for _ in 0..<10 {
+                _ = try? storeA.updateMetadata(id: targetID, favorite: true)
+            }
+        }
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            for _ in 0..<10 {
+                _ = try? storeB.updateMetadata(id: targetID, notes: .some("from-B"))
+            }
+        }
+        group.wait()
+
+        let merged = try XCTUnwrap(try storeA.loadIndex().entries[targetID])
+        XCTAssertTrue(merged.favorite, "storeA favorite update must survive storeB metadata updates")
+        XCTAssertEqual(merged.notes, "from-B", "storeB notes update must survive storeA metadata updates")
+    }
+
+    func testIndexWriteRefusedWhenExceedingLimit() throws {
+        let smallLimit = 2048
+        let store = LibraryStore(rootURL: tempRoot, clock: makeClock(), maxIndexBytes: smallLimit)
+        let data = try fixtureData("examples/hand-written.nano-preset.json")
+
+        // First preset fits under 2048 bytes
+        let saved = try store.savePreset(data: data, metadata: LibraryPresetMetadata(notes: "short"))
+        let indexURL = tempRoot.appendingPathComponent("index.json")
+        let beforeData = try Data(contentsOf: indexURL)
+        XCTAssertLessThanOrEqual(beforeData.count, smallLimit)
+
+        // Updating notes past limit must refuse BEFORE modifying index.json on disk
+        let longNotes = String(repeating: "x", count: 1800)
+        XCTAssertThrowsError(try store.updateMetadata(id: saved.id, notes: .some(longNotes))) { err in
+            if case .oversizeFile(_, let limit)? = err as? LibraryStoreError {
+                XCTAssertEqual(limit, smallLimit)
+                return
+            }
+            XCTFail("Expected oversizeFile on index write, got \(err)")
+        }
+        XCTAssertEqual(try Data(contentsOf: indexURL), beforeData, "Existing index.json must stay intact after refused oversize write")
+
+        // Saving a second preset that pushes index past limit must also refuse without leaving an orphan file
+        let presetsBefore = try FileManager.default.contentsOfDirectory(atPath: tempRoot.appendingPathComponent("presets").path)
+        XCTAssertThrowsError(try store.savePreset(data: data)) { err in
+            if case .oversizeFile(_, let limit)? = err as? LibraryStoreError {
+                XCTAssertEqual(limit, smallLimit)
+                return
+            }
+            XCTFail("Expected oversizeFile on savePreset, got \(err)")
+        }
+        let presetsAfter = try FileManager.default.contentsOfDirectory(atPath: tempRoot.appendingPathComponent("presets").path)
+        XCTAssertEqual(presetsAfter.sorted(), presetsBefore.sorted(), "Refused oversize save must not leave an orphan preset file")
+        XCTAssertEqual(try Data(contentsOf: indexURL), beforeData)
+    }
+
+    func testForcedIDCollisionRetriesWithoutOverwrite() throws {
+        final class SeqGen: @unchecked Sendable {
+            let lock = NSLock()
+            var values = ["deadbeef", "deadbeef", "cafebabe"]
+            func next() -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                return values.isEmpty ? "12345678" : values.removeFirst()
+            }
+        }
+        let gen = SeqGen()
+        let store = LibraryStore(rootURL: tempRoot, clock: makeClock(), idHexGenerator: { gen.next() })
+        let blues = try fixtureData("examples/blues-club.nano-preset.json")
+        let hand = try fixtureData("examples/hand-written.nano-preset.json")
+
+        let first = try store.savePreset(data: blues)
+        let second = try store.savePreset(data: hand)
+
+        XCTAssertEqual(first.id, "p_deadbeef")
+        XCTAssertEqual(second.id, "p_cafebabe")
+        XCTAssertEqual(try store.getPreset(id: "p_deadbeef").rawData, blues)
+        XCTAssertEqual(try store.getPreset(id: "p_cafebabe").rawData, hand)
+    }
+
+    func testStrictOpaqueIDRegex() throws {
+        XCTAssertTrue(LibraryStore.isValidPresetID("p_0123abcd"))
+        XCTAssertTrue(LibraryStore.isValidPresetID("p_9f2c1a7b"))
+        for bad in ["p_9F2C1A7B", "p_123456", "p_1234567890", "p_abcd_efg", "p_abcd-efg", "p_1234567g", "../etc/passwd"] {
+            XCTAssertFalse(LibraryStore.isValidPresetID(bad), "Should reject non-strict ID: \(bad)")
+        }
     }
 
     // MARK: - Capture, privacy, oversize, backup rejections
@@ -450,7 +721,7 @@ final class LibraryStoreTests: XCTestCase {
         }
 
         // Invalid preset IDs
-        for badID in ["../etc/passwd", "p_12", "not_p_prefix", "p_abc/def", "p_abc.def"] {
+        for badID in ["../etc/passwd", "p_12", "p_9F2C1A7B", "p_123456", "p_1234567890", "p_abcd_efg", "not_p_prefix", "p_abc/def", "p_abc.def"] {
             XCTAssertFalse(LibraryStore.isValidPresetID(badID))
             XCTAssertThrowsError(try store.getPreset(id: badID)) { err in
                 XCTAssertEqual(err as? LibraryStoreError, .invalidPresetID(badID))

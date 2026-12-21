@@ -39,6 +39,7 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
     case invalidMetadata(String)
     case entryNotFound(String)
     case alreadyExists(String)
+    case unsupportedIndexVersion(Int)
     case ioError(String)
 
     public var errorDescription: String? {
@@ -67,6 +68,8 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
             return "Preset not found in library: \(id)"
         case .alreadyExists(let path):
             return "Refused to overwrite existing file: \(path)"
+        case .unsupportedIndexVersion(let version):
+            return "index.json uses unsupported schemaVersion \(version); refusing to modify it."
         case .ioError(let message):
             return message
         }
@@ -404,6 +407,19 @@ public struct LibraryRebuildReport: Equatable, Sendable {
     public let indexedCount: Int
     public let preservedMetadataCount: Int
     public let skippedFiles: [String]
+    public let preservedCorruptIndex: String?
+
+    public init(
+        indexedCount: Int,
+        preservedMetadataCount: Int,
+        skippedFiles: [String],
+        preservedCorruptIndex: String? = nil
+    ) {
+        self.indexedCount = indexedCount
+        self.preservedMetadataCount = preservedMetadataCount
+        self.skippedFiles = skippedFiles
+        self.preservedCorruptIndex = preservedCorruptIndex
+    }
 }
 
 public struct LibraryTrashResult: Equatable, Sendable {
@@ -416,6 +432,7 @@ public struct LibraryTrashResult: Equatable, Sendable {
 public final class LibraryStore: @unchecked Sendable {
     public static let defaultFolderName = "Nano Cortex Library"
     public static let indexFileName = "index.json"
+    public static let lockFileName = ".index.lock"
     public static let presetsDirectoryName = "presets"
     public static let backupsDirectoryName = "backups"
     public static let irsDirectoryName = "irs"
@@ -448,7 +465,7 @@ public final class LibraryStore: @unchecked Sendable {
         try! NSRegularExpression(pattern: "\\bNP[0-9]{2}[A-Z]{2}[0-9]{3,}\\b")
     }()
     private static let validIDPattern: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "^p_[0-9a-zA-Z_-]{6,32}$")
+        try! NSRegularExpression(pattern: "^p_[0-9a-f]{8}$")
     }()
     private static let shortHexSuffixPattern: NSRegularExpression = {
         try! NSRegularExpression(pattern: "-([0-9a-f]{8})\\.nano-preset\\.json$")
@@ -456,8 +473,10 @@ public final class LibraryStore: @unchecked Sendable {
 
     public let rootURL: URL
     public let checker: NanoPresetChecker
+    public let maxIndexBytes: Int
     private let lock = NSLock()
     private let clock: @Sendable () -> Date
+    private let idHexGenerator: @Sendable () -> String
 
     /// Default shared library folder:
     /// - macOS: `~/Documents/Nano Cortex Library/` (shared with Electron)
@@ -477,11 +496,28 @@ public final class LibraryStore: @unchecked Sendable {
     public init(
         rootURL: URL = LibraryStore.defaultRootURL(),
         checker: NanoPresetChecker = .shared,
-        clock: @escaping @Sendable () -> Date = { Date() }
+        clock: @escaping @Sendable () -> Date = { Date() },
+        maxIndexBytes: Int = LibraryStore.maxIndexBytes
     ) {
         self.rootURL = rootURL
         self.checker = checker
         self.clock = clock
+        self.maxIndexBytes = maxIndexBytes
+        self.idHexGenerator = { Self.randomHex(byteCount: 4) }
+    }
+
+    internal init(
+        rootURL: URL = LibraryStore.defaultRootURL(),
+        checker: NanoPresetChecker = .shared,
+        clock: @escaping @Sendable () -> Date = { Date() },
+        maxIndexBytes: Int = LibraryStore.maxIndexBytes,
+        idHexGenerator: @escaping @Sendable () -> String
+    ) {
+        self.rootURL = rootURL
+        self.checker = checker
+        self.clock = clock
+        self.maxIndexBytes = maxIndexBytes
+        self.idHexGenerator = idHexGenerator
     }
 
     // MARK: - Public validators
@@ -520,8 +556,16 @@ public final class LibraryStore: @unchecked Sendable {
             try ensureLayoutLocked()
             let rootFD = try openRootDirectoryFD()
             defer { close(rootFD) }
-            let previous = try? readValidIndexIfPresent(rootFD: rootFD)
-            return try rebuildIndexLocked(rootFD: rootFD, preservingFrom: previous)
+            return try withFileLock(rootFD: rootFD) {
+                switch try readIndexState(rootFD: rootFD) {
+                case .valid(let previous):
+                    return try rebuildIndexLocked(rootFD: rootFD, preservingFrom: previous, corruptPresent: false)
+                case .corrupt:
+                    return try rebuildIndexLocked(rootFD: rootFD, preservingFrom: nil, corruptPresent: true)
+                case .missing:
+                    return try rebuildIndexLocked(rootFD: rootFD, preservingFrom: nil, corruptPresent: false)
+                }
+            }
         }
     }
 
@@ -562,49 +606,65 @@ public final class LibraryStore: @unchecked Sendable {
             try ensureLayoutLocked()
             let rootFD = try openRootDirectoryFD()
             defer { close(rootFD) }
-            let presetsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.presetsDirectoryName)
-            defer { close(presetsFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let presetsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.presetsDirectoryName)
+                defer { close(presetsFD) }
 
-            var index = try loadOrRebuildIndexLocked(rootFD: rootFD)
-            let existingFileNames = Set(listDirectoryEntryNames(dirFD: presetsFD))
-            let (id, short8) = Self.generateUniqueID(
-                existingIDs: Set(index.entries.keys),
-                existingFileNames: existingFileNames
-            )
-            let slug = Self.slugify(sidecarName)
-            let fileName = "\(slug)-\(short8)\(Self.presetFileSuffix)"
-            let relativePath = "\(Self.presetsDirectoryName)/\(fileName)"
+                let index = try loadOrRebuildIndexAlreadyFileLocked(rootFD: rootFD)
+                let existingFileNames = Set(try listDirectoryEntryNames(dirFD: presetsFD))
+                let (id, short8) = generateUniqueID(
+                    existingIDs: Set(index.entries.keys),
+                    existingFileNames: existingFileNames
+                )
+                let slug = Self.slugify(sidecarName)
+                let fileName = "\(slug)-\(short8)\(Self.presetFileSuffix)"
+                let relativePath = "\(Self.presetsDirectoryName)/\(fileName)"
 
-            // Write atomically without overwriting any existing file (linkat fails with EEXIST).
-            let mtimeMs = try writeNewRegularFileNoOverwrite(dirFD: presetsFD, name: fileName, data: data)
+                let nowStr = Self.formatISO8601(clock())
+                let sha = Self.sha256Hex(data)
+                let summary = Self.extractSummary(from: rootJSON)
+                var updatedIndex = index
+                if let folder, !updatedIndex.folders.contains(where: { $0.caseInsensitiveCompare(folder) == .orderedSame }) {
+                    updatedIndex.folders.append(folder)
+                    updatedIndex.folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                }
+                updatedIndex.updatedAt = nowStr
 
-            let nowStr = Self.formatISO8601(clock())
-            let sha = Self.sha256Hex(data)
-            let summary = Self.extractSummary(from: rootJSON)
-            let entry = LibraryIndexEntry(
-                file: relativePath,
-                sha256: sha,
-                mtimeMs: mtimeMs,
-                name: sidecarName,
-                tags: tags,
-                folder: folder,
-                favorite: metadata.favorite,
-                notes: notes,
-                irMd5: nil,
-                addedAt: nowStr,
-                updatedAt: nowStr,
-                summary: summary
-            )
+                // Pre-flight size check using worst-case 19-digit mtimeMs so real commit can never exceed maxIndexBytes.
+                var probeEntry = LibraryIndexEntry(
+                    file: relativePath,
+                    sha256: sha,
+                    mtimeMs: Int64.max,
+                    name: sidecarName,
+                    tags: tags,
+                    folder: folder,
+                    favorite: metadata.favorite,
+                    notes: notes,
+                    irMd5: nil,
+                    addedAt: nowStr,
+                    updatedAt: nowStr,
+                    summary: summary
+                )
+                updatedIndex.entries[id] = probeEntry
+                let encodedProbe = try encodeIndex(updatedIndex)
+                guard encodedProbe.count <= maxIndexBytes else {
+                    throw LibraryStoreError.oversizeFile(bytes: encodedProbe.count, limit: maxIndexBytes)
+                }
 
-            index.entries[id] = entry
-            if let folder, !index.folders.contains(where: { $0.caseInsensitiveCompare(folder) == .orderedSame }) {
-                index.folders.append(folder)
-                index.folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                // Write atomically without overwriting any existing file (linkat fails with EEXIST).
+                let mtimeMs = try writeNewRegularFileNoOverwrite(dirFD: presetsFD, name: fileName, data: data)
+                probeEntry.mtimeMs = mtimeMs
+                updatedIndex.entries[id] = probeEntry
+                do {
+                    try writeIndexAtomically(rootFD: rootFD, index: updatedIndex)
+                } catch {
+                    // Roll back newly committed preset file so a failed index write never leaves an orphan.
+                    unlinkat(presetsFD, fileName, 0)
+                    throw error
+                }
+
+                return LibrarySaveResult(id: id, entry: probeEntry, warnings: checked.warnings)
             }
-            index.updatedAt = nowStr
-            try writeIndexAtomically(rootFD: rootFD, index: index)
-
-            return LibrarySaveResult(id: id, entry: entry, warnings: checked.warnings)
         }
     }
 
@@ -750,38 +810,40 @@ public final class LibraryStore: @unchecked Sendable {
             }
             let rootFD = try openRootDirectoryFD()
             defer { close(rootFD) }
-            var index = try loadOrRebuildIndexLocked(rootFD: rootFD)
-            guard var entry = index.entries[id] else {
-                throw LibraryStoreError.entryNotFound(id)
-            }
-
-            if let name {
-                entry.name = try Self.validatedName(name)
-            }
-            if let tags {
-                entry.tags = try Self.validatedTags(tags)
-            }
-            if let folderUpdate = folder {
-                let normalized = try Self.validatedFolder(folderUpdate)
-                entry.folder = normalized
-                if let normalized, !index.folders.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
-                    index.folders.append(normalized)
-                    index.folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            return try withFileLock(rootFD: rootFD) {
+                var index = try loadOrRebuildIndexAlreadyFileLocked(rootFD: rootFD)
+                guard var entry = index.entries[id] else {
+                    throw LibraryStoreError.entryNotFound(id)
                 }
-            }
-            if let notesUpdate = notes {
-                entry.notes = try Self.validatedNotes(notesUpdate)
-            }
-            if let favorite {
-                entry.favorite = favorite
-            }
 
-            let nowStr = Self.formatISO8601(clock())
-            entry.updatedAt = nowStr
-            index.entries[id] = entry
-            index.updatedAt = nowStr
-            try writeIndexAtomically(rootFD: rootFD, index: index)
-            return entry
+                if let name {
+                    entry.name = try Self.validatedName(name)
+                }
+                if let tags {
+                    entry.tags = try Self.validatedTags(tags)
+                }
+                if let folderUpdate = folder {
+                    let normalized = try Self.validatedFolder(folderUpdate)
+                    entry.folder = normalized
+                    if let normalized, !index.folders.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
+                        index.folders.append(normalized)
+                        index.folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                    }
+                }
+                if let notesUpdate = notes {
+                    entry.notes = try Self.validatedNotes(notesUpdate)
+                }
+                if let favorite {
+                    entry.favorite = favorite
+                }
+
+                let nowStr = Self.formatISO8601(clock())
+                entry.updatedAt = nowStr
+                index.entries[id] = entry
+                index.updatedAt = nowStr
+                try writeIndexAtomically(rootFD: rootFD, index: index)
+                return entry
+            }
         }
     }
 
@@ -794,47 +856,49 @@ public final class LibraryStore: @unchecked Sendable {
             try ensureLayoutLocked()
             let rootFD = try openRootDirectoryFD()
             defer { close(rootFD) }
-            var index = try loadOrRebuildIndexLocked(rootFD: rootFD)
-            guard let entry = index.entries[id] else {
-                throw LibraryStoreError.entryNotFound(id)
-            }
-
-            let fileName = try Self.validatePresetRelativePath(entry.file)
-            let presetsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.presetsDirectoryName)
-            defer { close(presetsFD) }
-            let trashFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.trashDirectoryName)
-            defer { close(trashFD) }
-
-            // Refuse to move symlinks or non-regular files.
-            var st = stat()
-            if fstatat(presetsFD, fileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
-                let e = errno
-                if e != ENOENT {
-                    throw LibraryStoreError.ioError("Failed to stat \(entry.file): \(Self.errnoMessage(e))")
+            return try withFileLock(rootFD: rootFD) {
+                var index = try loadOrRebuildIndexAlreadyFileLocked(rootFD: rootFD)
+                guard let entry = index.entries[id] else {
+                    throw LibraryStoreError.entryNotFound(id)
                 }
-            } else {
-                try Self.ensureRegularStat(st, displayPath: entry.file)
-            }
 
-            let stamp = Self.compactTimestamp(clock())
-            var trashName = "\(stamp)-\(id)-\(fileName)"
-            // Ensure unique trash name if called twice within the same second.
-            var attempt = 1
-            while fstatat(trashFD, trashName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                attempt += 1
-                trashName = "\(stamp)-\(attempt)-\(id)-\(fileName)"
-            }
+                let fileName = try Self.validatePresetRelativePath(entry.file)
+                let presetsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.presetsDirectoryName)
+                defer { close(presetsFD) }
+                let trashFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.trashDirectoryName)
+                defer { close(trashFD) }
 
-            if fstatat(presetsFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                if renameat(presetsFD, fileName, trashFD, trashName) != 0 {
-                    throw LibraryStoreError.ioError("Failed to move \(entry.file) to trash: \(Self.errnoMessage(errno))")
+                // Refuse to move symlinks or non-regular files.
+                var st = stat()
+                if fstatat(presetsFD, fileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+                    let e = errno
+                    if e != ENOENT {
+                        throw LibraryStoreError.ioError("Failed to stat \(entry.file): \(Self.errnoMessage(e))")
+                    }
+                } else {
+                    try Self.ensureRegularStat(st, displayPath: entry.file)
                 }
-            }
 
-            index.entries.removeValue(forKey: id)
-            index.updatedAt = Self.formatISO8601(clock())
-            try writeIndexAtomically(rootFD: rootFD, index: index)
-            return LibraryTrashResult(id: id, trashedFile: "\(Self.trashDirectoryName)/\(trashName)")
+                let stamp = Self.compactTimestamp(clock())
+                var trashName = "\(stamp)-\(id)-\(fileName)"
+                // Ensure unique trash name if called twice within the same second.
+                var attempt = 1
+                while fstatat(trashFD, trashName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                    attempt += 1
+                    trashName = "\(stamp)-\(attempt)-\(id)-\(fileName)"
+                }
+
+                if fstatat(presetsFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                    if renameat(presetsFD, fileName, trashFD, trashName) != 0 {
+                        throw LibraryStoreError.ioError("Failed to move \(entry.file) to trash: \(Self.errnoMessage(errno))")
+                    }
+                }
+
+                index.entries.removeValue(forKey: id)
+                index.updatedAt = Self.formatISO8601(clock())
+                try writeIndexAtomically(rootFD: rootFD, index: index)
+                return LibraryTrashResult(id: id, trashedFile: "\(Self.trashDirectoryName)/\(trashName)")
+            }
         }
     }
 
@@ -883,7 +947,18 @@ public final class LibraryStore: @unchecked Sendable {
                 }
             } else if errno == ENOENT {
                 if mkdirat(rootFD, sub, 0o755) != 0 {
-                    throw LibraryStoreError.ioError("Failed to create \(sub): \(Self.errnoMessage(errno))")
+                    let e = errno
+                    if e == EEXIST {
+                        // Another store or process created it concurrently; verify it is a real directory.
+                        if fstatat(rootFD, sub, &subStat, AT_SYMLINK_NOFOLLOW) != 0 {
+                            throw LibraryStoreError.ioError("Failed to inspect \(sub): \(Self.errnoMessage(errno))")
+                        }
+                        let kind = subStat.st_mode & S_IFMT
+                        if kind == S_IFLNK { throw LibraryStoreError.symlinkRejected(sub) }
+                        if kind != S_IFDIR { throw LibraryStoreError.nonRegularFile(sub) }
+                    } else {
+                        throw LibraryStoreError.ioError("Failed to create \(sub): \(Self.errnoMessage(e))")
+                    }
                 }
             } else {
                 throw LibraryStoreError.ioError("Failed to inspect \(sub): \(Self.errnoMessage(errno))")
@@ -924,17 +999,68 @@ public final class LibraryStore: @unchecked Sendable {
             if e == ENOTDIR { throw LibraryStoreError.nonRegularFile(name) }
             if e == ENOENT {
                 if mkdirat(parentFD, name, 0o755) != 0 {
-                    throw LibraryStoreError.ioError("Failed to create \(name): \(Self.errnoMessage(errno))")
+                    let mkErr = errno
+                    if mkErr != EEXIST {
+                        throw LibraryStoreError.ioError("Failed to create \(name): \(Self.errnoMessage(mkErr))")
+                    }
                 }
                 let retryFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
                 if retryFD < 0 {
-                    throw LibraryStoreError.ioError("Failed to open \(name): \(Self.errnoMessage(errno))")
+                    let re = errno
+                    if re == ELOOP { throw LibraryStoreError.symlinkRejected(name) }
+                    if re == ENOTDIR { throw LibraryStoreError.nonRegularFile(name) }
+                    throw LibraryStoreError.ioError("Failed to open \(name): \(Self.errnoMessage(re))")
                 }
                 return retryFD
             }
             throw LibraryStoreError.ioError("Failed to open \(name): \(Self.errnoMessage(e))")
         }
         return fd
+    }
+
+    private func withFileLock<T>(rootFD: Int32, _ body: () throws -> T) throws -> T {
+        // On Darwin/APFS, concurrent `openat(O_CREAT | O_NOFOLLOW)` can spuriously return ENOENT.
+        // Use O_CREAT | O_EXCL first and fall back to opening existing on EEXIST.
+        var fd: Int32 = -1
+        for _ in 0..<8 {
+            fd = openat(rootFD, Self.lockFileName, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0o600)
+            if fd >= 0 { break }
+            let createErr = errno
+            if createErr == EEXIST {
+                fd = openat(rootFD, Self.lockFileName, O_RDWR | O_NOFOLLOW | O_NONBLOCK)
+                if fd >= 0 { break }
+                let openErr = errno
+                if openErr == ENOENT { continue }
+                if openErr == ELOOP { throw LibraryStoreError.symlinkRejected(Self.lockFileName) }
+                throw LibraryStoreError.ioError("Failed to open \(Self.lockFileName): \(Self.errnoMessage(openErr))")
+            }
+            if createErr == ENOENT { continue }
+            if createErr == ELOOP { throw LibraryStoreError.symlinkRejected(Self.lockFileName) }
+            throw LibraryStoreError.ioError("Failed to open \(Self.lockFileName): \(Self.errnoMessage(createErr))")
+        }
+        guard fd >= 0 else {
+            throw LibraryStoreError.ioError("Failed to open \(Self.lockFileName): exhausted retries")
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        if fstat(fd, &st) != 0 {
+            throw LibraryStoreError.ioError("Failed to stat \(Self.lockFileName): \(Self.errnoMessage(errno))")
+        }
+        try Self.ensureRegularStat(st, displayPath: Self.lockFileName)
+
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw LibraryStoreError.ioError("Failed to lock \(Self.lockFileName): \(Self.errnoMessage(errno))")
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    private enum ReadIndexState {
+        case missing
+        case valid(LibraryIndex)
+        case corrupt
     }
 
     private func loadOrRebuildIndexLocked() throws -> LibraryIndex {
@@ -945,18 +1071,36 @@ public final class LibraryStore: @unchecked Sendable {
     }
 
     private func loadOrRebuildIndexLocked(rootFD: Int32) throws -> LibraryIndex {
-        if let existing = try readValidIndexIfPresent(rootFD: rootFD) {
+        switch try readIndexState(rootFD: rootFD) {
+        case .valid(let existing):
             return existing
+        case .missing, .corrupt:
+            // Acquire cross-process/cross-store file lock and re-read before rebuilding
+            // so two concurrent stores don't both rebuild or clobber a freshly written index.
+            return try withFileLock(rootFD: rootFD) {
+                try loadOrRebuildIndexAlreadyFileLocked(rootFD: rootFD)
+            }
         }
-        let (rebuilt, _) = try rebuildIndexLocked(rootFD: rootFD, preservingFrom: nil)
-        return rebuilt
     }
 
-    private func readValidIndexIfPresent(rootFD: Int32) throws -> LibraryIndex? {
+    private func loadOrRebuildIndexAlreadyFileLocked(rootFD: Int32) throws -> LibraryIndex {
+        switch try readIndexState(rootFD: rootFD) {
+        case .valid(let existing):
+            return existing
+        case .corrupt:
+            let (rebuilt, _) = try rebuildIndexLocked(rootFD: rootFD, preservingFrom: nil, corruptPresent: true)
+            return rebuilt
+        case .missing:
+            let (rebuilt, _) = try rebuildIndexLocked(rootFD: rootFD, preservingFrom: nil, corruptPresent: false)
+            return rebuilt
+        }
+    }
+
+    private func readIndexState(rootFD: Int32) throws -> ReadIndexState {
         var st = stat()
         if fstatat(rootFD, Self.indexFileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
             let e = errno
-            if e == ENOENT { return nil }
+            if e == ENOENT { return .missing }
             throw LibraryStoreError.ioError("Failed to stat index.json: \(Self.errnoMessage(e))")
         }
         // Explicitly reject symlink or non-regular index.json rather than silently following it!
@@ -965,41 +1109,62 @@ public final class LibraryStore: @unchecked Sendable {
         let (data, _) = try readConfinedRegularFile(
             dirFD: rootFD,
             name: Self.indexFileName,
-            maxBytes: Self.maxIndexBytes,
+            maxBytes: maxIndexBytes,
             displayPath: Self.indexFileName
         )
+
+        // Probe schemaVersion first so a newer schemaVersion is refused rather than overwritten/quarantined.
+        if let json = try? JSONValue.parse(data),
+           let version = json["schemaVersion"]?.intValue,
+           version > LibraryIndex.currentSchemaVersion {
+            throw LibraryStoreError.unsupportedIndexVersion(version)
+        }
+
         guard let decoded = try? JSONDecoder().decode(LibraryIndex.self, from: data),
               decoded.schemaVersion == LibraryIndex.currentSchemaVersion else {
-            return nil
+            return .corrupt
         }
-        return decoded
+        return .valid(decoded)
+    }
+
+    private func preserveCorruptIndex(rootFD: Int32) throws -> String {
+        let stamp = Self.compactTimestamp(clock())
+        var backupName = "\(Self.indexFileName).corrupt-\(stamp)"
+        var attempt = 1
+        var st = stat()
+        while fstatat(rootFD, backupName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            attempt += 1
+            backupName = "\(Self.indexFileName).corrupt-\(stamp)-\(attempt)"
+        }
+        if linkat(rootFD, Self.indexFileName, rootFD, backupName, 0) != 0 {
+            throw LibraryStoreError.ioError("Failed to preserve corrupt index.json as \(backupName): \(Self.errnoMessage(errno))")
+        }
+        return backupName
+    }
+
+    private struct ScannedPresetFile {
+        let name: String
+        let relPath: String
+        let mtimeMs: Int64
+        let sha: String
+        let presetName: String
+        let summary: LibraryEntrySummary
     }
 
     private func rebuildIndexLocked(
         rootFD: Int32,
-        preservingFrom previous: LibraryIndex?
+        preservingFrom previous: LibraryIndex?,
+        corruptPresent: Bool
     ) throws -> (LibraryIndex, LibraryRebuildReport) {
         let presetsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.presetsDirectoryName)
         defer { close(presetsFD) }
 
-        // Index previous entries by sha256 (for preserving metadata on unchanged files)
-        var previousByFileAndHash: [String: (String, LibraryIndexEntry)] = [:]
-        var previousByHash: [String: [(String, LibraryIndexEntry)]] = [:]
-        if let previous {
-            for (id, entry) in previous.entries {
-                previousByFileAndHash["\(entry.file)|\(entry.sha256)"] = (id, entry)
-                previousByHash[entry.sha256, default: []].append((id, entry))
-            }
-        }
-
         let nowStr = Self.formatISO8601(clock())
-        var newEntries: [String: LibraryIndexEntry] = [:]
-        var usedIDs = Set<String>()
-        var folders = Set<String>(previous?.folders ?? [])
         var skipped: [String] = []
-        var preservedCount = 0
+        var scanned: [ScannedPresetFile] = []
 
-        let names = listDirectoryEntryNames(dirFD: presetsFD).sorted()
+        // Fails immediately on directory enumeration errors instead of treating them as empty.
+        let names = try listDirectoryEntryNames(dirFD: presetsFD).sorted()
         for name in names {
             if name.hasPrefix(".") || !name.hasSuffix(Self.presetFileSuffix) {
                 skipped.append(name)
@@ -1020,9 +1185,16 @@ public final class LibraryStore: @unchecked Sendable {
                     maxBytes: Self.maxPresetBytes,
                     displayPath: relPath
                 )
-            } catch {
-                skipped.append(name)
-                continue
+            } catch let err as LibraryStoreError {
+                // Only skip files that are structurally disallowed; abort on OS/IO read failures
+                // so we never drop existing index metadata on transient or permission errors.
+                switch err {
+                case .symlinkRejected, .nonRegularFile, .oversizeFile, .invalidPath, .captureFileRejected:
+                    skipped.append(name)
+                    continue
+                default:
+                    throw err
+                }
             }
 
             let checked = checker.check(data)
@@ -1037,21 +1209,67 @@ public final class LibraryStore: @unchecked Sendable {
                 continue
             }
 
-            let sha = Self.sha256Hex(data)
-            let summary = Self.extractSummary(from: json)
-            let presetName = json["preset"]?["name"]?.stringValue ?? "Preset"
+            scanned.append(ScannedPresetFile(
+                name: name,
+                relPath: relPath,
+                mtimeMs: mtimeMs,
+                sha: Self.sha256Hex(data),
+                presetName: json["preset"]?["name"]?.stringValue ?? "Preset",
+                summary: Self.extractSummary(from: json)
+            ))
+        }
 
-            let matched: (String, LibraryIndexEntry)? =
-                previousByFileAndHash["\(relPath)|\(sha)"]
-                ?? previousByHash[sha]?.first(where: { !usedIDs.contains($0.0) })
+        // Index previous entries for two-pass matching: exact (file + sha256) ALWAYS wins over sha256-only.
+        var previousByFileAndHash: [String: (String, LibraryIndexEntry)] = [:]
+        var previousByHash: [String: [(String, LibraryIndexEntry)]] = [:]
+        if let previous {
+            for (id, entry) in previous.entries.sorted(by: { $0.key < $1.key }) {
+                previousByFileAndHash["\(entry.file)|\(entry.sha256)"] = (id, entry)
+                previousByHash[entry.sha256, default: []].append((id, entry))
+            }
+        }
 
-            if let (prevID, prevEntry) = matched, Self.isValidPresetID(prevID), !usedIDs.contains(prevID) {
+        var newEntries: [String: LibraryIndexEntry] = [:]
+        var usedIDs = Set<String>()
+        var matchedIndices = Set<Int>()
+        var folders = Set<String>(previous?.folders ?? [])
+        var preservedCount = 0
+
+        // Pass 1: exact path + sha256 matches so a sorted-earlier duplicate can never steal an existing entry.
+        for (idx, item) in scanned.enumerated() {
+            guard let (prevID, prevEntry) = previousByFileAndHash["\(item.relPath)|\(item.sha)"],
+                  Self.isValidPresetID(prevID),
+                  !usedIDs.contains(prevID) else { continue }
+            usedIDs.insert(prevID)
+            matchedIndices.insert(idx)
+            preservedCount += 1
+            let kept = LibraryIndexEntry(
+                file: item.relPath,
+                sha256: item.sha,
+                mtimeMs: item.mtimeMs,
+                name: prevEntry.name,
+                tags: prevEntry.tags,
+                folder: prevEntry.folder,
+                favorite: prevEntry.favorite,
+                notes: prevEntry.notes,
+                irMd5: prevEntry.irMd5,
+                addedAt: prevEntry.addedAt,
+                updatedAt: prevEntry.updatedAt,
+                summary: item.summary
+            )
+            if let f = kept.folder { folders.insert(f) }
+            newEntries[prevID] = kept
+        }
+
+        // Pass 2: unmatched files — match unclaimed sha256 entries, else assign a fresh unique ID.
+        for (idx, item) in scanned.enumerated() where !matchedIndices.contains(idx) {
+            if let (prevID, prevEntry) = previousByHash[item.sha]?.first(where: { Self.isValidPresetID($0.0) && !usedIDs.contains($0.0) }) {
                 usedIDs.insert(prevID)
                 preservedCount += 1
                 let kept = LibraryIndexEntry(
-                    file: relPath,
-                    sha256: sha,
-                    mtimeMs: mtimeMs,
+                    file: item.relPath,
+                    sha256: item.sha,
+                    mtimeMs: item.mtimeMs,
                     name: prevEntry.name,
                     tags: prevEntry.tags,
                     folder: prevEntry.folder,
@@ -1060,25 +1278,24 @@ public final class LibraryStore: @unchecked Sendable {
                     irMd5: prevEntry.irMd5,
                     addedAt: prevEntry.addedAt,
                     updatedAt: prevEntry.updatedAt,
-                    summary: summary
+                    summary: item.summary
                 )
                 if let f = kept.folder { folders.insert(f) }
                 newEntries[prevID] = kept
             } else {
-                let candidateID = Self.extractIDFromFileName(name)
-                    ?? "p_\(sha.prefix(8))"
+                let candidateID = Self.extractIDFromFileName(item.name) ?? "p_\(item.sha.prefix(8))"
                 let id: String
                 if Self.isValidPresetID(candidateID), !usedIDs.contains(candidateID) {
                     id = candidateID
                 } else {
-                    id = Self.generateUniqueID(existingIDs: usedIDs, existingFileNames: []).id
+                    id = generateUniqueID(existingIDs: usedIDs, existingFileNames: []).id
                 }
                 usedIDs.insert(id)
                 newEntries[id] = LibraryIndexEntry(
-                    file: relPath,
-                    sha256: sha,
-                    mtimeMs: mtimeMs,
-                    name: presetName,
+                    file: item.relPath,
+                    sha256: item.sha,
+                    mtimeMs: item.mtimeMs,
+                    name: item.presetName,
                     tags: [],
                     folder: nil,
                     favorite: false,
@@ -1086,7 +1303,7 @@ public final class LibraryStore: @unchecked Sendable {
                     irMd5: nil,
                     addedAt: nowStr,
                     updatedAt: nowStr,
-                    summary: summary
+                    summary: item.summary
                 )
             }
         }
@@ -1098,28 +1315,52 @@ public final class LibraryStore: @unchecked Sendable {
             folders: sortedFolders,
             entries: newEntries
         )
-        try writeIndexAtomically(rootFD: rootFD, index: index)
+
+        // Encode & verify size limit BEFORE preserving/replacing index.json on disk.
+        let encoded = try encodeIndex(index)
+        guard encoded.count <= maxIndexBytes else {
+            throw LibraryStoreError.oversizeFile(bytes: encoded.count, limit: maxIndexBytes)
+        }
+
+        var preservedSidecar: String?
+        if corruptPresent {
+            preservedSidecar = try preserveCorruptIndex(rootFD: rootFD)
+        }
+        try writeEncodedIndexAtomically(rootFD: rootFD, data: encoded)
 
         let report = LibraryRebuildReport(
             indexedCount: newEntries.count,
             preservedMetadataCount: preservedCount,
-            skippedFiles: skipped
+            skippedFiles: skipped,
+            preservedCorruptIndex: preservedSidecar
         )
         return (index, report)
     }
 
     // MARK: - POSIX confined file I/O
 
-    private func listDirectoryEntryNames(dirFD: Int32) -> [String] {
+    private func listDirectoryEntryNames(dirFD: Int32) throws -> [String] {
         let dupFD = dup(dirFD)
-        guard dupFD >= 0, let dir = fdopendir(dupFD) else {
-            if dupFD >= 0 { close(dupFD) }
-            return []
+        guard dupFD >= 0 else {
+            throw LibraryStoreError.ioError("Failed to duplicate directory descriptor: \(Self.errnoMessage(errno))")
+        }
+        guard let dir = fdopendir(dupFD) else {
+            let e = errno
+            close(dupFD)
+            throw LibraryStoreError.ioError("Failed to open directory stream: \(Self.errnoMessage(e))")
         }
         defer { closedir(dir) }
         rewinddir(dir)
         var result: [String] = []
-        while let ent = readdir(dir) {
+        while true {
+            errno = 0
+            guard let ent = readdir(dir) else {
+                let e = errno
+                if e != 0 {
+                    throw LibraryStoreError.ioError("Failed to read directory entry: \(Self.errnoMessage(e))")
+                }
+                break
+            }
             let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
             }
@@ -1225,11 +1466,26 @@ public final class LibraryStore: @unchecked Sendable {
         return mtimeMs
     }
 
-    private func writeIndexAtomically(rootFD: Int32, index: LibraryIndex) throws {
+    private func encodeIndex(_ index: LibraryIndex) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(index)
         data.append(0x0A)
+        return data
+    }
+
+    private func writeIndexAtomically(rootFD: Int32, index: LibraryIndex) throws {
+        let data = try encodeIndex(index)
+        guard data.count <= maxIndexBytes else {
+            throw LibraryStoreError.oversizeFile(bytes: data.count, limit: maxIndexBytes)
+        }
+        try writeEncodedIndexAtomically(rootFD: rootFD, data: data)
+    }
+
+    private func writeEncodedIndexAtomically(rootFD: Int32, data: Data) throws {
+        guard data.count <= maxIndexBytes else {
+            throw LibraryStoreError.oversizeFile(bytes: data.count, limit: maxIndexBytes)
+        }
         let (tmpName, _) = try writeTempFile(dirFD: rootFD, prefix: "index", data: data)
         if renameat(rootFD, tmpName, rootFD, Self.indexFileName) != 0 {
             unlinkat(rootFD, tmpName, 0)
@@ -1492,15 +1748,16 @@ public final class LibraryStore: @unchecked Sendable {
         return out.isEmpty ? "preset" : out
     }
 
-    private static func generateUniqueID(
+    private func generateUniqueID(
         existingIDs: Set<String>,
         existingFileNames: Set<String>
     ) -> (id: String, short8: String) {
         while true {
-            let short8 = randomHex(byteCount: 4)
+            let short8 = idHexGenerator().lowercased()
             let id = "p_\(short8)"
+            if !Self.isValidPresetID(id) { continue }
             if existingIDs.contains(id) { continue }
-            let suffix = "-\(short8)\(presetFileSuffix)"
+            let suffix = "-\(short8)\(Self.presetFileSuffix)"
             if existingFileNames.contains(where: { $0.hasSuffix(suffix) }) { continue }
             return (id, short8)
         }
