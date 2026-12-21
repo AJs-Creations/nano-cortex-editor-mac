@@ -654,8 +654,10 @@ public actor Session {
 
     @discardableResult public func setAmp(_ knob: AmpKnob, _ value: Int) async -> Bool { await send(Writes.amp(knob, value), key: "amp:\(knob.rawValue)", label: "Amp \(knob.rawValue) = \(value)") }
     @discardableResult public func setCaptureVolume(db: Double) async -> Bool { await send(Writes.captureVolume(db: db), key: "capture-volume", label: "Capture volume \(db) dB") }
+    @discardableResult public func setCaptureVolume(raw: Int) async -> Bool { await send(Writes.captureVolume(raw: raw), key: "capture-volume", label: "Capture volume raw \(raw)") }
     @discardableResult public func setGate(on: Bool) async -> Bool { await send(Writes.gateEnabled(on), label: on ? "Gate ON" : "Gate OFF") }
     @discardableResult public func setGateReduction(percent: Int) async -> Bool { await send(Writes.gateReduction(percent: percent), key: "gate-reduction", label: "Gate reduction \(percent)%") }
+    @discardableResult public func setGateReduction(raw: Int) async -> Bool { await send(Writes.gateReduction(raw: raw), key: "gate-reduction", label: "Gate reduction raw \(raw)") }
     @discardableResult public func setFX(_ slot: Slot, on: Bool) async -> Bool { await send(Writes.fxEnabled(slot, on), label: "\(slot.title) \(on ? "ON" : "OFF")") }
     @discardableResult public func setFXParam(_ slot: Slot, index: Int, normalized: Float) async -> Bool { await send(Writes.fxParam(slot, index: index, normalized: normalized), key: "fx:\(slot.rawValue):\(index)", label: "\(slot.title) param \(index)") }
     @discardableResult public func setFXModel(_ slot: Slot, _ model: ModelDef) async -> Bool { guard let id = model.id else { return false }; return await send(Writes.fxModel(slot, id: id), label: "\(slot.title) model select \(model.name)") }
@@ -684,8 +686,11 @@ public actor Session {
         Task { try? await Task.sleep(for: Self.cabReadTimeout); self.timedOut(id, type: 96, label: label) }
     }
     @discardableResult public func setCabLevel(db: Double) async -> Bool { await send(Writes.cabLevel(db: db), key: "cab-level", label: "Cab/IR level \(db) dB") }
+    @discardableResult public func setCabLevel(normalized: Float) async -> Bool { await send(Writes.cabLevel(normalized: normalized), key: "cab-level", label: "Cab/IR level norm \(normalized)") }
     @discardableResult public func setCabHighPass(hz: Double) async -> Bool { await send(Writes.cabHighPass(hz: hz), key: "cab-hpf", label: "Cab/IR high pass \(hz) Hz") }
+    @discardableResult public func setCabHighPass(normalized: Float) async -> Bool { await send(Writes.cabHighPass(normalized: normalized), key: "cab-hpf", label: "Cab/IR high pass norm \(normalized)") }
     @discardableResult public func setCabLowPass(hz: Double) async -> Bool { await send(Writes.cabLowPass(hz: hz), key: "cab-lpf", label: "Cab/IR low pass \(hz) Hz") }
+    @discardableResult public func setCabLowPass(normalized: Float) async -> Bool { await send(Writes.cabLowPass(normalized: normalized), key: "cab-lpf", label: "Cab/IR low pass norm \(normalized)") }
     @discardableResult public func setCabMic(libraryIndex: Int, cabName: String, mic: String, position: Int) async -> Bool { await send(Writes.cabMicPosition(libraryIndex: libraryIndex, cabName: cabName, mic: mic, position: position), label: "Cab mic/position \(mic) pos \(position)") }
 
     public func requestLibrary() async throws -> Library { Library.parse(try await request(Writes.libraryRequest, label: "Library content request", expecting: 77, timeout: 10)) }

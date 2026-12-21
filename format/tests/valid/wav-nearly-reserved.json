@@ -1,0 +1,401 @@
+{
+  "format": "nano-backup",
+  "formatVersion": "1.0-draft.1",
+  "origin": {
+    "app": "Nano Cortex Editor",
+    "appVersion": "1.3.0",
+    "firmware": "2.3.0",
+    "exportedAt": "2026-12-18T12:00:00Z"
+  },
+  "complete": true,
+  "pedal": {
+    "footswitches": {
+      "IA": 1,
+      "IB": 2,
+      "IIA": null,
+      "IIB": null
+    },
+    "captureSlots": [
+      {
+        "slot": 12,
+        "source": "unknown",
+        "name": "Brit 2555 Rhy 12",
+        "hash": null
+      }
+    ],
+    "cabSlots": [
+      {
+        "slot": 1,
+        "source": "cloud",
+        "name": "IR 1",
+        "cloudId": "00000000-0000-4000-8000-000000000002",
+        "wav": {
+          "file": "console.wav",
+          "md5": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      {
+        "slot": 2,
+        "source": "cloud",
+        "name": "IR 2",
+        "cloudId": "00000000-0000-4000-8000-000000000002",
+        "wav": {
+          "file": "COM10 .wav",
+          "md5": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      {
+        "slot": 3,
+        "source": "cloud",
+        "name": "IR 3",
+        "cloudId": "00000000-0000-4000-8000-000000000002",
+        "wav": {
+          "file": "null.wav",
+          "md5": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      {
+        "slot": 4,
+        "source": "cloud",
+        "name": "IR 4",
+        "cloudId": "00000000-0000-4000-8000-000000000002",
+        "wav": {
+          "file": "con-1/lpt.wav",
+          "md5": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      {
+        "slot": 5,
+        "source": "cloud",
+        "name": "IR 5",
+        "cloudId": "00000000-0000-4000-8000-000000000002",
+        "wav": {
+          "file": "my aux.wav",
+          "md5": "0123456789abcdef0123456789abcdef"
+        }
+      }
+    ]
+  },
+  "presets": [
+    {
+      "number": 1,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 2,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 3,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 4,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 5,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 6,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 7,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 8,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 9,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 10,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 11,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 12,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 13,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 14,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 15,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 16,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 17,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 18,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 19,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 20,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 21,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 22,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 23,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 24,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 25,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 26,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 27,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 28,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 29,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 30,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 31,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 32,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 33,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 34,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 35,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 36,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 37,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 38,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 39,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 40,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 41,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 42,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 43,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 44,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 45,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 46,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 47,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 48,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 49,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 50,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 51,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 52,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 53,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 54,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 55,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 56,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 57,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 58,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 59,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 60,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 61,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 62,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 63,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 64,
+      "status": "empty",
+      "preset": null
+    }
+  ]
+}

@@ -1,0 +1,135 @@
+{
+  "format": "nano-preset",
+  "formatVersion": "1.0-draft.1",
+  "preset": {
+    "name": "Hand Written",
+    "tempo": {
+      "value": 120,
+      "unit": "BPM"
+    },
+    "gate": {
+      "on": false,
+      "reduction": {
+        "value": 0,
+        "unit": "%"
+      }
+    },
+    "amp": {
+      "gain": {
+        "value": 4
+      },
+      "bass": {
+        "value": 5
+      },
+      "mid": {
+        "value": 5
+      },
+      "treble": {
+        "value": 5
+      },
+      "level": {
+        "value": 5
+      }
+    },
+    "capture": {
+      "on": true,
+      "source": "factory",
+      "name": "Plexi 1959 SLP",
+      "volume": {
+        "value": -10,
+        "unit": "dB"
+      }
+    },
+    "cab": {
+      "on": true,
+      "source": "factory",
+      "name": "412 V30",
+      "mic": "Dynamic 57",
+      "position": 2,
+      "level": {
+        "value": 0,
+        "unit": "dB"
+      },
+      "highPass": {
+        "value": 80,
+        "unit": "Hz"
+      },
+      "lowPass": {
+        "value": 9000,
+        "unit": "Hz"
+      }
+    },
+    "effects": {
+      "pre1": {
+        "model": "Green 808",
+        "on": true,
+        "params": {
+          "Overdrive": {
+            "value": 2
+          },
+          "Tone": {
+            "value": 5
+          },
+          "Level": {
+            "value": 50,
+            "unit": "%"
+          }
+        }
+      },
+      "pre2": null,
+      "post1": null,
+      "post2": {
+        "model": "Analog Delay",
+        "id": 6010,
+        "on": false,
+        "params": {
+          "Mix": {
+            "value": 25,
+            "unit": "%"
+          },
+          "Feedback": {
+            "value": -1,
+            "unit": "%"
+          },
+          "High Pass": {
+            "value": 120,
+            "unit": "Hz"
+          },
+          "Low Pass": {
+            "value": 6000,
+            "unit": "Hz"
+          },
+          "Ping Pong": {
+            "value": "Off"
+          },
+          "Delay Time": {
+            "value": 1200,
+            "unit": "ms"
+          },
+          "Mod Rate": {
+            "value": 1,
+            "unit": "Hz"
+          },
+          "Mod Depth": {
+            "value": 10,
+            "unit": "%"
+          },
+          "Width": {
+            "value": 50,
+            "unit": "%"
+          },
+          "Drive": {
+            "value": 2
+          },
+          "Sync": {
+            "value": "Off"
+          },
+          "Sync Note": {
+            "value": "1/4"
+          }
+        }
+      },
+      "post3": null
+    }
+  }
+}

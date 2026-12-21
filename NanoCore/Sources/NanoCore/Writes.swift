@@ -29,8 +29,10 @@ public enum Writes {
     public static func amp(_ knob: AmpKnob, _ value: Int) -> [UInt8] {
         single(ProtoWriter().int(3, knob.writeId).int(4, UInt64(max(0, min(255, value)))).int(5, 0), 26)
     }
-    public static func captureVolume(db: Double) -> [UInt8] { single(ProtoWriter().int(3, 10).int(4, UInt64(Capture.dbToRaw(db))).int(5, 0), 26) }
-    public static func gateReduction(percent: Int) -> [UInt8] { single(ProtoWriter().int(3, 11).int(4, UInt64(max(0, min(100, percent)) + 108)).int(5, 0), 26) }
+    public static func captureVolume(db: Double) -> [UInt8] { captureVolume(raw: Capture.dbToRaw(db)) }
+    public static func captureVolume(raw: Int) -> [UInt8] { single(ProtoWriter().int(3, 10).int(4, UInt64(max(0, min(255, raw)))).int(5, 0), 26) }
+    public static func gateReduction(percent: Int) -> [UInt8] { gateReduction(raw: max(0, min(100, percent)) + 108) }
+    public static func gateReduction(raw: Int) -> [UInt8] { single(ProtoWriter().int(3, 11).int(4, UInt64(max(0, min(255, raw)))).int(5, 0), 26) }
     public static func gateEnabled(_ on: Bool) -> [UInt8] { single(ProtoWriter().int(1, 1).int(3, 9).int(4, on ? 0 : 1), 31) }
     public static func fxEnabled(_ slot: Slot, _ on: Bool) -> [UInt8] { single(ProtoWriter().int(1, 1).int(3, slot.enableSlot).int(4, on ? 0 : 1), 31) }
     /// Normalized 0–1 value for parameter `index` of the model in `slot`.
@@ -48,9 +50,12 @@ public enum Writes {
     public static func cabSelect(slot: Int) -> [UInt8] { single(ProtoWriter().int(3, 3).int(4, UInt64(slot)), 28) }          // 1–5, 0 = bypass
     public static func cabRefresh(slot: Int) -> [UInt8] { single(ProtoWriter().int(3, 0).int(4, UInt64(slot - 1)), 95) }
 
-    public static func cabLevel(db: Double) -> [UInt8] { single(ProtoWriter().float32(5, Float(Cab.levelDbToNormalized(db))), 94) }
-    public static func cabHighPass(hz: Double) -> [UInt8] { single(ProtoWriter().float32(6, Float(Cab.highPassToNormalized(hz))), 94) }
-    public static func cabLowPass(hz: Double) -> [UInt8] { single(ProtoWriter().float32(7, Float(Cab.lowPassToNormalized(hz))), 94) }
+    public static func cabLevel(db: Double) -> [UInt8] { cabLevel(normalized: Float(Cab.levelDbToNormalized(db))) }
+    public static func cabLevel(normalized: Float) -> [UInt8] { single(ProtoWriter().float32(5, max(0, min(1, normalized))), 94) }
+    public static func cabHighPass(hz: Double) -> [UInt8] { cabHighPass(normalized: Float(Cab.highPassToNormalized(hz))) }
+    public static func cabHighPass(normalized: Float) -> [UInt8] { single(ProtoWriter().float32(6, max(0, min(1, normalized))), 94) }
+    public static func cabLowPass(hz: Double) -> [UInt8] { cabLowPass(normalized: Float(Cab.lowPassToNormalized(hz))) }
+    public static func cabLowPass(normalized: Float) -> [UInt8] { single(ProtoWriter().float32(7, max(0, min(1, normalized))), 94) }
     /// Mic and position for a factory cab. `libraryIndex` is the cab's index in the pedal's factory IR
     /// library (field 1 of the cab record in the type-96 reply); without it the pedal ignores the write.
     public static func cabMicPosition(libraryIndex: Int, cabName: String, mic: String, position: Int) -> [UInt8] {
@@ -154,6 +159,24 @@ public struct CabSettings: Equatable, Sendable {
     public var levelDb: Double
     public var highPassHz: Double
     public var lowPassHz: Double
+
+    public init(
+        libraryIndex: Int? = nil,
+        name: String = "",
+        mic: String? = nil,
+        position: Int? = nil,
+        positionFromRecord: Int? = nil,
+        fullName: String = "",
+        mics: [String] = [],
+        levelDb: Double = 0,
+        highPassHz: Double = 20,
+        lowPassHz: Double = 20000
+    ) {
+        self.libraryIndex = libraryIndex; self.name = name; self.mic = mic
+        self.position = position; self.positionFromRecord = positionFromRecord
+        self.fullName = fullName; self.mics = mics
+        self.levelDb = levelDb; self.highPassHz = highPassHz; self.lowPassHz = lowPassHz
+    }
 
     public static func parse(body: [UInt8]) -> CabSettings {
         let f = ProtoFields.parse(body)
