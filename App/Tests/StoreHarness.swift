@@ -19,7 +19,7 @@ final class StoreRig {
         log = base.appending(path: "activity.log")
         libraryDir = base.appending(path: "Nano Cortex Library", directoryHint: .isDirectory)
         library = LibraryStore(rootURL: libraryDir)
-        store = PedalStore(logFile: log)
+        store = PedalStore(logFile: log, libraryStore: library)
         await store.connect(demo: true, firmware: firmware, demoReplyMs: 2)
         pedal = try XCTUnwrap(store.demoPedal)
         let contract = try XCTUnwrap(Bundle(for: StoreRig.self).url(forResource: "tools", withExtension: "json"))

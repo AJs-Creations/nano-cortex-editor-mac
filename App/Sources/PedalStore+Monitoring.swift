@@ -20,6 +20,10 @@ final class MonitoringState {
     @ObservationIgnored let gate = SettingsWriteGate()
     @ObservationIgnored var queue: [(Monitor, Bool)] = []
     @ObservationIgnored var confirmed: [Monitor: Bool] = [:]
+    /// Exact raw varint reported in type-66 field 16 (0 or 1; nil until read).
+    @ObservationIgnored var reportedOutputsRaw: UInt64? = nil
+    /// True while a backup mute confirmation owns the type-65/66 readback sequence.
+    @ObservationIgnored var muteConfirmActive = false
     @ObservationIgnored var writing = false
     /// Bumped by every Mute Input change, so the tuner's re-arm stands down after a click.
     @ObservationIgnored var inputRevision = 0
@@ -33,7 +37,8 @@ final class MonitoringState {
     var ready: Bool { input != nil && outputs != nil }
     func reset() {
         input = nil; outputs = nil; pending = []; error = nil
-        queue = []; confirmed = [:]; tunerSnapshot = nil; rearm?.cancel(); rearm = nil; written = []
+        queue = []; confirmed = [:]; reportedOutputsRaw = nil; muteConfirmActive = false
+        tunerSnapshot = nil; rearm?.cancel(); rearm = nil; written = []
     }
 }
 
@@ -66,6 +71,7 @@ extension PedalStore {
     /// A settings read (asked for, or sent by the pedal itself). A switch written here and not yet seen in a read keeps
     /// its new value until it is; anything else takes what the pedal says.
     func applyMonitoringReport(_ s: DeviceSettings) {
+        monitor.reportedOutputsRaw = s.muteOutputsRaw
         for m in Monitor.allCases {
             let reported = s.muted(m)
             monitor.confirmed[m] = reported
@@ -110,7 +116,7 @@ extension PedalStore {
                     monitor.error = "The pedal didn’t take \(which.label). Try again."
                     continue
                 }
-                if monitor.queue.isEmpty { await readMonitoring() }
+                if monitor.queue.isEmpty && !monitor.muteConfirmActive { await readMonitoring() }
             }
         }
     }

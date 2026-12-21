@@ -93,6 +93,10 @@ struct NanoCortexEditorApp: App {
                 Button("Export Preset…") { PresetFilePanels.exportCurrentPreset(store: store) }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(store.presetFileRefusal != nil)
+                Divider()
+                Button("Back Up Pedal…") { _ = store.requestBackupPedal() }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .disabled(store.backup.running)
             }
             // The standard About panel, with a credits line and the links (they open the browser).
             CommandGroup(replacing: .appInfo) {
@@ -127,6 +131,7 @@ struct NanoCortexEditorApp: App {
                 Button("Save As…") { store.openSaveAs() }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(store.presetListRefusal != nil)
                 Button("Export Preset…") { PresetFilePanels.exportCurrentPreset(store: store) }.disabled(store.presetFileRefusal != nil)
                 Button("Import Preset…") { PresetFilePanels.importPreset(store: store) }.disabled(store.presetFileRefusal != nil)
+                Button("Back Up Pedal…") { _ = store.requestBackupPedal() }.disabled(store.backup.running)
                 Button("Previous preset") { store.stepPreset(-1) }.keyboardShortcut(.upArrow).disabled(!store.connected)
                 Button("Next preset") { store.stepPreset(+1) }.keyboardShortcut(.downArrow).disabled(!store.connected)
                 Button("Delete Preset…") { store.openDelete(store.presetIndex) }.disabled(store.presetListRefusal != nil || store.presetIsEmpty(store.presetIndex))

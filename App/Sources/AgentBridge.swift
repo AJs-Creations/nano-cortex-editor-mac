@@ -252,11 +252,11 @@ final class AgentBridge {
     /// Settings window is not one: a confirmation closes it, PROTOCOL.md §4).
     func userBusy() async -> Bool {
         let s = store
-        if s.uploading || s.scanning != nil || s.auditions.capture.busy || s.auditions.ir.busy || s.reorder.moving || s.importingPreset { return true }
+        if s.uploading || s.scanning != nil || s.auditions.capture.busy || s.auditions.ir.busy || s.reorder.moving || s.importingPreset || s.backup.running { return true }
         if s.saveAsOpen || s.renameOpen || s.slotChooser != nil || s.pendingSend != nil || s.pendingPreset != nil || s.pendingAssignment != nil
             || s.discardRequested || s.deleteTarget != nil || s.offerSlot != nil || s.auditions.irSend != nil || s.auditions.irDelete != nil
             || s.confirmSignOut || s.reorder.prompt != nil || s.agentPrompt != nil || s.shortcutsOpen || s.renameRequested || s.agentWait != nil
-            || s.presetImportReport != nil { return true }
+            || s.presetImportReport != nil || s.backup.preflightOpen || s.backup.blockedMessage != nil || s.backup.result != nil { return true }
         if let session = s.session, await session.streamBusy != nil { return true }
         return false
     }

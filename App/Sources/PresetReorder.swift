@@ -49,8 +49,8 @@ final class ReorderState {
 }
 
 extension PedalStore {
-    /// Rows can be dragged: connected, no move running, no slot usage scan.
-    var canReorder: Bool { connected && session != nil && !reorder.moving && scanning == nil }
+    /// Rows can be dragged: connected, no move running, no slot usage scan or pedal backup.
+    var canReorder: Bool { connected && session != nil && !reorder.moving && scanning == nil && !backup.running }
 
 
     /// Moves preset `from` to position `to` (0-based, absolute). Only from an explicit user drag (or the dev remote).
@@ -61,7 +61,7 @@ extension PedalStore {
         if let why = presetListRefusal { toast(why); append("Preset reorder refused: \(why)"); return false }
         guard let session else { return false }
         let seen = listSeen
-        let inFlight = await session.isBusy || uploading || pendingPreset != nil || pendingAssignment != nil || saveAsOpen || deleteTarget != nil
+        let inFlight = await session.isBusy || uploading || backup.running || pendingPreset != nil || pendingAssignment != nil || saveAsOpen || deleteTarget != nil
         if let refusal = ReorderRefusal.check(connected: true, scanning: scanning != nil, operationInFlight: inFlight) {
             toast(refusal.message); append("Preset reorder refused: \(refusal.message)")
             return false
