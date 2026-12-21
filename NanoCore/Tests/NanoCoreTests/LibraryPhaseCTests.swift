@@ -695,4 +695,221 @@ final class LibraryPhaseCTests: XCTestCase {
             XCTAssertEqual(item.error, LibraryCore.captureRejectMessage)
         }
     }
+
+    // MARK: - Astra Round-1 Regression Tests (P1 1-3, P2 4-8)
+
+    /// P1 (1): Backups inside the managed library backups/ folder must NEVER re-enter as unchecked external imports.
+    func testManagedBackupCannotReenterAsExternalImport() throws {
+        let backupBytes = try makeBackupData(usedSlots: [(1, "Managed One")])
+        let inProg = try store.createBackup()
+        let managedBackupURL = tempRoot
+            .appendingPathComponent(inProg.relDir, isDirectory: true)
+            .appendingPathComponent(LibraryStore.backupFileName)
+        try backupBytes.write(to: managedBackupURL)
+
+        let resFile = try store.importFromDiskURLs([managedBackupURL])
+        XCTAssertEqual(resFile.backupCount, 0, "Managed backup file must NOT be accepted as external backup")
+        XCTAssertEqual(resFile.importedCount, 0)
+        XCTAssertEqual(resFile.rejectedCount, 1)
+        XCTAssertEqual(resFile.results.first?.code, "backup.managed")
+
+        let managedBackupsDir = tempRoot.appendingPathComponent(LibraryStore.backupsDirectoryName, isDirectory: true)
+        let resDir = try store.importFromDiskURLs([managedBackupsDir])
+        XCTAssertEqual(resDir.backupCount, 0, "Managed backups/ folder must NOT be re-imported as external data")
+        XCTAssertGreaterThanOrEqual(resDir.rejectedCount, 1)
+        XCTAssertTrue(resDir.results.allSatisfy { $0.status == .rejected })
+    }
+
+    /// P2 (4): Cumulative 32 MiB WAV cap must NOT be bypassed via a 33rd inline reference.
+    func testInlineWavCapCannotBeBypassedPastRef32() throws {
+        let twelveMiB = 12 * 1024 * 1024
+        let w1 = makeValidWav(dataBytes: twelveMiB, fillByte: 0x11)
+        let w2 = makeValidWav(dataBytes: twelveMiB, fillByte: 0x22)
+        let w3 = makeValidWav(dataBytes: twelveMiB, fillByte: 0x33)
+        let md5_3 = Transfer.md5Hex([UInt8](w3))
+        let doc = makePresetJSON(
+            name: "Bypass Ref 33",
+            cabSource: "cloud", cabMic: nil, cabPos: nil,
+            wavRef: (file: "irs/ref33.wav", md5: md5_3)
+        )
+        var refs: [LibraryImportIRRef] = (0..<32).map { i in
+            LibraryImportIRRef(relPath: "irs/dummy-\(i).wav")
+        }
+        refs.append(LibraryImportIRRef(relPath: "irs/ref33.wav", inlineBytes: w3))
+
+        XCTAssertThrowsError(try store.importPayloads(
+            [LibraryImportPayload(name: "bypass.nano-preset.json", bytes: Data((doc.pretty + "\n").utf8), irRefs: refs)],
+            irAssets: ["a": w1, "b": w2]
+        )) { err in
+            guard case LibraryStoreError.oversizeFile = err else {
+                return XCTFail("Expected oversizeFile when ref #33 exceeds 32 MiB cumulative cap, got \(err)")
+            }
+        }
+    }
+
+    /// P2 (5): Export rollback must verify file identity (inode) and NEVER delete a replacement WAV written by another process.
+    func testExportRollbackDoesNotDeleteReplacementWav() throws {
+        let wav = makeValidWav(dataBytes: 128, fillByte: 0x61)
+        let md5 = Transfer.md5Hex([UInt8](wav))
+        let doc = makePresetJSON(
+            name: "Replace Rollback",
+            cabName: "Replace IR",
+            cabSource: "cloud", cabMic: nil, cabPos: nil,
+            wavRef: (file: "irs/replace-ir.wav", md5: md5)
+        )
+        let imp = try store.importPayloads([
+            LibraryImportPayload(
+                name: "rep.nano-preset.json",
+                bytes: Data((doc.pretty + "\n").utf8),
+                irRefs: [LibraryImportIRRef(relPath: "irs/replace-ir.wav", inlineBytes: wav)]
+            )
+        ])
+        let presetId = try XCTUnwrap(imp.results.first?.presetId)
+        let outDir = tempRoot.appendingPathComponent("export-replace", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let wavDst = outDir.appendingPathComponent("irs/replace-ir.wav")
+        let replacementBytes = makeValidWav(dataBytes: 128, fillByte: 0xEE)
+
+        store.onBeforePresetExportWrite = {
+            // Simulate another process replacing the sibling WAV with a different file (new inode) before JSON write fails!
+            let tmp = outDir.appendingPathComponent("irs/.replacement.tmp")
+            try replacementBytes.write(to: tmp)
+            _ = rename(tmp.path, wavDst.path)
+            throw LibraryStoreError.ioError("simulated json export write error")
+        }
+        defer { store.onBeforePresetExportWrite = nil }
+
+        XCTAssertThrowsError(try store.exportPreset(
+            id: presetId,
+            to: outDir.appendingPathComponent("out.nano-preset.json"),
+            includeIrWav: true
+        ))
+        // Replacement WAV MUST still exist untouched!
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wavDst.path), "Rollback must NEVER delete a replacement WAV with a different inode")
+        XCTAssertEqual(try? Data(contentsOf: wavDst), replacementBytes)
+    }
+
+    /// P2 (6): WAVCheck & LibraryStore.validateIrWav must validate blockAlign and full 16-byte WAVE_FORMAT_EXTENSIBLE GUID.
+    func testWavCheckRejectsBadBlockAlignAndBogusExtensibleGuid() throws {
+        // Bad blockAlign (channels=1, bits=16 => expected 2, write 4)
+        var badAlign = makeValidWav(audioFormat: 1, channels: 1, sampleRate: 48000, bitsPerSample: 16, dataBytes: 64)
+        badAlign[32] = 4 // blockAlign low byte (offset 12+8+12 = 32)
+        badAlign[33] = 0
+        XCTAssertThrowsError(try WAVCheck.check([UInt8](badAlign)))
+        XCTAssertThrowsError(try LibraryStore.validateIrWav(badAlign))
+
+        // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with bogus subformat GUID (starts with 0x0001, rest zeroed)
+        var bogusExt = Data()
+        let dataLen = 64
+        bogusExt.append(contentsOf: "RIFF".utf8)
+        bogusExt.append(contentsOf: le32(UInt32(4 + 8 + 40 + 8 + dataLen)))
+        bogusExt.append(contentsOf: "WAVE".utf8)
+        bogusExt.append(contentsOf: "fmt ".utf8)
+        bogusExt.append(contentsOf: le32(40))
+        bogusExt.append(contentsOf: le16(0xFFFE))
+        bogusExt.append(contentsOf: le16(1))
+        bogusExt.append(contentsOf: le32(48000))
+        bogusExt.append(contentsOf: le32(48000 * 4))
+        bogusExt.append(contentsOf: le16(4))
+        bogusExt.append(contentsOf: le16(32))
+        bogusExt.append(contentsOf: le16(22))
+        bogusExt.append(contentsOf: le16(32))
+        bogusExt.append(contentsOf: le32(0))
+        bogusExt.append(contentsOf: le16(3)) // IEEE float code but bogus zero tail!
+        bogusExt.append(Data(repeating: 0, count: 14))
+        bogusExt.append(contentsOf: "data".utf8)
+        bogusExt.append(contentsOf: le32(UInt32(dataLen)))
+        bogusExt.append(Data(repeating: 0, count: dataLen))
+        XCTAssertThrowsError(try WAVCheck.check([UInt8](bogusExt)))
+        XCTAssertThrowsError(try LibraryStore.validateIrWav(bogusExt))
+
+        // Valid WAVE_FORMAT_EXTENSIBLE with true KSDATAFORMAT_SUBTYPE_IEEE_FLOAT GUID passes!
+        var goodExt = bogusExt
+        let validTail: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+        for (i, b) in validTail.enumerated() {
+            goodExt[46 + i] = b // fmt body starts at 20, GUID tail starts at body+26 = 46
+        }
+        XCTAssertEqual(try WAVCheck.check([UInt8](goodExt)).format, 3)
+        XCTAssertEqual(try LibraryStore.validateIrWav(goodExt).format, 3)
+    }
+
+    /// P2 (7): listBackups().digestVerified must verify actual backup bytes against manifest SHA-256, not just hex syntax.
+    func testListBackupsDigestVerifiedChecksActualBytes() throws {
+        let backupBytes = try makeBackupData(usedSlots: [(1, "Clean One")])
+        let created = try store.createBackup()
+        var fin = created.manifest
+        fin.state = .complete
+        fin.inProgress = false
+        fin.incomplete = false
+        _ = try store.saveBackup(backupId: created.backupId, backupData: backupBytes, manifest: fin)
+
+        let beforeTamper = try store.listBackups()
+        XCTAssertEqual(beforeTamper.first?.digestVerified, true)
+
+        // Tamper with backup.nano-backup.json while keeping manifest.backupSha256 syntactically valid 64-hex!
+        let backupURL = tempRoot.appendingPathComponent(created.relDir).appendingPathComponent(LibraryStore.backupFileName)
+        var tampered = backupBytes
+        tampered.append(0x20) // trailing space changes SHA-256 while remaining valid JSON
+        try tampered.write(to: backupURL)
+
+        let afterTamper = try store.listBackups()
+        let item = try XCTUnwrap(afterTamper.first { $0.backupId == created.backupId })
+        XCTAssertFalse(item.digestVerified, "listBackups MUST NOT report digestVerified=true when backup bytes fail SHA-256 check")
+    }
+
+    /// P2 (8): Passing >200 files must surface an explicit batch.limitExceeded rejection instead of silently truncating.
+    func testImportFromDiskURLsReportsOverflowBeyond200Files() throws {
+        let dir = tempRoot.appendingPathComponent("many-files", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var urls: [URL] = []
+        for i in 0..<205 {
+            let u = dir.appendingPathComponent(String(format: "f-%03d.txt", i))
+            try Data("x".utf8).write(to: u)
+            urls.append(u)
+        }
+        let batch = try store.importFromDiskURLs(urls)
+        XCTAssertEqual(batch.truncatedCount, 5)
+        XCTAssertTrue(batch.results.contains(where: { $0.code == "batch.limitExceeded" && $0.status == .rejected }),
+                      "Overflow beyond 200 files must be explicitly reported instead of silently dropped")
+    }
+
+    /// P1 (2): Updating metadata with requireExistingFolder=true inside .index.lock must refuse a deleted folder instead of recreating it.
+    func testRequireExistingFolderRefusesDeletedFolder() throws {
+        let saved = try store.savePreset(json: makePresetJSON(name: "Folder Guard"))
+        _ = try store.createFolder("Ephemeral")
+        _ = try store.deleteFolder("Ephemeral")
+
+        XCTAssertThrowsError(try store.updateMetadata(
+            id: saved.id,
+            folder: .some("Ephemeral"),
+            requireExistingFolder: true
+        )) { err in
+            guard case LibraryStoreError.invalidMetadata = err else {
+                return XCTFail("Expected invalidMetadata for deleted folder, got \(err)")
+            }
+        }
+        let after = try store.browsePresets()
+        XCTAssertFalse(after.folders.contains("Ephemeral"), "Deleted folder must NEVER be resurrected")
+        XCTAssertNil(after.presets.first(where: { $0.id == saved.id })?.folder)
+    }
+
+    /// P1 (3): If committing index.json fails during trashPreset, the preset file MUST be rolled back from .trash/ to presets/.
+    func testTrashPresetRollsBackFileOnIndexCommitFailure() throws {
+        let saved = try store.savePreset(json: makePresetJSON(name: "Rollback Trash"))
+        let presetURL = tempRoot.appendingPathComponent(saved.entry.file)
+        let originalBytes = try Data(contentsOf: presetURL)
+
+        store.onBeforeTrashIndexWrite = { throw LibraryStoreError.ioError("simulated index commit error") }
+        defer { store.onBeforeTrashIndexWrite = nil }
+
+        XCTAssertThrowsError(try store.trashPreset(id: saved.id))
+        // Preset file MUST be restored back to presets/ and still readable via getPreset!
+        XCTAssertTrue(FileManager.default.fileExists(atPath: presetURL.path), "Preset file must be rolled back to presets/ on index failure")
+        XCTAssertEqual(try Data(contentsOf: presetURL), originalBytes)
+        let rec = try store.getPreset(id: saved.id)
+        XCTAssertEqual(rec.entry.name, "Rollback Trash")
+        // .trash/ must not hold an orphaned copy
+        let trashItems = try FileManager.default.contentsOfDirectory(atPath: tempRoot.appendingPathComponent(".trash").path)
+        XCTAssertTrue(trashItems.isEmpty, "Failed trashPreset must leave .trash/ clean")
+    }
 }

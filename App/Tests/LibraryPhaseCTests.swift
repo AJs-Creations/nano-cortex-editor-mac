@@ -373,4 +373,29 @@ final class LibraryPhaseCAppTests: XCTestCase {
             XCTAssertEqual(pedalState.cabMic, "Dynamic 57", "Shared cab slot mic must NOT be overwritten by Library Send")
         }
     }
+
+    // MARK: - 7. Astra P1 (2): Pending Folder Assignment Never Recreates a Deleted Folder
+
+    func testPendingFolderAssignmentDoesNotRecreateDeletedFolder() async throws {
+        let libDir = tempDir.appendingPathComponent("Nano Cortex Library", isDirectory: true)
+        let library = LibraryStore(rootURL: libDir)
+        let saved = try library.savePreset(json: makePresetJSON(name: "Folder Race"))
+        _ = try library.createFolder("TempSet")
+
+        let store = PedalStore(logFile: tempDir.appendingPathComponent("activity.log"), libraryStore: library)
+        await store.localLibrary.refreshAll()
+        await store.localLibrary.loadPresetDetail(id: saved.id)
+        store.localLibrary.metaWriteDelayMs = 25
+
+        // Delete the folder while a stale folder assignment for the same folder is enqueued right behind it!
+        let delTask = Task { await store.localLibrary.deleteFolder("TempSet") }
+        store.localLibrary.setFolder(id: saved.id, folder: "TempSet")
+
+        _ = await delTask.value
+        await store.localLibrary.waitForPendingMetaUpdates()
+
+        let reloaded = try LibraryStore(rootURL: libDir).browsePresets()
+        XCTAssertFalse(reloaded.folders.contains("TempSet"), "Pending folder assignment must NEVER resurrect a deleted folder")
+        XCTAssertNil(reloaded.presets.first(where: { $0.id == saved.id })?.folder)
+    }
 }

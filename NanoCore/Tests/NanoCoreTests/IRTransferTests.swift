@@ -15,7 +15,10 @@ struct WAVBuilder {
             let len = extensible ? 40 : 16
             var f = Array("fmt ".utf8) + u32(len) + u16(extensible ? 0xFFFE : format) + u16(channels) + u32(rate)
             f += u32(rate * channels * bits / 8) + u16(channels * bits / 8) + u16(bits)
-            if extensible { f += u16(22) + u16(bits) + u32(0) + u16(format) + [UInt8](repeating: 0, count: 14) }
+            if extensible {
+                let ksTail: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+                f += u16(22) + u16(bits) + u32(0) + u16(format) + ksTail
+            }
             chunks += f
         }
         if data > 0 { chunks += Array("data".utf8) + u32(data + cut) + [UInt8](repeating: 0, count: data) }

@@ -346,7 +346,8 @@ final class LibraryController {
                     tags: patch.tags,
                     folder: patch.folder,
                     notes: patch.notes,
-                    favorite: patch.favorite
+                    favorite: patch.favorite,
+                    requireExistingFolder: true
                 )
                 let idx = try store.loadIndex()
                 let ir = store.hasLocalIR(md5: entry.irMd5)
@@ -386,7 +387,12 @@ final class LibraryController {
     func setFolder(id: String, folder: String?) {
         Task {
             _ = await enqueueMetaUpdate(id: id) { _ in
-                LibraryMetaPatch(folder: .some(folder))
+                if let folder,
+                   !self.folders.contains(where: { $0.caseInsensitiveCompare(folder) == .orderedSame }) {
+                    // Folder was deleted while this assignment was queued — do not resurrect it!
+                    return nil
+                }
+                return LibraryMetaPatch(folder: .some(folder))
             }
         }
     }
@@ -421,56 +427,74 @@ final class LibraryController {
         }
     }
 
-    // MARK: - Folders CRUD
+    // MARK: - Folders CRUD (serialized on metaQueueTail with preset metadata updates)
+
+    private func enqueueSerializedOp<T: Sendable>(
+        _ op: @escaping @MainActor () async -> T
+    ) async -> T {
+        let prev = metaQueueTail
+        let task = Task<T, Never> { @MainActor in
+            if let prev { await prev.value }
+            return await op()
+        }
+        metaQueueTail = Task<Void, Never> { _ = await task.value }
+        return await task.value
+    }
 
     @discardableResult
     func createFolder(_ name: String) async -> Result<String, Error> {
-        let store = self.libraryStore
-        do {
-            let res = try await Task.detached(priority: .userInitiated) {
-                try store.createFolder(name)
-            }.value
-            folders = res.folders
-            return .success(res.name)
-        } catch {
-            dropAlert = LibraryAlert(tone: .error, text: error.localizedDescription)
-            return .failure(error)
+        await enqueueSerializedOp {
+            let store = self.libraryStore
+            do {
+                let res = try await Task.detached(priority: .userInitiated) {
+                    try store.createFolder(name)
+                }.value
+                self.folders = res.folders
+                return .success(res.name)
+            } catch {
+                self.dropAlert = LibraryAlert(tone: .error, text: error.localizedDescription)
+                return .failure(error)
+            }
         }
     }
 
     @discardableResult
     func renameFolder(from oldName: String, to newName: String) async -> Result<String, Error> {
-        let store = self.libraryStore
-        do {
-            let res = try await Task.detached(priority: .userInitiated) {
-                try store.renameFolder(from: oldName, to: newName)
-            }.value
-            if let sel = selectedFolder, sel.caseInsensitiveCompare(oldName) == .orderedSame {
-                selectedFolder = res.newName
+        await enqueueSerializedOp {
+            let store = self.libraryStore
+            do {
+                let res = try await Task.detached(priority: .userInitiated) {
+                    try store.renameFolder(from: oldName, to: newName)
+                }.value
+                if let sel = self.selectedFolder, sel.caseInsensitiveCompare(oldName) == .orderedSame {
+                    self.selectedFolder = res.newName
+                }
+                await self.refreshAll(keepSelection: true)
+                return .success(res.newName)
+            } catch {
+                self.dropAlert = LibraryAlert(tone: .error, text: error.localizedDescription)
+                return .failure(error)
             }
-            await refreshAll(keepSelection: true)
-            return .success(res.newName)
-        } catch {
-            dropAlert = LibraryAlert(tone: .error, text: error.localizedDescription)
-            return .failure(error)
         }
     }
 
     @discardableResult
     func deleteFolder(_ name: String) async -> Result<Int, Error> {
-        let store = self.libraryStore
-        do {
-            let res = try await Task.detached(priority: .userInitiated) {
-                try store.deleteFolder(name)
-            }.value
-            if let sel = selectedFolder, sel.caseInsensitiveCompare(name) == .orderedSame {
-                selectedFolder = nil
+        await enqueueSerializedOp {
+            let store = self.libraryStore
+            do {
+                let res = try await Task.detached(priority: .userInitiated) {
+                    try store.deleteFolder(name)
+                }.value
+                if let sel = self.selectedFolder, sel.caseInsensitiveCompare(name) == .orderedSame {
+                    self.selectedFolder = nil
+                }
+                await self.refreshAll(keepSelection: true)
+                return .success(res.clearedCount)
+            } catch {
+                self.dropAlert = LibraryAlert(tone: .error, text: error.localizedDescription)
+                return .failure(error)
             }
-            await refreshAll(keepSelection: true)
-            return .success(res.clearedCount)
-        } catch {
-            dropAlert = LibraryAlert(tone: .error, text: error.localizedDescription)
-            return .failure(error)
         }
     }
 

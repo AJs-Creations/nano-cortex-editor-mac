@@ -186,17 +186,20 @@ public struct LibraryImportBatchResult: Equatable, Sendable {
     public let importedCount: Int
     public let backupCount: Int
     public let rejectedCount: Int
+    public let truncatedCount: Int
 
     public init(
         results: [LibraryImportItemResult],
         importedCount: Int,
         backupCount: Int,
-        rejectedCount: Int
+        rejectedCount: Int,
+        truncatedCount: Int = 0
     ) {
         self.results = results
         self.importedCount = importedCount
         self.backupCount = backupCount
         self.rejectedCount = rejectedCount
+        self.truncatedCount = truncatedCount
     }
 }
 
@@ -829,14 +832,25 @@ extension LibraryStore {
 
                 try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-                var wroteNewWav = false
+                var createdWavIdentity: (dirFD: Int32, name: String, dev: dev_t, ino: ino_t)? = nil
+                defer {
+                    if let created = createdWavIdentity { close(created.dirFD) }
+                }
                 if includedIrWav, let dstURL = irDstURL, let wavBytes = irWavBytes, !irAlreadyIdentical {
                     let irsDir = dstURL.deletingLastPathComponent()
                     try FileManager.default.createDirectory(at: irsDir, withIntermediateDirectories: true)
                     let irsDirFD = try Self.openExternalDirectoryFD(irsDir)
-                    defer { close(irsDirFD) }
-                    _ = try writeNewRegularFileNoOverwrite(dirFD: irsDirFD, name: dstURL.lastPathComponent, data: wavBytes)
-                    wroteNewWav = true
+                    do {
+                        let identity = try writeNewRegularFileNoOverwriteWithIdentity(
+                            dirFD: irsDirFD,
+                            name: dstURL.lastPathComponent,
+                            data: wavBytes
+                        )
+                        createdWavIdentity = (irsDirFD, dstURL.lastPathComponent, identity.dev, identity.ino)
+                    } catch {
+                        close(irsDirFD)
+                        throw error
+                    }
                 }
 
                 do {
@@ -845,9 +859,14 @@ extension LibraryStore {
                     defer { close(targetDirFD) }
                     try writeAtomicRegularFile(dirFD: targetDirFD, name: targetURL.lastPathComponent, prefix: "preset-export", data: outData)
                 } catch {
-                    // Roll back ONLY a WAV we newly created — never delete a pre-existing identical sibling WAV!
-                    if wroteNewWav, let dstURL = irDstURL {
-                        _ = unlink(dstURL.path)
+                    // Roll back ONLY the exact inode we newly created — never unlink a replacement WAV written by another process!
+                    if let created = createdWavIdentity {
+                        var curSt = stat()
+                        if fstatat(created.dirFD, created.name, &curSt, AT_SYMLINK_NOFOLLOW) == 0,
+                           curSt.st_dev == created.dev,
+                           curSt.st_ino == created.ino {
+                            _ = unlinkat(created.dirFD, created.name, 0)
+                        }
                     }
                     throw error
                 }
@@ -872,11 +891,47 @@ extension LibraryStore {
         var collectedFiles: [URL] = []
         var skippedIrsWavNames: [String] = []
         var preRejected: [LibraryImportPayload] = []
+        var truncatedCount = 0
 
-        func inspectAndCollect(_ url: URL, depth: Int) {
-            if collectedFiles.count + preRejected.count >= Self.maxImportBatch { return }
+        // Canonical path of the managed library's `backups/` directory so managed backups can NEVER
+        // re-enter as unchecked external imports (bypassing manifest + SHA-256 verification).
+        let managedBackupsCanonical: String = {
+            let backupsURL = rootURL.appendingPathComponent(Self.backupsDirectoryName, isDirectory: true)
+            let resolved = backupsURL.resolvingSymlinksInPath().standardizedFileURL.path
+            return resolved.hasSuffix("/") ? String(resolved.dropLast()) : resolved
+        }()
+        let managedBackupsStd: String = {
+            let backupsURL = rootURL.appendingPathComponent(Self.backupsDirectoryName, isDirectory: true)
+            let std = backupsURL.standardizedFileURL.path
+            return std.hasSuffix("/") ? String(std.dropLast()) : std
+        }()
+
+        func isInsideManagedBackups(_ url: URL) -> Bool {
+            let rawResolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolved = rawResolved.hasSuffix("/") ? String(rawResolved.dropLast()) : rawResolved
+            let rawStd = url.standardizedFileURL.path
+            let std = rawStd.hasSuffix("/") ? String(rawStd.dropLast()) : rawStd
+            return resolved == managedBackupsCanonical
+                || resolved.hasPrefix(managedBackupsCanonical + "/")
+                || std == managedBackupsStd
+                || std.hasPrefix(managedBackupsStd + "/")
+        }
+
+        func inspectAndCollect(_ url: URL, depth: Int, truncated: inout Int) {
+            if collectedFiles.count + preRejected.count >= Self.maxImportBatch {
+                truncated += 1
+                return
+            }
             let path = url.path
             let displayName = url.lastPathComponent
+            if isInsideManagedBackups(url) {
+                preRejected.append(LibraryImportPayload(
+                    name: displayName,
+                    preRejectedCode: "backup.managed",
+                    preRejectedError: "Files inside the managed Nano Cortex Library/backups/ folder cannot be re-imported as external files. Open them under Pedal Backups to inspect or extract after integrity verification."
+                ))
+                return
+            }
             if Self.isForbiddenCaptureExtension(displayName) {
                 preRejected.append(LibraryImportPayload(
                     name: displayName,
@@ -940,7 +995,7 @@ extension LibraryStore {
                             continue
                         }
                     }
-                    inspectAndCollect(url.appendingPathComponent(childName), depth: depth + 1)
+                    inspectAndCollect(url.appendingPathComponent(childName), depth: depth + 1, truncated: &truncated)
                 }
                 return
             }
@@ -955,8 +1010,8 @@ extension LibraryStore {
             }
         }
 
-        for url in urls.prefix(Self.maxImportBatch) {
-            inspectAndCollect(url, depth: 0)
+        for url in urls {
+            inspectAndCollect(url, depth: 0, truncated: &truncatedCount)
         }
 
         if collectedFiles.isEmpty && preRejected.isEmpty && !skippedIrsWavNames.isEmpty {
@@ -1097,11 +1152,34 @@ extension LibraryStore {
             payloads.append(LibraryImportPayload(name: displayName, bytes: jsonBytes, irRefs: irRefs))
         }
 
-        return try importPayloads(payloads, irAssets: irAssets, folder: folder)
+        var batch = try importPayloads(payloads, irAssets: irAssets, folder: folder)
+        if truncatedCount > 0 {
+            let overflowItem = LibraryImportItemResult(
+                name: "\(truncatedCount) additional file\(truncatedCount == 1 ? "" : "s")",
+                status: .rejected,
+                code: "batch.limitExceeded",
+                presetId: nil,
+                presetName: nil,
+                hasLocalIr: false,
+                backupData: nil,
+                backupPresetCount: 0,
+                backupComplete: false,
+                warnings: [],
+                error: "Skipped \(truncatedCount) additional file\(truncatedCount == 1 ? "" : "s"): at most \(Self.maxImportBatch) files can be imported at once."
+            )
+            batch = LibraryImportBatchResult(
+                results: batch.results + [overflowItem],
+                importedCount: batch.importedCount,
+                backupCount: batch.backupCount,
+                rejectedCount: batch.rejectedCount + 1,
+                truncatedCount: truncatedCount
+            )
+        }
+        return batch
     }
 
     /// Imports in-memory preset/backup payloads with optional deduplicated `irAssets` under persistent `.index.lock`.
-    /// Enforces the 32 MiB cumulative WAV cap across `irAssets` + inline `irRefs` BEFORE validation/import.
+    /// Enforces the 32 MiB cumulative WAV cap across `irAssets` + ALL inline `irRefs` uniformly BEFORE validation/import.
     public func importPayloads(
         _ files: [LibraryImportPayload],
         irAssets: [String: Data] = [:],
@@ -1115,7 +1193,7 @@ extension LibraryStore {
         }
         let defaultFolder = try Self.validatedFolder(folder)
 
-        // Pre-flight cumulative WAV cap across deduplicated irAssets + any inline irRefs BEFORE validation/import!
+        // Pre-flight cumulative WAV cap across deduplicated irAssets + ALL inline irRefs BEFORE validation/import!
         var cumulativeWavBytes = 0
         for (_, data) in irAssets {
             if data.count > Self.maxWavBytes {
@@ -1127,7 +1205,7 @@ extension LibraryStore {
             }
         }
         for item in files {
-            for ref in item.irRefs.prefix(32) where !ref.tooLarge && ref.error == nil {
+            for ref in item.irRefs where !ref.tooLarge && ref.error == nil {
                 if let inline = ref.inlineBytes {
                     if inline.count > Self.maxWavBytes {
                         throw LibraryStoreError.oversizeFile(bytes: inline.count, limit: Self.maxWavBytes)
