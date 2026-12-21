@@ -245,7 +245,13 @@ extension PedalStore {
     /// arriving STRICTLY AFTER that post-write request.
     /// Invalidates prior attempt's readback BEFORE EVERY retry so a dropped retry reply can NEVER fall back
     /// to attempt 1's OFF readback and can NEVER clear the recovery marker.
-    func setAndConfirmMuteOutput(_ want: Bool, timeout: TimeInterval = 3.0, retries: Int = 1) async -> BackupMuteReadResult {
+    func setAndConfirmMuteOutput(
+        _ want: Bool,
+        timeout: TimeInterval = 3.0,
+        retries: Int = 1,
+        expectedPresetForUnmute: Int? = nil,
+        allowDirtyForUnmute: Bool = false
+    ) async -> BackupMuteReadResult {
         let wantRaw: UInt64 = want ? 1 : 0
         guard let activeSession = session, connected, deviceSettings != nil else {
             return BackupMuteReadResult(
@@ -260,6 +266,7 @@ extension PedalStore {
         defer { monitor.muteConfirmActive = false }
 
         return await monitor.gate.run {
+            defer { monitor.pending.remove(.outputs) }
             var lastFreshReply = false
             var lastFreshRaw: UInt64? = nil
             var lastFreshBool: Bool? = nil
@@ -277,6 +284,55 @@ extension PedalStore {
                         confirmed: false,
                         error: "Connection lost while setting Mute Guitar Output."
                     )
+                }
+
+                // Round-3 P0 (1): Before EVERY Mute OFF write (attempt 0 AND retries!), freshly revalidate the live
+                // pedal preset/state so a silent hardware switch or unconfirmed state can NEVER unmute the wrong preset!
+                if !want, let expectedPreset = expectedPresetForUnmute {
+                    guard !loads.loading else {
+                        return BackupMuteReadResult(
+                            ok: false,
+                            fresh: false,
+                            confirmed: false,
+                            error: "A preset change is in progress on the pedal before restoring Mute OFF; kept Mute ON for safety."
+                        )
+                    }
+                    do {
+                        let fresh = try await activeSession.requestState(timeout: timeout)
+                        guard connected, session === activeSession, !loads.loading else {
+                            return BackupMuteReadResult(
+                                ok: false,
+                                fresh: false,
+                                confirmed: false,
+                                error: "Pedal state changed while verifying origin preset before restoring Mute OFF; kept Mute ON for safety."
+                            )
+                        }
+                        if fresh.presetIndex + 1 != expectedPreset {
+                            _ = await applyState(fresh, presetLoad: false, reload: false)
+                            return BackupMuteReadResult(
+                                ok: false,
+                                fresh: false,
+                                confirmed: false,
+                                error: "Active preset changed to Preset \(fresh.presetIndex + 1) (expected Preset \(expectedPreset)) before restoring Mute OFF; kept Mute ON for safety."
+                            )
+                        }
+                        if !allowDirtyForUnmute && (fresh.dirty || dirtyForPrompt) {
+                            dirty = true
+                            return BackupMuteReadResult(
+                                ok: false,
+                                fresh: false,
+                                confirmed: false,
+                                error: "Unsaved edits appeared on the pedal before restoring Mute OFF; kept Mute ON for safety."
+                            )
+                        }
+                    } catch {
+                        return BackupMuteReadResult(
+                            ok: false,
+                            fresh: false,
+                            confirmed: false,
+                            error: "Could not confirm active preset state before restoring Mute OFF (\(error)); kept Mute ON for safety."
+                        )
+                    }
                 }
 
                 // 1. Write type 67 field 13 = (want ? 1 : 0) and wait for write completion / type 68 ack.
@@ -679,6 +735,13 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
         guard let store, store.connected, store.session === session else {
             return BackupPreSwitchCheckResult(ok: false, code: "disconnected", error: "Pedal disconnected before switching presets.")
         }
+        if store.loads.loading {
+            return BackupPreSwitchCheckResult(
+                ok: false,
+                code: "origin_changed",
+                error: "A preset change is in progress on the pedal before switching presets. Nothing was switched."
+            )
+        }
         if store.dirtyForPrompt || store.state?.dirty == true {
             return BackupPreSwitchCheckResult(
                 ok: false,
@@ -699,19 +762,29 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
             guard store.connected, store.session === session else {
                 return BackupPreSwitchCheckResult(ok: false, code: "disconnected", error: "Pedal disconnected before switching presets.")
             }
+            if store.loads.loading {
+                return BackupPreSwitchCheckResult(
+                    ok: false,
+                    code: "origin_changed",
+                    error: "A preset change occurred on the pedal before switching presets. Nothing was switched."
+                )
+            }
+            // Round-3 P0 (1): Apply fresh state whenever preset changed (Session.requestState returns type 2 directly
+            // without emitting .state), so store.state NEVER stays stale on the old origin preset!
+            if fresh.presetIndex + 1 != expectedOrigin {
+                _ = await store.applyState(fresh, presetLoad: false, reload: false)
+                return BackupPreSwitchCheckResult(
+                    ok: false,
+                    code: "origin_changed",
+                    error: "The active preset changed on the pedal (now Preset \(fresh.presetIndex + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
+                )
+            }
             if fresh.dirty || store.dirtyForPrompt {
                 store.dirty = true
                 return BackupPreSwitchCheckResult(
                     ok: false,
                     code: "dirty",
                     error: "Unsaved edits appeared on the pedal before switching presets. Save or discard edits first; nothing was switched."
-                )
-            }
-            if fresh.presetIndex + 1 != expectedOrigin {
-                return BackupPreSwitchCheckResult(
-                    ok: false,
-                    code: "origin_changed",
-                    error: "The active preset changed on the pedal (now Preset \(fresh.presetIndex + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
                 )
             }
             return BackupPreSwitchCheckResult(ok: true)
@@ -847,17 +920,45 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
     }
 
     func setAndConfirmMuteOutput(_ on: Bool, timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+        await setAndConfirmMuteOutput(on, timeout: timeout, retries: retries, expectedPresetForUnmute: nil, allowDirtyForUnmute: false)
+    }
+
+    func setAndConfirmMuteOutput(
+        _ on: Bool,
+        timeout: TimeInterval,
+        retries: Int,
+        expectedPresetForUnmute: Int?,
+        allowDirtyForUnmute: Bool
+    ) async -> BackupMuteReadResult {
         await MainActor.run { store } != nil
-            ? await setAndConfirmMuteOnMain(on, timeout: timeout, retries: retries)
+            ? await setAndConfirmMuteOnMain(
+                on,
+                timeout: timeout,
+                retries: retries,
+                expectedPresetForUnmute: expectedPresetForUnmute,
+                allowDirtyForUnmute: allowDirtyForUnmute
+            )
             : BackupMuteReadResult(ok: false, fresh: false, confirmed: false, error: "Pedal disconnected.")
     }
 
     @MainActor
-    private func setAndConfirmMuteOnMain(_ on: Bool, timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+    private func setAndConfirmMuteOnMain(
+        _ on: Bool,
+        timeout: TimeInterval,
+        retries: Int,
+        expectedPresetForUnmute: Int?,
+        allowDirtyForUnmute: Bool
+    ) async -> BackupMuteReadResult {
         guard let store, store.connected, store.session === session else {
             return BackupMuteReadResult(ok: false, fresh: false, confirmed: false, error: "Pedal disconnected.")
         }
-        return await store.setAndConfirmMuteOutput(on, timeout: timeout, retries: retries)
+        return await store.setAndConfirmMuteOutput(
+            on,
+            timeout: timeout,
+            retries: retries,
+            expectedPresetForUnmute: expectedPresetForUnmute,
+            allowDirtyForUnmute: allowDirtyForUnmute
+        )
     }
 
     func loadAndSettlePreset(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult {
@@ -885,7 +986,8 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                     error: "Unsaved edits appeared on the pedal before switching to Preset \(number); aborted switch."
                 )
             }
-            if !originRestore && attempt > 0 && store.backup.cancelFlag.isCancelled {
+            // Round-3 P1 (2): Never send a scan switch after cancel, AND never retry originRestore after cancel!
+            if (!originRestore || attempt > 0) && store.backup.cancelFlag.isCancelled {
                 return BackupPresetReadResult(ok: false, error: "Backup cancelled.")
             }
             let load = store.loads.began(expecting: index)

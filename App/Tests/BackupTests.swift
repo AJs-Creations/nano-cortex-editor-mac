@@ -696,4 +696,170 @@ final class BackupTests: XCTestCase {
             XCTAssertNotNil(markerB, "Recovery marker MUST remain active when dirty edits prevented origin restore and unmute!")
         }
     }
+
+    // MARK: - Astra Round-3 Regression Tests (P0 #1, P1 #2)
+
+    /// Round-3 P0 (1): Fresh origin mismatch (`report: false`), empty-origin bypass, and OFF-retry origin change
+    /// MUST all fail closed with ZERO OFF writes (or zero retry OFF write) and retained recovery marker!
+    func testR3_P0_1_SilentOriginChangeEmptyOriginAndOffRetryFailClosedWithZeroOffWrites() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Case A: Non-empty origin (Preset 2 = index 1). Silent hardware switch (`report: false`) while Mute ON is in flight!
+            s.monitor.written.removeAll()
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let taskA = Task { await s.runMutedBackup() }
+            try await rig.until("mute ON reached gate (Case A)") { rig.gate.arrived(67) >= 1 }
+            await rig.pedal.pressFootswitch(to: 0, report: false)
+            rig.gate.open(67)
+
+            let resA = await taskA.value
+            XCTAssertFalse(resA.ok, "Backup must fail closed on silent origin_changed!")
+            XCTAssertFalse(resA.switchedAny)
+            let loadedA = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedA.isEmpty, "ZERO preset switches allowed on silent origin_changed!")
+            let offWritesA = s.monitor.written.filter { $0 == "outputs=0" }
+            XCTAssertTrue(offWritesA.isEmpty, "ZERO Mute OFF writes allowed on silent origin_changed! Got: \(s.monitor.written)")
+            let muteA = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(muteA, "Pedal MUST remain safely muted ON after silent origin_changed!")
+            let markerA = try rig.library.interruptedBackup()
+            XCTAssertNotNil(markerA, "Recovery marker MUST be retained after silent origin_changed!")
+
+            // Reset clean pedal to EMPTY origin (Preset 6 = index 5) for Case B (empty-origin bypass regression)
+            if let id = resA.backupId { try rig.library.clearInterruptedBackup(backupId: id, dismissed: true) }
+            s.refreshBackupRecoveryBanner()
+            await rig.pedal.mutate { $0.presetIndex = 5; $0.muteOutputs = false; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+            s.monitor.written.removeAll()
+
+            // Case B: Empty origin (Preset 6 = index 5). Silent hardware switch to non-empty Preset 1 (`report: false`)!
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let taskB = Task { await s.runMutedBackup() }
+            try await rig.until("mute ON reached gate (Case B)") { rig.gate.arrived(67) >= 1 }
+            await rig.pedal.pressFootswitch(to: 0, report: false)
+            rig.gate.open(67)
+
+            let resB = await taskB.value
+            XCTAssertFalse(resB.ok, "Empty-origin backup must fail closed on silent origin_changed!")
+            XCTAssertFalse(resB.switchedAny)
+            let loadedB = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedB.isEmpty, "ZERO preset switches allowed on empty-origin silent origin_changed!")
+            let offWritesB = s.monitor.written.filter { $0 == "outputs=0" }
+            XCTAssertTrue(offWritesB.isEmpty, "ZERO Mute OFF writes allowed on empty-origin bypass! Got: \(s.monitor.written)")
+            let muteB = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(muteB, "Pedal MUST remain safely muted ON on empty-origin silent origin_changed!")
+            let markerB = try rig.library.interruptedBackup()
+            XCTAssertNotNil(markerB, "Recovery marker MUST be retained on empty-origin silent origin_changed!")
+
+            // Reset clean pedal to non-empty origin (Preset 2 = index 1) for Case C (OFF retry revalidation)
+            if let id = resB.backupId { try rig.library.clearInterruptedBackup(backupId: id, dismissed: true) }
+            s.refreshBackupRecoveryBanner()
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = false; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+            s.monitor.written.removeAll()
+            s.backup.timing = BackupTiming(muteTimeoutSeconds: 0.4, presetTimeoutSeconds: 2, listTimeoutSeconds: 5)
+
+            // Case C: Attempt 0 of Mute OFF loses its type-66 readback, AND hardware silently switches to Preset 1
+            // before attempt 1 OFF retry -> retry MUST revalidate state and send ZERO second OFF write!
+            rig.gate.forget()
+            let taskC = Task { await s.runMutedBackup() }
+            try await rig.until("origin restored and Mute OFF about to confirm") {
+                let loaded = await rig.pedal.loadedPresets
+                return loaded == [0, 2, 1]
+            }
+            rig.gate.forget()
+            rig.gate.hold(65)
+            try await rig.until("Mute OFF attempt-0 post-write type 65 hit gate") { rig.gate.arrived(65) >= 1 }
+            var dropHooks = FakePedal.Hooks()
+            dropHooks.dropDeviceSettings = true
+            await rig.pedal.setHooks(dropHooks)
+            await rig.pedal.pressFootswitch(to: 0, report: false)
+            rig.gate.open(65)
+
+            let resC = await taskC.value
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            XCTAssertFalse(resC.ok)
+            XCTAssertFalse(resC.muteRestored)
+            let offWritesC = s.monitor.written.filter { $0 == "outputs=0" }
+            XCTAssertEqual(offWritesC.count, 1, "OFF retry MUST revalidate origin/state and send ZERO second OFF write after silent preset change! Got: \(s.monitor.written)")
+            let markerC = try rig.library.interruptedBackup()
+            XCTAssertNotNil(markerC, "Recovery marker MUST be retained when OFF retry aborts due to changed origin!")
+        }
+    }
+
+    /// Round-3 P1 (2):
+    /// Case A: Cancel arriving during preSwitchSafetyCheck stateRequest MUST result in ZERO preset switches!
+    /// Case B: Cancel arriving during originRestore attempt 0 (whose reply drops) MUST NOT send a retry type-29
+    /// and MUST fail closed (ZERO OFF writes, recovery marker retained)!
+    func testR3_P1_2_CancelDuringPreSwitchStateRequestAndCancelledOriginRetryFailClosed() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Case A: Hold type 1 (`preSwitchSafetyCheck` stateRequest) after Mute ON is confirmed, then cancel!
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let taskA = Task { await s.runMutedBackup() }
+            try await rig.until("mute ON reached gate") { rig.gate.arrived(67) >= 1 }
+            rig.gate.forget()
+            rig.gate.hold(1)
+            rig.gate.open(67)
+            try await rig.until("preSwitchSafetyCheck stateRequest reached gate") { rig.gate.arrived(1) >= 1 }
+            s.cancelBackup()
+            rig.gate.open(1)
+
+            let resA = await taskA.value
+            XCTAssertFalse(resA.ok)
+            XCTAssertEqual(resA.phase, .cancelled)
+            XCTAssertFalse(resA.switchedAny)
+            let loadedA = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedA.isEmpty, "ZERO preset switches allowed after cancel during preSwitchSafetyCheck stateRequest! Got: \(loadedA)")
+
+            // Reset clean pedal for Case B
+            if let id = resA.backupId { try rig.library.clearInterruptedBackup(backupId: id, dismissed: true) }
+            s.refreshBackupRecoveryBanner()
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = false; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+            s.monitor.written.removeAll()
+            s.backup.timing = BackupTiming(muteTimeoutSeconds: 1.0, presetTimeoutSeconds: 0.4, listTimeoutSeconds: 5)
+
+            // Case B: Drop type-30 reply on origin restore (index 1); cancel during attempt 0 -> ZERO retry type-29,
+            // ZERO Mute OFF write, pedal stays muted ON, recovery marker retained!
+            var hooks = FakePedal.Hooks()
+            hooks.failPresetLoads = [1]
+            await rig.pedal.setHooks(hooks)
+
+            let taskB = Task { await s.runMutedBackup() }
+            try await rig.until("origin restore attempt 0 sent") {
+                (await rig.pedal.loadedPresets) == [0, 2, 1]
+            }
+            s.cancelBackup()
+
+            let resB = await taskB.value
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            XCTAssertFalse(resB.ok)
+            XCTAssertFalse(resB.originRestored)
+            XCTAssertFalse(resB.muteRestored)
+            let loadedB = await rig.pedal.loadedPresets
+            XCTAssertEqual(loadedB, [0, 2, 1], "Cancelled origin retry MUST NOT send a second type-29 switch! Got: \(loadedB)")
+            let offWritesB = s.monitor.written.filter { $0 == "outputs=0" }
+            XCTAssertTrue(offWritesB.isEmpty, "Cancelled origin retry MUST fail closed with ZERO Mute OFF writes! Got: \(s.monitor.written)")
+            let muteB = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(muteB, "Pedal MUST stay safely muted ON when origin restore retry is cancelled!")
+            let markerB = try rig.library.interruptedBackup()
+            XCTAssertNotNil(markerB, "Recovery marker MUST be retained when origin restore retry is cancelled!")
+        }
+    }
 }

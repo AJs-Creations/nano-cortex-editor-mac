@@ -1195,6 +1195,13 @@ public protocol BackupEnvironment: Sendable {
     func readFreshListAndLibrary(timeout: TimeInterval) async -> BackupListAndLibraryResult
     func readFreshMuteOutput(timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult
     func setAndConfirmMuteOutput(_ on: Bool, timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult
+    func setAndConfirmMuteOutput(
+        _ on: Bool,
+        timeout: TimeInterval,
+        retries: Int,
+        expectedPresetForUnmute: Int?,
+        allowDirtyForUnmute: Bool
+    ) async -> BackupMuteReadResult
     func loadAndSettlePreset(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult
     func settleCurrentPreset(_ number: Int, timeout: TimeInterval, retries: Int) async -> BackupPresetReadResult
     func serializeCurrentPreset(_ number: Int) async -> BackupSerializedPreset
@@ -1205,6 +1212,18 @@ public protocol BackupEnvironment: Sendable {
         manifest: BackupManifest?,
         marker: BackupMarkerUpdate
     ) async throws -> BackupStorageSaveResult
+}
+
+public extension BackupEnvironment {
+    func setAndConfirmMuteOutput(
+        _ on: Bool,
+        timeout: TimeInterval,
+        retries: Int,
+        expectedPresetForUnmute: Int?,
+        allowDirtyForUnmute: Bool
+    ) async -> BackupMuteReadResult {
+        await setAndConfirmMuteOutput(on, timeout: timeout, retries: retries)
+    }
 }
 
 public struct BackupRunResult: Equatable, Sendable {
@@ -1719,6 +1738,7 @@ public enum BackupRunner {
                     interruptReason: "",
                     storageFailureError: errText,
                     lastCompletedPreset: nil,
+                    lastConfirmedPreset: nil,
                     done: 0,
                     totalUsed: totalUsed,
                     pedalData: pedalData,
@@ -1751,6 +1771,7 @@ public enum BackupRunner {
         var interruptReason = ""
         var storageFailureError = ""
         var lastCompletedPreset: Int? = nil
+        var lastConfirmedPreset: Int? = nil
         var done = 0
 
         for n in plan.scanOrder {
@@ -1797,6 +1818,12 @@ public enum BackupRunner {
             let current = await env.currentPresetNumber()
             let readRes: BackupPresetReadResult
             if current != n {
+                // Round-3 P1 (2): Check cancellation before preSwitchSafetyCheck AND again immediately after it
+                // so a cancel arriving while the state request is in flight can NEVER send a first preset switch!
+                if isCancelRequested() {
+                    cancelled = true
+                    break
+                }
                 // P0 (3): Immediately before the VERY FIRST preset switch, freshly re-verify !dirty & pinned originPreset!
                 if !switchedAny {
                     let guardRes = await env.preSwitchSafetyCheck(expectedOrigin: originPreset, timeout: timing.presetTimeoutSeconds)
@@ -1809,6 +1836,10 @@ public enum BackupRunner {
                         preSwitchAbortCode = guardRes.code ?? "pre_switch_aborted"
                         preSwitchAbortError = guardRes.error ?? "Pedal state changed before switching presets; nothing was switched."
                         errors.append(BackupErrorEntry(preset: originPreset, message: preSwitchAbortError!))
+                        break
+                    }
+                    if isCancelRequested() {
+                        cancelled = true
                         break
                     }
                     // Re-check mute & dirty right after preSwitchSafetyCheck await before sending type-29!
@@ -1825,10 +1856,16 @@ public enum BackupRunner {
                         break
                     }
                 }
+                if isCancelRequested() {
+                    cancelled = true
+                    break
+                }
                 switchedAny = true
                 readRes = await env.loadAndSettlePreset(n, timeout: timing.presetTimeoutSeconds, retries: 1, originRestore: false)
+                if readRes.ok { lastConfirmedPreset = n }
             } else {
                 readRes = await env.settleCurrentPreset(n, timeout: timing.presetTimeoutSeconds, retries: 1)
+                if readRes.ok { lastConfirmedPreset = n }
             }
 
             if !(await env.isStillConnected()) {
@@ -1961,6 +1998,7 @@ public enum BackupRunner {
             interruptReason: interruptReason,
             storageFailureError: storageFailureError,
             lastCompletedPreset: lastCompletedPreset,
+            lastConfirmedPreset: lastConfirmedPreset,
             done: done,
             totalUsed: totalUsed,
             pedalData: pedalData,
@@ -2001,6 +2039,7 @@ public enum BackupRunner {
         interruptReason initialInterruptReason: String,
         storageFailureError: String,
         lastCompletedPreset: Int?,
+        lastConfirmedPreset: Int?,
         done: Int,
         totalUsed: Int,
         pedalData: BackupPedalData,
@@ -2019,10 +2058,14 @@ public enum BackupRunner {
         await onState(.restoreOriginAndMute)
         var originRestored = true
         var originSkippedEmpty = false
+        var emptyOriginSafeToUnmute = false
         var originNote: String? = nil
         var originRestoreWarning: String? = nil
         var muteRestored = !muteWasForcedOn
         var muteRestoreWarning: String? = nil
+        var unmuteExpectedPreset: Int? = nil
+        var allowDirtyForUnmute = false
+        let stateUnconfirmedOrChanged = (preSwitchAbortCode == "origin_changed" || preSwitchAbortCode == "state_unconfirmed")
 
         let stillConnectedAtCleanup = await env.isStillConnected()
         if !disconnected && stillConnectedAtCleanup {
@@ -2045,11 +2088,45 @@ public enum BackupRunner {
                 }
             }
 
-            if originIsEmpty {
+            if stateUnconfirmedOrChanged {
+                // Round-3 P0 (1): ALWAYS fail closed on changed or unconfirmed state — INCLUDING empty-origin backups!
+                // Never switch presets and NEVER send a Mute OFF write; retain the recovery marker!
+                originSkippedEmpty = originIsEmpty
+                originRestored = false
+                originRestoreWarning = preSwitchAbortError
+                    ?? "Could not confirm the active preset on the pedal; left the pedal untouched and kept Mute Guitar Output ON for safety."
+            } else if originIsEmpty {
                 // Never reload an empty origin preset (authoritative emptyPresetEntry may have hidden leftovers in flash).
                 originSkippedEmpty = true
-                originRestored = !switchedAny
                 originNote = "Origin Preset \(originPreset) is empty, so it was not reloaded after the backup."
+                if !switchedAny {
+                    // Round-3 P0 (1): Even for empty origin, fail closed if hardware moved away from originPreset!
+                    if muteLostDuringScan {
+                        originRestored = false
+                        originRestoreWarning = interruptReason
+                    } else if currentAfter == originPreset {
+                        originRestored = true
+                        unmuteExpectedPreset = originPreset
+                        allowDirtyForUnmute = (preSwitchAbortCode == "dirty" || dirtyDuringScan)
+                    } else {
+                        originRestored = false
+                        let currentDesc = currentAfter > 0 ? "now Preset \(currentAfter)" : "preset change in progress"
+                        originRestoreWarning = "The active preset changed on the pedal (\(currentDesc), originally empty Preset \(originPreset)); left the pedal untouched and kept Mute Guitar Output ON for safety."
+                        errors.append(BackupErrorEntry(preset: originPreset, message: originRestoreWarning!))
+                    }
+                } else {
+                    originRestored = false
+                    if muteLostDuringScan || dirtyDuringScan || liveDirty || lastConfirmedPreset == nil {
+                        emptyOriginSafeToUnmute = false
+                        originRestoreWarning = originRestoreWarning ?? (interruptReason.isEmpty
+                            ? "Could not confirm safe pedal state after empty-origin backup; kept Mute Guitar Output ON for safety."
+                            : interruptReason)
+                    } else {
+                        emptyOriginSafeToUnmute = true
+                        unmuteExpectedPreset = lastConfirmedPreset
+                        allowDirtyForUnmute = false
+                    }
+                }
             } else if !switchedAny {
                 // Round-2 P0 (2): Backup NEVER sent a type-29 switch (`switchedAny == false`), so cleanup MUST NEVER
                 // send a preset switch (even if cancel + hardware footswitch moved the pedal to another preset!).
@@ -2057,8 +2134,10 @@ public enum BackupRunner {
                     originRestored = (currentAfter == originPreset)
                     if !originRestored { originRestoreWarning = interruptReason }
                 } else if currentAfter == originPreset {
-                    // Pedal is still untouched on the user's exact origin preset — safe to restore Mute OFF.
+                    // Pedal appears untouched on the user's origin preset — still freshly revalidated before any Mute OFF write!
                     originRestored = true
+                    unmuteExpectedPreset = originPreset
+                    allowDirtyForUnmute = (preSwitchAbortCode == "dirty" || dirtyDuringScan)
                 } else {
                     // Hardware switched presets while switchedAny == false: leave pedal untouched and NEVER unmute blindly!
                     originRestored = false
@@ -2078,6 +2157,8 @@ public enum BackupRunner {
             } else {
                 // switchedAny == true && liveMuteOn == true && !dirtyDuringScan && !liveDirty:
                 // P0 (2): Always send type-29 and require a FRESH confirmed state dump on originPreset before unmuting!
+                // Round-3 P1 (2): If already cancelled, do not retry origin restore (`retries: 0`); live cancellation
+                // during attempt 0 also blocks retry inside `loadAndSettlePreset`.
                 await onProgress(BackupProgress(
                     phase: .restoreOriginAndMute,
                     done: done,
@@ -2086,11 +2167,20 @@ public enum BackupRunner {
                     message: "Returning to preset \(originPreset)…",
                     muteStatus: effectiveOriginalMute ? "Mute Guitar Output: keeping ON" : "Mute Guitar Output: ON (returning to origin)"
                 ))
-                let backRes = await env.loadAndSettlePreset(originPreset, timeout: timing.presetTimeoutSeconds, retries: 1, originRestore: true)
+                let backRes = await env.loadAndSettlePreset(
+                    originPreset,
+                    timeout: timing.presetTimeoutSeconds,
+                    retries: cancelled ? 0 : 1,
+                    originRestore: true
+                )
                 let stillConnAfterBack = await env.isStillConnected()
                 let muteStillOnAfterBack = await env.isMuteConfirmedOn()
                 let dirtyAfterBack = await env.isDirty()
                 originRestored = backRes.ok && stillConnAfterBack && muteStillOnAfterBack && !dirtyAfterBack
+                if originRestored {
+                    unmuteExpectedPreset = originPreset
+                    allowDirtyForUnmute = false
+                }
                 if !stillConnAfterBack {
                     disconnected = true
                     interruptReason = "Pedal disconnected while returning to preset \(originPreset)."
@@ -2110,13 +2200,13 @@ public enum BackupRunner {
 
             let stillConnectedForMute = await env.isStillConnected()
             if !disconnected && stillConnectedForMute && muteWasForcedOn {
-                if muteLostDuringScan {
+                let safeToUnmute = !muteLostDuringScan
+                    && !stateUnconfirmedOrChanged
+                    && (originRestored || emptyOriginSafeToUnmute)
+                if !safeToUnmute {
+                    // Fail closed: DO NOT send any Mute OFF write onto a changed, unconfirmed, or dirty preset!
                     muteRestored = false
-                    muteRestoreWarning = interruptReason
-                } else if (!originRestored && !originSkippedEmpty) || (originSkippedEmpty && switchedAny && dirtyDuringScan) {
-                    // Failed origin restore (or dirty edits after switching): DO NOT silently unmute onto the wrong preset!
-                    muteRestored = false
-                    muteRestoreWarning = originRestoreWarning ?? interruptReason
+                    muteRestoreWarning = originRestoreWarning ?? (interruptReason.isEmpty ? nil : interruptReason)
                 } else {
                     await onProgress(BackupProgress(
                         phase: .restoreOriginAndMute,
@@ -2126,12 +2216,19 @@ public enum BackupRunner {
                         message: "Restoring Mute Guitar Output…",
                         muteStatus: "Mute Guitar Output: restoring OFF…"
                     ))
-                    let unmuteRes = await env.setAndConfirmMuteOutput(false, timeout: timing.muteTimeoutSeconds, retries: 1)
+                    let unmuteRes = await env.setAndConfirmMuteOutput(
+                        false,
+                        timeout: timing.muteTimeoutSeconds,
+                        retries: 1,
+                        expectedPresetForUnmute: unmuteExpectedPreset,
+                        allowDirtyForUnmute: allowDirtyForUnmute
+                    )
                     if unmuteRes.confirmed && BackupPlan.isFreshExactMute(unmuteRes, wantOn: false) {
                         muteRestored = true
                     } else {
                         muteRestored = false
-                        muteRestoreWarning = "Backup finished, but Mute Guitar Output could not be confirmed OFF (type 66 field 16 === 0). Check or restore Mute before playing."
+                        muteRestoreWarning = unmuteRes.error
+                            ?? "Backup finished, but Mute Guitar Output could not be confirmed OFF (type 66 field 16 === 0). Check or restore Mute before playing."
                         errors.append(BackupErrorEntry(preset: nil, message: muteRestoreWarning!))
                     }
                 }

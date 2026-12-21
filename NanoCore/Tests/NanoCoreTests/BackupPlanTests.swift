@@ -1005,4 +1005,147 @@ final class BackupPlanTests: XCTestCase {
         XCTAssertTrue(base1.muteOutput, "Pedal must stay muted ON when hardware changed preset!")
         XCTAssertNotNil(try store.interruptedBackup(), "Recovery marker must stay active!")
     }
+
+    /// Round-3 P0 (1): Empty-origin backup MUST fail closed (zero switches, zero OFF writes, marker retained)
+    /// when preSwitchSafetyCheck reports `origin_changed` or `state_unconfirmed`!
+    func testR3_P0_1_EmptyOriginChangedOrUnconfirmedStateFailsClosedWithZeroOffWrites() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+
+        final class PreSwitchOverrideEnv: BackupEnvironment, @unchecked Sendable {
+            let inner: MockEnv
+            var preSwitchOverride: () -> BackupPreSwitchCheckResult
+            init(inner: MockEnv, preSwitchOverride: @escaping () -> BackupPreSwitchCheckResult) {
+                self.inner = inner
+                self.preSwitchOverride = preSwitchOverride
+            }
+            func preflightInput() async -> BackupPreflightInput { await inner.preflightInput() }
+            func isStillConnected() async -> Bool { await inner.isStillConnected() }
+            func isListStillValid(token: Int) async -> Bool { await inner.isListStillValid(token: token) }
+            func isMuteConfirmedOn() async -> Bool { await inner.isMuteConfirmedOn() }
+            func isDirty() async -> Bool { await inner.isDirty() }
+            func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
+                preSwitchOverride()
+            }
+            func currentPresetNumber() async -> Int { await inner.currentPresetNumber() }
+            func appVersion() async -> String? { await inner.appVersion() }
+            func stopAudition() async -> Bool { await inner.stopAudition() }
+            func readFreshListAndLibrary(timeout: TimeInterval) async -> BackupListAndLibraryResult {
+                await inner.readFreshListAndLibrary(timeout: timeout)
+            }
+            func readFreshMuteOutput(timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.readFreshMuteOutput(timeout: timeout, retries: retries)
+            }
+            func setAndConfirmMuteOutput(_ on: Bool, timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.setAndConfirmMuteOutput(on, timeout: timeout, retries: retries)
+            }
+            func loadAndSettlePreset(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult {
+                await inner.loadAndSettlePreset(number, timeout: timeout, retries: retries, originRestore: originRestore)
+            }
+            func settleCurrentPreset(_ number: Int, timeout: TimeInterval, retries: Int) async -> BackupPresetReadResult {
+                await inner.settleCurrentPreset(number, timeout: timeout, retries: retries)
+            }
+            func serializeCurrentPreset(_ number: Int) async -> BackupSerializedPreset {
+                await inner.serializeCurrentPreset(number)
+            }
+            func createBackupStorage(startedAt: Date, manifest: BackupManifest) async throws -> BackupStorageCreateResult {
+                try await inner.createBackupStorage(startedAt: startedAt, manifest: manifest)
+            }
+            func saveBackupStorage(backupId: String, backupData: Data?, manifest: BackupManifest?, marker: BackupMarkerUpdate) async throws -> BackupStorageSaveResult {
+                try await inner.saveBackupStorage(backupId: backupId, backupData: backupData, manifest: manifest, marker: marker)
+            }
+        }
+
+        // Subcase 1: Empty origin (slot 6) + `origin_changed` (even if cached currentPreset wasn't updated yet!)
+        let base1 = MockEnv(store: store, usedPresets: [1, 2], originPreset: 6, initialMute: false) { _, name in
+            try self.samplePresetJSON(name: name)
+        }
+        let env1 = PreSwitchOverrideEnv(inner: base1) {
+            BackupPreSwitchCheckResult(ok: false, code: "origin_changed", error: "Active preset changed to Preset 1")
+        }
+        let res1 = await BackupRunner.run(env: env1)
+        XCTAssertFalse(res1.ok)
+        XCTAssertFalse(res1.switchedAny)
+        XCTAssertTrue(base1.switchedPresets.isEmpty)
+        XCTAssertFalse(base1.trace.contains("mute:off"), "Empty-origin origin_changed MUST send ZERO Mute OFF writes!")
+        XCTAssertFalse(res1.muteRestored)
+        XCTAssertTrue(base1.muteOutput)
+        let marker1 = try store.interruptedBackup()
+        XCTAssertNotNil(marker1, "Recovery marker MUST be retained on empty-origin origin_changed!")
+        if let id = res1.backupId { try store.clearInterruptedBackup(backupId: id, dismissed: true) }
+
+        // Subcase 2: Empty origin (slot 6) + `state_unconfirmed`
+        let base2 = MockEnv(store: store, usedPresets: [1, 2], originPreset: 6, initialMute: false) { _, name in
+            try self.samplePresetJSON(name: name)
+        }
+        let env2 = PreSwitchOverrideEnv(inner: base2) {
+            BackupPreSwitchCheckResult(ok: false, code: "state_unconfirmed", error: "State request timed out")
+        }
+        let res2 = await BackupRunner.run(env: env2)
+        XCTAssertFalse(res2.ok)
+        XCTAssertFalse(res2.switchedAny)
+        XCTAssertFalse(base2.trace.contains("mute:off"), "Empty-origin state_unconfirmed MUST send ZERO Mute OFF writes!")
+        XCTAssertFalse(res2.muteRestored)
+        XCTAssertTrue(base2.muteOutput)
+        XCTAssertNotNil(try store.interruptedBackup(), "Recovery marker MUST be retained on empty-origin state_unconfirmed!")
+    }
+
+    /// Round-3 P1 (2): Cancellation arriving during `preSwitchSafetyCheck` MUST abort with ZERO preset switches!
+    func testR3_P1_2_CancelDuringPreSwitchSafetyCheckSendsZeroSwitches() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+
+        final class CancelDuringPreSwitchEnv: BackupEnvironment, @unchecked Sendable {
+            let inner: MockEnv
+            init(inner: MockEnv) { self.inner = inner }
+            func preflightInput() async -> BackupPreflightInput { await inner.preflightInput() }
+            func isStillConnected() async -> Bool { await inner.isStillConnected() }
+            func isListStillValid(token: Int) async -> Bool { await inner.isListStillValid(token: token) }
+            func isMuteConfirmedOn() async -> Bool { await inner.isMuteConfirmedOn() }
+            func isDirty() async -> Bool { await inner.isDirty() }
+            func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
+                inner.cancelFlag = true
+                return BackupPreSwitchCheckResult(ok: true)
+            }
+            func currentPresetNumber() async -> Int { await inner.currentPresetNumber() }
+            func appVersion() async -> String? { await inner.appVersion() }
+            func stopAudition() async -> Bool { await inner.stopAudition() }
+            func readFreshListAndLibrary(timeout: TimeInterval) async -> BackupListAndLibraryResult {
+                await inner.readFreshListAndLibrary(timeout: timeout)
+            }
+            func readFreshMuteOutput(timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.readFreshMuteOutput(timeout: timeout, retries: retries)
+            }
+            func setAndConfirmMuteOutput(_ on: Bool, timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.setAndConfirmMuteOutput(on, timeout: timeout, retries: retries)
+            }
+            func loadAndSettlePreset(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult {
+                await inner.loadAndSettlePreset(number, timeout: timeout, retries: retries, originRestore: originRestore)
+            }
+            func settleCurrentPreset(_ number: Int, timeout: TimeInterval, retries: Int) async -> BackupPresetReadResult {
+                await inner.settleCurrentPreset(number, timeout: timeout, retries: retries)
+            }
+            func serializeCurrentPreset(_ number: Int) async -> BackupSerializedPreset {
+                await inner.serializeCurrentPreset(number)
+            }
+            func createBackupStorage(startedAt: Date, manifest: BackupManifest) async throws -> BackupStorageCreateResult {
+                try await inner.createBackupStorage(startedAt: startedAt, manifest: manifest)
+            }
+            func saveBackupStorage(backupId: String, backupData: Data?, manifest: BackupManifest?, marker: BackupMarkerUpdate) async throws -> BackupStorageSaveResult {
+                try await inner.saveBackupStorage(backupId: backupId, backupData: backupData, manifest: manifest, marker: marker)
+            }
+        }
+
+        let base = MockEnv(store: store, usedPresets: [1, 2], originPreset: 2, initialMute: false) { _, name in
+            try self.samplePresetJSON(name: name)
+        }
+        let env = CancelDuringPreSwitchEnv(inner: base)
+        let res = await BackupRunner.run(env: env, isCancelRequested: { base.cancelFlag })
+        XCTAssertFalse(res.ok)
+        XCTAssertEqual(res.phase, .cancelled)
+        XCTAssertFalse(res.switchedAny)
+        XCTAssertTrue(base.switchedPresets.isEmpty, "ZERO preset switches allowed after cancel during preSwitchSafetyCheck! Got: \(base.switchedPresets)")
+    }
 }
