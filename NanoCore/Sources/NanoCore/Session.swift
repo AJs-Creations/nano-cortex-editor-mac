@@ -74,6 +74,10 @@ public actor Session {
     /// `lists`: asked for the lists too. Their answer has the same type as one with only the state, but each goes to its own question.
     private struct Waiter {
         let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var lists = false; var sent = false
+        /// When true, only replies arriving strictly AFTER `transport.write` completes satisfy this waiter
+        /// (prevents a delayed pre-write type-66 notification from falsely confirming a post-write type-65 readback).
+        var requireWriteComplete = false
+        var writeCompleted = false
         /// A message of `PresetWrite` that went out while answers to earlier ones like it were missing. `good`: no answer since was a no.
         var retry: PresetWrite? = nil, good = true
     }
@@ -258,7 +262,7 @@ public actor Session {
         let lists = type == 2 && Metadata.hasLists(body)
         if lists, !listsAsked.isEmpty { listsAsked.removeFirst() }
         if isHeldBack(type, body) { return }
-        let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
+        let asked = waiters[type]?.firstIndex { $0.sent && (!$0.requireWriteComplete || $0.writeCompleted) && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst().clock
             if stateAnswers == .doubtful { if statesAsked.isEmpty { stateAnswers = .checking; askForState() } }
@@ -358,6 +362,9 @@ public actor Session {
     private func markSent(_ request: UInt64, retry: PresetWrite?) {
         for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; waiters[type]![i].retry = retry; return } }
     }
+    private func markWriteCompleted(_ request: UInt64) {
+        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].writeCompleted = true; return } }
+    }
     /// An edit the editor did not hand over, because the preset it was made for is gone.
     public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
 
@@ -439,6 +446,7 @@ public actor Session {
                     defer { inFlightWrite = nil }
                     try await writeTask.value
                     ok = true
+                    if let r = job.request { markWriteCompleted(r) }
                 }
                 catch {
                     emit.yield(.log("ERROR: write failed for \(job.label): \(error)"))
@@ -460,13 +468,13 @@ public actor Session {
 
     /// Sends and waits for a reply of `type`. `timeout` runs from here: it covers the wait in the queue and the write too,
     /// so a write that never completes can't hold the caller. What has not gone out by then never does.
-    public func request(_ bytes: [UInt8], label: String, expecting type: UInt32, timeout: TimeInterval = 5, expectedGeneration: UInt64? = nil) async throws -> [UInt8] {
+    public func request(_ bytes: [UInt8], label: String, expecting type: UInt32, timeout: TimeInterval = 5, expectedGeneration: UInt64? = nil, requireWriteComplete: Bool = false) async throws -> [UInt8] {
         guard connected else { throw TransportError.notConnected }
         if let expectedGeneration, expectedGeneration != presetGeneration { throw TransportError.presetChanged }
         nextWaiterId += 1
         let id = nextWaiterId
         return try await withCheckedThrowingContinuation { c in
-            waiters[type, default: []].append(Waiter(id: id, c: c, lists: bytes == Writes.metadataRequest))
+            waiters[type, default: []].append(Waiter(id: id, c: c, lists: bytes == Writes.metadataRequest, requireWriteComplete: requireWriteComplete))
             Task {
                 let sent = await self.send(bytes, key: nil, label: label, request: id, expectedGeneration: expectedGeneration)
                 let genChanged = expectedGeneration.map { $0 != self.presetGeneration } ?? false
@@ -794,8 +802,12 @@ public actor Session {
         if let k = try? await request(Writes.keepAlive, label: "Keep-alive", expecting: 92, timeout: 3) { info.merge(keepAlive: k) }
         return info
     }
-    public func readDeviceSettings() async throws -> DeviceSettings {
-        DeviceSettings.parse(try await request(Writes.settingsRequest, label: "Settings request", expecting: 66))
+    public func readDeviceSettings(timeout: TimeInterval = 5) async throws -> DeviceSettings {
+        DeviceSettings.parse(try await request(Writes.settingsRequest, label: "Settings request", expecting: 66, timeout: timeout))
+    }
+    /// Sends a fresh type-65 request and ONLY accepts a type-66 reply arriving strictly AFTER that type-65 write completes.
+    public func readFreshDeviceSettings(timeout: TimeInterval = 3) async throws -> DeviceSettings {
+        DeviceSettings.parse(try await request(Writes.settingsRequest, label: "Settings request (fresh)", expecting: 66, timeout: timeout, requireWriteComplete: true))
     }
     /// Writes LED brightness and USB playback volume together (one type-67 message, like the phone app) and waits for 68.
     public func writeDeviceSettings(brightness: Int, usbVolumeDb: Float) async throws -> Bool {

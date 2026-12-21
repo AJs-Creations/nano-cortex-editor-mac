@@ -46,6 +46,9 @@ public struct DeviceSettings: Equatable, Sendable {
     /// Monitoring (confirmed, PROTOCOL-NOTES §13): 15 Mute Input, 16 Mute Outputs 1L/2R; a left-out field is off.
     public var muteInput = false
     public var muteOutputs = false
+    /// Exact raw varint reported in type-66 field 15 / 16 (0 when absent). Backup mute confirmation requires exact 1 or 0.
+    public var muteInputRaw: UInt64 = 0
+    public var muteOutputsRaw: UInt64 = 0
 
     public init(name: String? = nil, ledBrightness: Int? = nil, usbVolumeDb: Float? = nil, raw: [RawField] = []) {
         self.name = name; self.ledBrightness = ledBrightness; self.usbVolumeDb = usbVolumeDb; self.raw = raw
@@ -59,8 +62,10 @@ public struct DeviceSettings: Equatable, Sendable {
         }
         var s = DeviceSettings(name: DeviceInfo.nonEmpty(f.string(5)), ledBrightness: f.int(6).map { Int(min($0, 255)) },
                                usbVolumeDb: f.first(17)?.float32, raw: raw)
-        s.muteInput = (f.int(15) ?? 0) != 0
-        s.muteOutputs = (f.int(16) ?? 0) != 0
+        s.muteInputRaw = f.int(15) ?? 0
+        s.muteOutputsRaw = f.int(16) ?? 0
+        s.muteInput = s.muteInputRaw != 0
+        s.muteOutputs = s.muteOutputsRaw != 0
         return s
     }
 

@@ -746,6 +746,12 @@ public final class NanoPresetChecker: Sendable {
         }
     }
 
+    /// Returns human-readable descriptions of any values missing from a `preset` object for backup completeness.
+    /// Switched-off effects marked `unread: true` are intentionally excluded (never query off effects via type 137).
+    public func unreadReasons(for preset: JSONValue) -> [String] {
+        notRead(preset)
+    }
+
     private func notRead(_ p: JSONValue) -> [String] {
         var missing: [String] = []
         for slot in Self.slots {

@@ -82,6 +82,9 @@ public struct PresetExportSnapshot: Sendable {
     public var includeRaw: Bool
     public var metaAuthor: String?
     public var metaDescription: String?
+    /// Backup mode: allows library-loaded cabs without reported cab tone and active FX whose values could not be read
+    /// (recorded as `unread: true`, making the preset `partial` rather than failing the whole backup entry).
+    public var backupMode: Bool
 
     public init(
         presetName: String,
@@ -97,7 +100,8 @@ public struct PresetExportSnapshot: Sendable {
         exportedAt: Date = Date(),
         includeRaw: Bool = true,
         metaAuthor: String? = nil,
-        metaDescription: String? = nil
+        metaDescription: String? = nil,
+        backupMode: Bool = false
     ) {
         self.presetName = presetName
         self.state = state
@@ -113,6 +117,7 @@ public struct PresetExportSnapshot: Sendable {
         self.includeRaw = includeRaw
         self.metaAuthor = metaAuthor
         self.metaDescription = metaDescription
+        self.backupMode = backupMode
     }
 }
 
@@ -150,12 +155,14 @@ public struct PresetExportOutput: Equatable, Sendable {
     public let data: Data
     public let warnings: [String]
     public let unreadSlots: [Slot]
+    public let bypassedUnreadSlots: [Slot]
 
-    public init(json: String, data: Data, warnings: [String], unreadSlots: [Slot] = []) {
+    public init(json: String, data: Data, warnings: [String], unreadSlots: [Slot] = [], bypassedUnreadSlots: [Slot] = []) {
         self.json = json
         self.data = data
         self.warnings = warnings
         self.unreadSlots = unreadSlots
+        self.bypassedUnreadSlots = bypassedUnreadSlots
     }
 }
 
@@ -169,7 +176,7 @@ public enum PresetExporter {
         if snap.state.gate.value == nil {
             return .failure(.unreportedGate)
         }
-        if snap.cab.on && !snap.cab.toneKnown {
+        if snap.cab.on && !snap.cab.toneKnown && !(snap.backupMode && snap.cab.fromLibrary) {
             return .failure(.unreadActiveCab)
         }
         if snap.state.captureOn && snap.state.captureName.isEmpty && !isValidHash64(snap.state.captureId.lowercased()) {
@@ -180,8 +187,9 @@ public enum PresetExporter {
         }
         var warnings: [String] = []
         var unreadSlots: [Slot] = []
+        var bypassedUnreadSlots: [Slot] = []
         let effectsJSON: OrderedJSON
-        switch buildEffects(snap, warnings: &warnings, unreadSlots: &unreadSlots) {
+        switch buildEffects(snap, warnings: &warnings, unreadSlots: &unreadSlots, bypassedUnreadSlots: &bypassedUnreadSlots) {
         case .failure(let err):
             return .failure(err)
         case .success(let fx):
@@ -195,7 +203,13 @@ public enum PresetExporter {
             let detail = checked.errors.map { ($0.path.isEmpty ? "" : "\($0.path): ") + $0.message }.joined(separator: " ")
             return .failure(.invalidOutput(detail))
         }
-        return .success(PresetExportOutput(json: json, data: data, warnings: warnings, unreadSlots: unreadSlots))
+        return .success(PresetExportOutput(
+            json: json,
+            data: data,
+            warnings: warnings,
+            unreadSlots: unreadSlots,
+            bypassedUnreadSlots: bypassedUnreadSlots
+        ))
     }
 
     public static func exportJSON(_ snap: PresetExportSnapshot) throws -> String {
@@ -438,9 +452,10 @@ public enum PresetExporter {
             hpfObj = .object(hpfFields)
             lpfObj = .object(lpfFields)
         } else {
-            // Only reachable when cab is bypassed (`!c.on`); mark `x-toneUnread: true` (valid `x-` extension
-            // per FORMAT.md) so reimporting never overwrites the pedal's stored cab tone with placeholder values.
-            warnings.append("Cab is bypassed so the pedal did not report its level and filters; marked unread so reimporting will not overwrite stored cab tone.")
+            // Reachable when cab is bypassed (`!c.on`), or in backup mode when cab plays straight from the library;
+            // mark `x-toneUnread: true` (valid `x-` extension per FORMAT.md) so reimporting never overwrites stored cab tone.
+            let reason = !c.on ? "Cab is bypassed" : "Cab is loaded straight from the library"
+            warnings.append("\(reason) so the pedal did not report its level and filters; marked unread so reimporting will not overwrite stored cab tone.")
             levelObj = .object([("value", .int(0)), ("unit", .string("dB"))])
             hpfObj = .object([("value", .int(20)), ("unit", .string("Hz"))])
             lpfObj = .object([("value", .int(20000)), ("unit", .string("Hz"))])
@@ -467,7 +482,8 @@ public enum PresetExporter {
     private static func buildEffects(
         _ snap: PresetExportSnapshot,
         warnings: inout [String],
-        unreadSlots: inout [Slot]
+        unreadSlots: inout [Slot],
+        bypassedUnreadSlots: inout [Slot]
     ) -> Result<OrderedJSON, PresetExportFailure> {
         let presetIndex = snap.state.presetIndex
         var entries: [(String, OrderedJSON)] = []
@@ -508,11 +524,23 @@ public enum PresetExporter {
                         ("params", .object(paramEntries)),
                     ])))
                 } else if block.on {
-                    // Active effect without live-read values: refuse lossy export rather than fabricating defaults or mislabeling it off.
-                    return .failure(.unreadActiveEffect(slot: slot, name: model.name))
+                    if snap.backupMode {
+                        unreadSlots.append(slot)
+                        warnings.append("Active effect “\(model.name)” (\(slot.rawValue)) did not report its parameter values; marked unread.")
+                        entries.append((slot.rawValue, .object([
+                            ("model", .string(model.name)),
+                            ("id", .int(idInt)),
+                            ("on", .bool(true)),
+                            ("unread", .bool(true)),
+                        ])))
+                    } else {
+                        // Active effect without live-read values: refuse lossy export rather than fabricating defaults or mislabeling it off.
+                        return .failure(.unreadActiveEffect(slot: slot, name: model.name))
+                    }
                 } else {
                     // Values not read live (bypassed effect): mark unread and omit params; never query off effects.
                     unreadSlots.append(slot)
+                    bypassedUnreadSlots.append(slot)
                     entries.append((slot.rawValue, .object([
                         ("model", .string(model.name)),
                         ("id", .int(idInt)),
@@ -527,7 +555,9 @@ public enum PresetExporter {
                     return .failure(.undecodableEffect(slot: slot, rawId: unknownHex))
                 }
                 unreadSlots.append(slot)
-                if block.on {
+                if !block.on {
+                    bypassedUnreadSlots.append(slot)
+                } else {
                     warnings.append("Unknown newer-firmware effect (id \(idNum)) in \(slot.rawValue) is active (on) and its values could not be read.")
                 }
                 entries.append((slot.rawValue, .object([
