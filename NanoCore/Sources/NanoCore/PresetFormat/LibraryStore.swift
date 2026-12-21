@@ -464,11 +464,8 @@ public final class LibraryStore: @unchecked Sendable {
     private static let serialPattern: NSRegularExpression = {
         try! NSRegularExpression(pattern: "\\bNP[0-9]{2}[A-Z]{2}[0-9]{3,}\\b")
     }()
-    private static let validIDPattern: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "^p_[0-9a-f]{8}$")
-    }()
     private static let shortHexSuffixPattern: NSRegularExpression = {
-        try! NSRegularExpression(pattern: "-([0-9a-f]{8})\\.nano-preset\\.json$")
+        try! NSRegularExpression(pattern: "-([0-9a-f]{8})\\.nano-preset\\.json\\z")
     }()
 
     public let rootURL: URL
@@ -523,8 +520,11 @@ public final class LibraryStore: @unchecked Sendable {
     // MARK: - Public validators
 
     public static func isValidPresetID(_ id: String) -> Bool {
-        let range = NSRange(id.startIndex..<id.endIndex, in: id)
-        return validIDPattern.firstMatch(in: id, range: range) != nil
+        let bytes = Array(id.utf8)
+        guard bytes.count == 10, bytes[0] == 0x70, bytes[1] == 0x5F else { return false } // "p_"
+        return bytes[2...].allSatisfy { b in
+            (0x30...0x39).contains(b) || (0x61...0x66).contains(b) // '0'...'9' or 'a'...'f'
+        }
     }
 
     public static func isForbiddenCaptureExtension(_ fileName: String) -> Bool {

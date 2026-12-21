@@ -606,8 +606,18 @@ final class LibraryStoreTests: XCTestCase {
     func testStrictOpaqueIDRegex() throws {
         XCTAssertTrue(LibraryStore.isValidPresetID("p_0123abcd"))
         XCTAssertTrue(LibraryStore.isValidPresetID("p_9f2c1a7b"))
-        for bad in ["p_9F2C1A7B", "p_123456", "p_1234567890", "p_abcd_efg", "p_abcd-efg", "p_1234567g", "../etc/passwd"] {
-            XCTAssertFalse(LibraryStore.isValidPresetID(bad), "Should reject non-strict ID: \(bad)")
+        for bad in [
+            "p_9F2C1A7B",
+            "p_123456",
+            "p_1234567890",
+            "p_abcd_efg",
+            "p_abcd-efg",
+            "p_1234567g",
+            "p_0123abcd\n",
+            "\np_0123abcd",
+            "../etc/passwd",
+        ] {
+            XCTAssertFalse(LibraryStore.isValidPresetID(bad), "Should reject non-strict ID: \(bad.debugDescription)")
         }
     }
 
