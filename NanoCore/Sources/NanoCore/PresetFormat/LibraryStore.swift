@@ -38,6 +38,7 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
     case invalidPreset([PresetFormatFinding])
     case invalidMetadata(String)
     case entryNotFound(String)
+    case integrityMismatch(String)
     case alreadyExists(String)
     case unsupportedIndexVersion(Int)
     case ioError(String)
@@ -66,6 +67,8 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
             return "Invalid library metadata: \(reason)"
         case .entryNotFound(let id):
             return "Preset not found in library: \(id)"
+        case .integrityMismatch(let id):
+            return "The stored preset file failed integrity verification (sha256 mismatch) for \(id)."
         case .alreadyExists(let path):
             return "Refused to overwrite existing file: \(path)"
         case .unsupportedIndexVersion(let version):
@@ -725,6 +728,11 @@ public final class LibraryStore: @unchecked Sendable {
                 maxBytes: Self.maxPresetBytes,
                 displayPath: entry.file
             )
+            // Always re-verify sha256 integrity against index.json on getPreset (matching Electron get() parity).
+            let actualSha256 = Self.sha256Hex(data)
+            guard actualSha256 == entry.sha256 else {
+                throw LibraryStoreError.integrityMismatch(id)
+            }
             let checked = checker.check(data)
             guard checked.ok, checked.kind == .preset, let json = checked.data else {
                 if checked.kind != nil && checked.kind != .preset {

@@ -450,4 +450,134 @@ final class AgentPresetToolsTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Astra PR #53 review regressions (P1-1, P1-2, P1-3)
+
+    /// P1-1a: Live edits (amp, gate, capture) followed immediately by export_current_preset / save_preset_to_library
+    /// WITHOUT an intermediate state refresh must export the NEW live values, not stale cached StateDump fields.
+    func testLiveEditsExportAndSaveWithoutStateRefresh() async throws {
+        try await StoreRig.with { rig in
+            // Make live edits directly through MCP tools (without calling refreshState afterwards).
+            _ = try await rig.call("set_amp", ["gain": 7.5, "bass": 3.0, "mid": 6.5, "treble": 8.0, "volume_db": -4.5]).get()
+            _ = try await rig.call("set_gate", ["on": true, "reduction": 42]).get()
+            _ = try await rig.call("use_capture_slot", ["on": false]).get()
+
+            let exported = try await rig.call("export_current_preset", ["include_expression": false]).get()
+            let p = try XCTUnwrap(exported["preset"]?["preset"])
+            XCTAssertEqual(p["amp"]?["gain"]?["value"]?.numberValue ?? -1, 7.5, accuracy: 0.1)
+            XCTAssertEqual(p["amp"]?["bass"]?["value"]?.numberValue ?? -1, 3.0, accuracy: 0.1)
+            XCTAssertEqual(p["amp"]?["mid"]?["value"]?.numberValue ?? -1, 6.5, accuracy: 0.1)
+            XCTAssertEqual(p["amp"]?["treble"]?["value"]?.numberValue ?? -1, 8.0, accuracy: 0.1)
+            XCTAssertEqual(p["capture"]?["volume"]?["value"]?.numberValue ?? 99, -4.5, accuracy: 0.2)
+            XCTAssertEqual(p["capture"]?["on"], false)
+            XCTAssertEqual(p["gate"]?["on"], true)
+            XCTAssertEqual(p["gate"]?["reduction"]?["value"]?.intValue, 42)
+
+            let saved = try await rig.call("save_preset_to_library", ["from_current": true]).get()
+            let id = try XCTUnwrap(saved["id"]?.stringValue)
+            let fetched = try await rig.call("get_library_preset", ["library_id": .string(id)]).get()
+            let savedP = try XCTUnwrap(fetched["preset"]?["preset"])
+            XCTAssertEqual(savedP["amp"]?["gain"]?["value"]?.numberValue ?? -1, 7.5, accuracy: 0.1)
+            XCTAssertEqual(savedP["gate"]?["reduction"]?["value"]?.intValue, 42)
+            XCTAssertEqual(savedP["capture"]?["on"], false)
+        }
+    }
+
+    /// P1-1b: If the pedal switches presets during a failed/throwing readExpression await, export MUST revalidate
+    /// the pinned preset/connection and fail cleanly instead of exporting the wrong/stale preset.
+    func testExportRefusesWhenPresetSwitchesDuringFailedExpressionRead() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            // Hold and fail type-60 (readExpression) so the await suspends and then throws!
+            rig.gate.hold(60)
+            rig.gate.fail(60, 1)
+
+            let exportTask = Task {
+                await rig.store.buildCurrentPresetExportData(includeExpression: true)
+            }
+            try await rig.until("expression read reaches gate") { rig.gate.arrived(60) >= 1 }
+
+            // Switch to preset 5 while readExpression is in flight, then let type-60 fail.
+            // Note: the pedal's new state read queues behind the held type-60 write, so wait for
+            // the store to observe the footswitch load (`loads.loading`) before releasing the gate!
+            await rig.pedal.pressFootswitch(to: 5)
+            try await rig.until("store saw footswitch preset change") { rig.store.loads.loading }
+            rig.gate.open2()
+
+            let result = await exportTask.value
+            rig.gate.open()
+            if case .failure(let err) = result {
+                XCTAssertTrue(err.message.contains("changed") || err.message.contains("disconnected"), err.message)
+            } else {
+                XCTFail("Export must fail when preset switched during a failed readExpression await")
+            }
+        }
+    }
+
+    /// P1-2: Importing a preset with bypassed cab tone (which the pedal cannot report back while cab is off)
+    /// must NOT falsely report applied:true / verified:true over MCP.
+    func testImportPresetFlagsUnverifiedBypassedCabTone() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 10
+            let offData = try Data(contentsOf: Self.repoRoot.appending(path: "format/tests/valid/everything-off.json"))
+            let offJSON = try JSONValue.parse(offData)
+
+            let task = Task {
+                await rig.bridge.call("import_preset", args: ["preset": offJSON], client: "claude-code")
+            }
+            try await rig.until("import_preset dialog opens for everything-off") { rig.store.agentPrompt != nil }
+            rig.store.answerAgentPrompt(true)
+
+            let result = try await task.value.get()
+            XCTAssertEqual(result["applied"], false, "Must not report applied:true when bypassed cab tone is unverified: \(result)")
+            XCTAssertEqual(result["verified"], false, "Must not report verified:true when bypassed cab tone is unverified: \(result)")
+            XCTAssertEqual(result["partial"], true)
+            let diffs = result["diffs"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            XCTAssertTrue(diffs.contains { $0.lowercased().contains("bypassed cab tone") }, "Expected bypassed cab tone gap in diffs: \(diffs)")
+        }
+    }
+
+    /// P1-3: When a bypassed FX slot's parameter write fails during import, those failed requested parameter values
+    /// must NEVER be cached as known or exported on a subsequent export_current_preset.
+    func testFailedBypassedFXParamWriteNotCachedAsKnownOnReexport() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 10
+            // Build a preset whose ONLY effect is a bypassed Analog Delay in post2 with explicit Mix = 25%.
+            let blues = try formatExampleJSON("blues-club.nano-preset.json")
+            var onlyOffDelay = blues
+            if case .object(var root) = onlyOffDelay,
+               case .object(var preset) = root["preset"],
+               case .object(var effects) = preset["effects"] {
+                effects["pre1"] = .null
+                effects["pre2"] = .null
+                effects["post1"] = .null
+                effects["post3"] = .null
+                // post2 stays Analog Delay (id 6010, on: false, params with Mix = 25%)
+                preset["effects"] = .object(effects)
+                root["preset"] = .object(preset)
+                onlyOffDelay = .object(root)
+            }
+
+            let importTask = Task {
+                await rig.bridge.call("import_preset", args: ["preset": onlyOffDelay], client: "claude-code")
+            }
+            try await rig.until("import_preset dialog opens") { rig.store.agentPrompt != nil }
+            // Fail all type-99 FX parameter writes so post2's bypassed parameter writes fail while its model/off succeed.
+            rig.gate.fail(99, 50)
+            rig.store.answerAgentPrompt(true)
+
+            let imported = try await importTask.value.get()
+            rig.gate.open()
+            XCTAssertEqual(imported["applied"], false, "Must not report applied:true when bypassed FX param writes failed: \(imported)")
+            let failed = imported["failed"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            XCTAssertTrue(failed.contains { $0.contains("Post FX 2") }, "Expected Post FX 2 param failure: \(failed)")
+
+            // Immediately re-export: post2 must be marked unread:true with NO params (never exporting failed values as known!).
+            let reexported = try await rig.call("export_current_preset", ["include_expression": false]).get()
+            let post2 = try XCTUnwrap(reexported["preset"]?["preset"]?["effects"]?["post2"])
+            XCTAssertEqual(post2["on"], false)
+            XCTAssertEqual(post2["unread"], true, "Failed bypassed FX writes must re-export as unread:true, got: \(post2)")
+            XCTAssertNil(post2["params"], "Failed bypassed FX writes must NOT re-export failed param values as known: \(post2)")
+        }
+    }
 }

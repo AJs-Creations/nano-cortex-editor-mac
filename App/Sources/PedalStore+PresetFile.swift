@@ -170,11 +170,37 @@ extension PedalStore {
             return .failure(PresetExportError(message: "The preset changed or the pedal disconnected before export completed."))
         }
 
+        // Overlay live store edits onto the cached StateDump so unsynced live edits (amp, gate, capture)
+        // are exported accurately without requiring an intermediate state refresh.
+        var exportState = state ?? latestState
+        if let v = amp[.gain] { exportState.gain = v }
+        if let v = amp[.bass] { exportState.bass = v }
+        if let v = amp[.mid] { exportState.mid = v }
+        if let v = amp[.treble] { exportState.treble = v }
+        if let v = amp[.level] { exportState.level = v }
+        exportState.gateOn = gateOn
+        if gate != exportState.gate { exportState.gate = gate }
+        if abs(captureVolumeDb - Capture.rawToDb(exportState.captureVolumeRaw)) > 1e-6 {
+            exportState.captureVolumeRaw = Capture.dbToRaw(captureVolumeDb)
+        }
+        if !captureOn {
+            exportState.capturePosition = 0
+        } else if let slot = captureSlot, (1...25).contains(slot) {
+            let prevSlot = exportState.captureSlot
+            exportState.captureBank = ((slot - 1) / 5) + 1
+            exportState.capturePosition = ((slot - 1) % 5) + 1
+            if !captureName.isEmpty { exportState.captureName = captureName }
+            if prevSlot != slot { exportState.captureId = "" }
+        } else if captureFromLibrary {
+            exportState.capturePosition = 6
+            if !captureName.isEmpty { exportState.captureName = captureName }
+        }
+
         // Optionally fetch capture details for the active slot so Cortex Cloud IDs / authors are preserved
         // as references only (never binary capture data).
         var capCloudId: String? = nil
         var capAuthor: String? = nil
-        if latestState.captureOn, let capSlot = latestState.captureSlot {
+        if exportState.captureOn, let capSlot = exportState.captureSlot {
             if let details = await fetchCaptureInfo(slot: capSlot), details.ok {
                 capCloudId = details.cloudId
                 if !details.author.isEmpty { capAuthor = details.author }
@@ -185,7 +211,6 @@ extension PedalStore {
         }
 
         let name = currentExportPresetName()
-        let currentState = state ?? latestState
         let cabSnap = PresetExportSnapshot.CabSnapshot(
             on: cab.on,
             slot: cab.slot,
@@ -200,15 +225,17 @@ extension PedalStore {
         )
         let exp: ExpressionAssignments?
         if includeExpression {
-            if let freshExp = try? await activeSession.readExpression(index: currentState.presetIndex) {
-                guard session === activeSession, firstRead.number == conn, stillOn(sound) else {
-                    return .failure(PresetExportError(message: "The preset changed or the pedal disconnected before export completed."))
-                }
+            let freshExp = try? await activeSession.readExpression(index: exportState.presetIndex)
+            // Always revalidate pinned preset & connection after await — even when readExpression failed/threw!
+            guard session === activeSession, firstRead.number == conn, stillOn(sound) else {
+                return .failure(PresetExportError(message: "The preset changed or the pedal disconnected before export completed."))
+            }
+            if let freshExp {
                 expression = freshExp
-                expressionPreset = currentState.presetIndex
+                expressionPreset = exportState.presetIndex
                 exp = freshExp
             } else {
-                exp = (expressionPreset == currentState.presetIndex) ? expression : nil
+                exp = (expressionPreset == exportState.presetIndex) ? expression : nil
             }
         } else {
             exp = nil
@@ -217,10 +244,10 @@ extension PedalStore {
 
         let snapshot = PresetExportSnapshot(
             presetName: name,
-            state: currentState,
+            state: exportState,
             blocks: blocks,
             cab: cabSnap,
-            tempo: presetTempo ?? currentState.tempo,
+            tempo: presetTempo ?? exportState.tempo,
             expression: exp,
             library: lib,
             captureCloudId: capCloudId,
@@ -239,7 +266,7 @@ extension PedalStore {
                 data: output.data,
                 suggestedName: PresetFileName.suggested(for: name),
                 presetName: name,
-                presetNumber: currentState.presetIndex + 1,
+                presetNumber: exportState.presetIndex + 1,
                 warnings: output.warnings,
                 unreadSlots: output.unreadSlots
             ))
@@ -709,44 +736,64 @@ extension PedalStore {
             case .skipNewer:
                 break
             case .apply(let model, let on, let unread, let wireFloats, let uiValues):
+                var slotWriteOk = true
+                var modelWriteOk = true
+
                 // If target is OFF and currently ON, switch OFF first so no 137 read can ever fire for it.
                 if !on, blocks[slot]?.on == true {
-                    _ = await sendStep("\(slot.title) off") { await activeSession.setFX(slot, on: false, expectedGeneration: generation) }
+                    if !(await sendStep("\(slot.title) off") { await activeSession.setFX(slot, on: false, expectedGeneration: generation) }) {
+                        slotWriteOk = false
+                    }
                     guard await stillLocked() else { return makeAbort(slot.title, plan: plan) }
                 }
 
                 // Always select model when differing so we never assume an "Empty" or existing preset has the same model/defaults.
                 let modelChanged = blocks[slot]?.model?.id != model.id || blocks[slot]?.unknownId != nil
                 if modelChanged {
-                    _ = await sendStep("\(slot.title) model \(model.name)") { await activeSession.setFXModel(slot, model, expectedGeneration: generation) }
+                    modelWriteOk = await sendStep("\(slot.title) model \(model.name)") { await activeSession.setFXModel(slot, model, expectedGeneration: generation) }
+                    if !modelWriteOk { slotWriteOk = false }
                     try? await Task.sleep(for: settle)
                     guard await stillLocked() else { return makeAbort("\(slot.title) parameters", plan: plan) }
                 }
 
-                // Write every parameter in wire order (even when `on == false`!).
-                let sortedParams = model.params.sorted { $0.wireIndex < $1.wireIndex }
-                for p in sortedParams {
-                    guard await stillLocked() else { return makeAbort("\(slot.title) \(p.name)", plan: plan) }
-                    let norm: Float = p.wireIndex < wireFloats.count
-                        ? wireFloats[p.wireIndex]
-                        : FXParams.normalized(p.defaultValue, meta: p.meta)
-                    _ = await sendStep("\(slot.title) \(p.name)") {
-                        await activeSession.setFXParam(slot, index: p.wireIndex, normalized: norm, expectedGeneration: generation)
+                // Write every parameter in wire order (even when `on == false`!), unless selecting the model failed.
+                if modelWriteOk {
+                    let sortedParams = model.params.sorted { $0.wireIndex < $1.wireIndex }
+                    for p in sortedParams {
+                        guard await stillLocked() else { return makeAbort("\(slot.title) \(p.name)", plan: plan) }
+                        let norm: Float = p.wireIndex < wireFloats.count
+                            ? wireFloats[p.wireIndex]
+                            : FXParams.normalized(p.defaultValue, meta: p.meta)
+                        if !(await sendStep("\(slot.title) \(p.name)") {
+                            await activeSession.setFXParam(slot, index: p.wireIndex, normalized: norm, expectedGeneration: generation)
+                        }) {
+                            slotWriteOk = false
+                        }
                     }
+                } else if !model.params.isEmpty {
+                    let msg = "\(slot.title): skipped parameter writes for “\(model.name)” because selecting the effect model failed."
+                    warnings.append(msg)
+                    unapplied.append(msg)
                 }
 
-                // Apply final on/off state.
+                // Apply final on/off state (never enable a slot whose model change failed).
                 guard await stillLocked() else { return makeAbort("\(slot.title) on/off", plan: plan) }
-                _ = await sendStep("\(slot.title) \(on ? "on" : "off")") { await activeSession.setFX(slot, on: on, expectedGeneration: generation) }
+                if !modelWriteOk && on {
+                    let msg = "\(slot.title): did not switch on because selecting “\(model.name)” failed."
+                    warnings.append(msg)
+                    unapplied.append(msg)
+                } else if !(await sendStep("\(slot.title) \(on ? "on" : "off")") { await activeSession.setFX(slot, on: on, expectedGeneration: generation) }) {
+                    slotWriteOk = false
+                }
 
                 var b = Block(model: model, on: on, values: uiValues, unknownId: nil, preset: sound.preset)
-                // Only bypassed effects keep local written values as display/re-export memory (they cannot be read back);
-                // active effects stay unloaded until a fresh read-back reply confirms them in Step 9.
-                b.loaded = !on && !unread
+                // Only bypassed effects whose writes ALL succeeded keep local written values as display/re-export memory
+                // (they cannot be read back); failed writes or active effects stay unloaded so failed values are never exported as known.
+                b.loaded = !on && !unread && slotWriteOk
                 b.fromSaved = false
                 b.preset = sound.preset
                 blocks[slot] = b
-                if !on { appliedBypassedBlocks[slot] = b }
+                if !on && !unread && slotWriteOk { appliedBypassedBlocks[slot] = b }
             }
         }
 

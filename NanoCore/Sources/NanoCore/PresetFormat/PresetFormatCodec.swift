@@ -1273,6 +1273,8 @@ public enum PresetImportVerification {
             if abs(gotRaw - plan.gateReductionRaw) > 1 {
                 out.append(PresetImportMismatch(field: "Gate reduction", expected: "raw \(plan.gateReductionRaw)", actual: "raw \(gotRaw)"))
             }
+        } else {
+            addReadbackGap("Gate reduction could not be verified from the pedal read-back (expected raw \(plan.gateReductionRaw)).")
         }
 
         // Cab selection, mic/position, and tone
@@ -1280,6 +1282,23 @@ public enum PresetImportVerification {
         case .bypass:
             if st.cabOn {
                 out.append(PresetImportMismatch(field: "Cab", expected: "off", actual: "on (slot \(st.cabSlot))"))
+            } else if plan.applyCabTone {
+                if let c = actual.cab {
+                    let expLevel = Cab.levelNormalizedToDb(Double(plan.cabLevelNorm))
+                    let expHPF = Cab.normalizedToHighPass(Double(plan.cabHighPassNorm))
+                    let expLPF = Cab.normalizedToLowPass(Double(plan.cabLowPassNorm))
+                    if abs(c.levelDb - expLevel) > 0.25 {
+                        out.append(PresetImportMismatch(field: "Cab level", expected: String(format: "%.1f dB", expLevel), actual: String(format: "%.1f dB", c.levelDb)))
+                    }
+                    if abs(c.highPassHz - expHPF) > 2.0 {
+                        out.append(PresetImportMismatch(field: "Cab high pass", expected: "\(Int(expHPF.rounded())) Hz", actual: "\(Int(c.highPassHz.rounded())) Hz"))
+                    }
+                    if abs(c.lowPassHz - expLPF) > 25.0 {
+                        out.append(PresetImportMismatch(field: "Cab low pass", expected: "\(Int(expLPF.rounded())) Hz", actual: "\(Int(c.lowPassHz.rounded())) Hz"))
+                    }
+                } else {
+                    addReadbackGap("Bypassed cab tone (level, high pass, low pass) was sent, but the pedal does not report cab tone while the cab is off, so it could not be verified.")
+                }
             }
         case .selectSlot(let slot, let name, let mic, let position, let isFactory):
             if !st.cabOn || st.cabSlot != slot {

@@ -8,6 +8,7 @@
 // - Security guards: capture files, raw weight arrays, serial numbers, oversize,
 //   symlinks, dot-segments, non-regular files (FIFO), invalid preset IDs, backup rejection
 
+import CryptoKit
 import Foundation
 import XCTest
 @testable import NanoCore
@@ -236,6 +237,7 @@ final class LibraryStoreTests: XCTestCase {
 
         // Copy blues-club.nano-preset.json to the exact path referenced in Electron's plan §2.1 example
         let bluesData = try fixtureData("examples/blues-club.nano-preset.json")
+        let bluesSha = SHA256.hash(data: bluesData).map { String(format: "%02x", $0) }.joined()
         let destRel = "presets/blues-club-9f2c1a7b.nano-preset.json"
         try bluesData.write(to: tempRoot.appendingPathComponent(destRel))
 
@@ -247,7 +249,7 @@ final class LibraryStoreTests: XCTestCase {
           "entries": {
             "p_9f2c1a7b": {
               "file": "presets/blues-club-9f2c1a7b.nano-preset.json",
-              "sha256": "deadbeef",
+              "sha256": "\(bluesSha)",
               "mtimeMs": 1766289600000,
               "name": "Blues Club",
               "tags": ["blues", "edge", "live"],
@@ -295,6 +297,20 @@ final class LibraryStoreTests: XCTestCase {
         let record = try store.getPreset(id: "p_9f2c1a7b")
         XCTAssertEqual(record.rawData, bluesData)
         XCTAssertEqual(try store.searchPresets(.init(tag: "edge")).presets.map(\.id), ["p_9f2c1a7b"])
+    }
+
+    func testGetPresetDetectsChangedFileAfterIndex() throws {
+        let store = makeStore()
+        let bluesData = try fixtureData("examples/blues-club.nano-preset.json")
+        let handData = try fixtureData("examples/hand-written.nano-preset.json")
+        let saved = try store.savePreset(data: bluesData)
+
+        // Mutate the stored preset file on disk after indexing (still valid preset JSON, different sha256).
+        try handData.write(to: tempRoot.appendingPathComponent(saved.entry.file))
+
+        XCTAssertThrowsError(try store.getPreset(id: saved.id)) { error in
+            XCTAssertEqual(error as? LibraryStoreError, .integrityMismatch(saved.id))
+        }
     }
 
     // MARK: - Corrupt & missing index.json rebuild
