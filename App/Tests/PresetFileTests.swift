@@ -579,9 +579,10 @@ final class PresetFileTests: XCTestCase {
         }
     }
 
-    /// Round 3 P0-1: A write queued on the real `BluetoothTransport` serial queue that is cancelled
+    /// Round 3/4 P0-1 + P1: A write queued on the real `BluetoothTransport` serial queue that is cancelled
     /// before transmission MUST NOT invoke CoreBluetooth `writeValue` when the queue unblocks — both
-    /// on direct `transport.write` cancellation and end-to-end via `Session` receiving a type-29 preset switch.
+    /// on direct `transport.write` cancellation and end-to-end via `Session` receiving a type-29 preset switch
+    /// for actual type-99 (`setFXParam`) and type-136 (`setFXModel`) writes, through the shared `writeWaiters` FIFO path.
     func testBluetoothTransportCancelledQueuedWriteNeverTransmits() async throws {
         let bleQueue = DispatchQueue(label: "test.nano.ble.cancel")
         let holdQueue = DispatchSemaphore(value: 0)
@@ -591,14 +592,24 @@ final class PresetFileTests: XCTestCase {
             func append(_ d: Data) { lock.withLock { packets.append(d) } }
             func snapshot() -> [Data] { lock.withLock { packets } }
         }
-        let box = Box()
-
-        let transport = BluetoothTransport(testQueue: bleQueue) { data, pending in
-            box.append(data)
-            pending.finish(.success(()))
+        final class TransportRef: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value: BluetoothTransport?
+            var value: BluetoothTransport? {
+                get { lock.withLock { _value } }
+                set { lock.withLock { _value = newValue } }
+            }
         }
+        let box = Box()
+        let transportRef = TransportRef()
 
-        // Part A: Direct queued write cancelled before bleQueue runs the closure.
+        let transport = BluetoothTransport(testQueue: bleQueue) { data in
+            box.append(data)
+            transportRef.value?.deliverTestWriteAck()
+        }
+        transportRef.value = transport
+
+        // Part A: Direct queued type-99 write cancelled before bleQueue runs the closure.
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
             bleQueue.async {
                 entered.resume()
@@ -606,8 +617,8 @@ final class PresetFileTests: XCTestCase {
             }
         }
 
-        let green808 = try XCTUnwrap(Models.pre1.first { $0.name == "Green 808" })
-        let type99Frame = Writes.fxModel(.pre1, id: try XCTUnwrap(green808.id))
+        let type99Frame = Writes.fxParam(.pre1, index: 0, normalized: 0.75)
+        XCTAssertEqual(Frame.type(of: type99Frame), 99, "fxParam must produce message type 99")
 
         let writeTask = Task {
             try await transport.write(type99Frame)
@@ -632,29 +643,22 @@ final class PresetFileTests: XCTestCase {
 
         XCTAssertTrue(box.snapshot().isEmpty, "Cancelled queued BLE write must NEVER call writeValue after cancellation (sent \(box.snapshot().count) packet(s))")
 
-        // A non-cancelled subsequent write on the same transport must still transmit and succeed cleanly.
+        // A non-cancelled subsequent write on the same transport must still transmit and complete through shared FIFO.
         let normalFrame = Writes.amp(.gain, 120)
         try await transport.write(normalFrame)
         XCTAssertEqual(box.snapshot(), [Data(normalFrame)], "Subsequent uncancelled write must transmit cleanly")
 
-        // Part B: End-to-end Session + real BluetoothTransport queue — type-29 preset switch cancels held type-99 write.
+        // Part B: End-to-end Session + real BluetoothTransport queue — type-29 preset switch cancels held type-99
+        // (`setFXParam`) and queued type-136 (`setFXModel`) writes so ZERO packets transmit.
         let sessionQueue = DispatchQueue(label: "test.nano.ble.session")
         let sessionHold = DispatchSemaphore(value: 0)
         let sessionBox = Box()
         let demo = DemoState.demo()
-        final class TransportRef: @unchecked Sendable {
-            private let lock = NSLock()
-            private var _value: BluetoothTransport?
-            var value: BluetoothTransport? {
-                get { lock.withLock { _value } }
-                set { lock.withLock { _value = newValue } }
-            }
-        }
         let sessionTransportRef = TransportRef()
-        let sessionTransport = BluetoothTransport(testQueue: sessionQueue) { data, pending in
+        let sessionTransport = BluetoothTransport(testQueue: sessionQueue) { data in
             let bytes = [UInt8](data)
             sessionBox.append(data)
-            pending.finish(.success(()))
+            sessionTransportRef.value?.deliverTestWriteAck()
             if Frame.type(of: bytes) == 1 {
                 // Answer initial connect/metadata request so Session.connect() completes cleanly.
                 let chunks = Frame.chunks(body: StateEncoder.dump(demo, withLists: true), type: 2, pad: false)
@@ -668,7 +672,9 @@ final class PresetFileTests: XCTestCase {
         let session = Session(transport: sessionTransport)
         _ = try await session.connect()
         let gen = await session.currentPresetGeneration
-        let beforeType99Count = sessionBox.snapshot().count
+        let beforeCount = sessionBox.snapshot().count
+        let green808 = try XCTUnwrap(Models.pre1.first { $0.name == "Green 808" })
+        XCTAssertEqual(Frame.type(of: Writes.fxModel(.pre1, id: try XCTUnwrap(green808.id))), 136, "fxModel must produce message type 136")
 
         // Hold the real BluetoothTransport serial queue so the upcoming type-99 write sits queued before writeValue.
         await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
@@ -678,6 +684,9 @@ final class PresetFileTests: XCTestCase {
             }
         }
 
+        let paramTask = Task {
+            await session.setFXParam(.pre1, index: 0, normalized: 0.75, expectedGeneration: gen)
+        }
         let modelTask = Task {
             await session.setFXModel(.pre1, green808, expectedGeneration: gen)
         }
@@ -694,12 +703,119 @@ final class PresetFileTests: XCTestCase {
             sessionQueue.async { drained.resume() }
         }
 
-        let sent = await modelTask.value
-        XCTAssertFalse(sent, "Session preset-scoped type-99 write must return false when cancelled by preset switch")
-        let newPackets = sessionBox.snapshot().dropFirst(beforeType99Count)
-        let leaked99 = newPackets.filter { Frame.type(of: [UInt8]($0)) == 99 }
-        XCTAssertTrue(leaked99.isEmpty, "Real BluetoothTransport serial queue must NOT transmit cancelled type-99 write: \(leaked99.count) leaked")
+        let paramSent = await paramTask.value
+        let modelSent = await modelTask.value
+        XCTAssertFalse(paramSent, "Session preset-scoped type-99 write must return false when cancelled by preset switch")
+        XCTAssertFalse(modelSent, "Queued preset-scoped type-136 write must return false after preset switch")
+        let newPackets = Array(sessionBox.snapshot().dropFirst(beforeCount))
+        let sentTypes = newPackets.compactMap { Frame.type(of: [UInt8]($0)) }
+        XCTAssertFalse(sentTypes.contains(99), "Real BluetoothTransport serial queue must NOT transmit cancelled type-99 (setFXParam) write: \(sentTypes)")
+        XCTAssertFalse(sentTypes.contains(136), "Real BluetoothTransport serial queue must NOT transmit cancelled type-136 (setFXModel) write: \(sentTypes)")
+        // Only the session's type-30 preset-change ack (if any) may be transmitted after receiving type-29.
+        let unexpectedTypes = sentTypes.filter { $0 != 30 }
+        XCTAssertTrue(unexpectedTypes.isEmpty, "Unexpected writes transmitted after preset switch: \(unexpectedTypes)")
         await session.disconnect()
+    }
+
+    /// Round 4 P0 + P1:
+    /// 1. Cancellation MUST be atomically serialized with waiter registration + writeValue submission
+    ///    so `cancel()` cannot complete while submission is still starting/unsettled.
+    /// 2. Cancelling AFTER submission followed by two ordered callbacks through the shared `writeWaiters`
+    ///    FIFO path MUST absorb the first late callback for the cancelled write and only resolve the
+    ///    second write on the second callback (keeping FIFO order exact for subsequent writes too).
+    func testBluetoothTransportCancellationSerializedWithSubmission() async throws {
+        let bleQueue = DispatchQueue(label: "test.nano.ble.atomic.fifo")
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _submitCount = 0
+            private var _firstSubmitFinished = false
+            private var _secondCompleted = false
+            var submitCount: Int { lock.withLock { _submitCount } }
+            var firstSubmitFinished: Bool { lock.withLock { _firstSubmitFinished } }
+            var secondCompleted: Bool {
+                get { lock.withLock { _secondCompleted } }
+                set { lock.withLock { _secondCompleted = newValue } }
+            }
+            func beginSubmit() -> Int {
+                lock.withLock {
+                    _submitCount += 1
+                    return _submitCount
+                }
+            }
+            func markFirstSubmitFinished() {
+                lock.withLock { _firstSubmitFinished = true }
+            }
+        }
+        let state = State()
+        let firstEntered = AsyncSemaphore()
+        let secondEntered = AsyncSemaphore()
+
+        let transport = BluetoothTransport(testQueue: bleQueue) { _ in
+            let n = state.beginSubmit()
+            if n == 1 {
+                Task { await firstEntered.signal() }
+                Thread.sleep(forTimeInterval: 0.08)
+                state.markFirstSubmitFinished()
+            } else if n == 2 {
+                Task { await secondEntered.signal() }
+            }
+            // Intentionally do NOT auto-ack here: callbacks are delivered manually via deliverTestWriteAck()
+            // to exercise the exact shared `writeWaiters` FIFO path.
+        }
+
+        // Step 1: Start Write 1 (type 99) and cancel while submission is actively running inside the lock.
+        let write1 = Task {
+            try await transport.write(Writes.fxParam(.pre1, index: 0, normalized: 0.5))
+        }
+        await firstEntered.wait()
+        write1.cancel()
+        do {
+            try await write1.value
+            XCTFail("Write 1 cancelled after submission before ack must throw CancellationError")
+        } catch is CancellationError {
+            // Expected!
+        }
+        XCTAssertTrue(state.firstSubmitFinished, "Cancellation must not complete before in-progress waiter registration + writeValue submission finishes")
+
+        // Step 2: Submit Write 2 while Write 1's late didWriteValueFor callback has NOT yet arrived.
+        let write2 = Task {
+            try await transport.write(Writes.amp(.gain, 180))
+            state.secondCompleted = true
+        }
+        await secondEntered.wait()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertFalse(state.secondCompleted, "Write 2 must still be waiting before any ack arrives")
+
+        // Step 3: Deliver Ack #1 (the late callback for cancelled Write 1).
+        // Shared FIFO must absorb it on Write 1's entry and MUST NOT prematurely resolve Write 2!
+        transport.deliverTestWriteAck()
+        await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+            bleQueue.async { drained.resume() }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertFalse(state.secondCompleted, "First ack belongs to cancelled Write 1 and must NOT prematurely resolve Write 2")
+
+        // Step 4: Deliver Ack #2 (the callback for Write 2) — now Write 2 must resolve cleanly!
+        transport.deliverTestWriteAck()
+        try await write2.value
+        XCTAssertTrue(state.secondCompleted, "Second ack must resolve Write 2 cleanly through the shared FIFO")
+
+        // Step 5: Verify FIFO remains aligned for a 3rd write with an error callback.
+        let write3 = Task {
+            try await transport.write(Writes.amp(.bass, 90))
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        transport.deliverTestWriteAck(error: TransportError.notConnected)
+        do {
+            try await write3.value
+            XCTFail("Write 3 must receive the error delivered to its FIFO slot")
+        } catch let err as TransportError {
+            if case .notConnected = err {
+                // Expected!
+            } else {
+                XCTFail("Unexpected TransportError: \(err)")
+            }
+        }
     }
 
     /// Round 3 P1-3: Concurrent import calls (during slow file read OR during detached validation)

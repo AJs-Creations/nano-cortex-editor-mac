@@ -63,11 +63,21 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
             toResume?.resume(throwing: CancellationError())
         }
 
-        /// Checked on `queue` immediately before `writeValue`. Returns `false` if cancelled or already finished.
-        func shouldTransmit() -> Bool {
+        /// Atomically checks cancellation and runs `submit` while holding `lock`, so `cancel()`
+        /// cannot interleave between the cancellation check, waiter registration, and `writeValue`
+        /// submission — nor finish/resume the caller before submission settles.
+        /// Both `peripheral(_:didWriteValueFor:error:)` and `deliverTestWriteAck` run asynchronously
+        /// on `queue`, so `submit` never re-enters `finish()` synchronously on the same stack.
+        @discardableResult
+        func transmitIfNotCancelled(_ submit: () -> Void) -> Bool {
             lock.lock()
-            defer { lock.unlock() }
-            return !cancelled && finished == nil
+            guard !cancelled && finished == nil else {
+                lock.unlock()
+                return false
+            }
+            submit()
+            lock.unlock()
+            return true
         }
 
         func finish(_ result: Result<Void, Error>) {
@@ -88,7 +98,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     private let hub = NotificationHub()
     private let queue: DispatchQueue
     private var central: CBCentralManager?
-    private let testWriteSink: (@Sendable (Data, PendingWrite) -> Void)?
+    private let testWriteSink: (@Sendable (Data) -> Void)?
     private var peripheral: CBPeripheral?
     private var writeChar: CBCharacteristic?
     private var notifyChar: CBCharacteristic?
@@ -134,7 +144,8 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     }
 
     /// Test-only initializer using a caller-provided serial queue and write sink (never creates `CBCentralManager`).
-    init(testQueue: DispatchQueue, writeSink: @escaping @Sendable (Data, PendingWrite) -> Void) {
+    /// Submissions still go through the shared `writeWaiters` FIFO path and complete via `deliverTestWriteAck(error:)`.
+    init(testQueue: DispatchQueue, writeSink: @escaping @Sendable (Data) -> Void) {
         self.queue = testQueue
         self.testWriteSink = writeSink
         self.policy = LinkPolicy(memory: NullPedalMemory())
@@ -144,6 +155,22 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     /// Test helper to deliver an incoming notification packet through the real `NotificationHub`.
     func deliverTestNotification(_ bytes: [UInt8]) {
         hub.yield(bytes)
+    }
+
+    /// Test helper that delivers a `didWriteValueFor` acknowledgement on `queue` through the exact
+    /// shared FIFO `writeWaiters` path used by CoreBluetooth.
+    func deliverTestWriteAck(error: Error? = nil) {
+        queue.async {
+            self.handleWriteCallback(error: error)
+        }
+    }
+
+    /// Shared FIFO write-acknowledgement handler used by `peripheral(_:didWriteValueFor:error:)`
+    /// and `deliverTestWriteAck(error:)`. Always invoked on `queue`.
+    private func handleWriteCallback(error: Error?) {
+        guard !writeWaiters.isEmpty else { return }
+        let pending = writeWaiters.removeFirst()
+        if let error { pending.finish(.failure(error)) } else { pending.finish(.success(())) }
     }
 
     func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }
@@ -172,21 +199,23 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 guard pending.install(c) else { return }
                 queue.async {
-                    // Check cancellation on the BLE serial queue immediately before transmitting:
-                    // if the enclosing write task was cancelled while queued (e.g. preset change
-                    // or disconnect), never invoke CoreBluetooth writeValue.
-                    guard pending.shouldTransmit() else { return }
+                    let submit: (Data) -> Void
                     if let sink = self.testWriteSink {
-                        sink(Data(bytes), pending)
-                        return
+                        submit = sink
+                    } else {
+                        guard let p = self.peripheral, let ch = self.writeChar, p.state == .connected else {
+                            pending.finish(.failure(TransportError.notConnected))
+                            return
+                        }
+                        submit = { p.writeValue($0, for: ch, type: .withResponse) }
                     }
-                    guard let p = self.peripheral, let ch = self.writeChar, p.state == .connected else {
-                        pending.finish(.failure(TransportError.notConnected))
-                        return
+                    // Atomically serialize cancellation against waiter registration and submission
+                    // under `pending`'s lock so `cancel()` can never finish between checking
+                    // cancellation and handing the packet to CoreBluetooth (nor leave FIFO misaligned).
+                    pending.transmitIfNotCancelled {
+                        self.writeWaiters.append(pending)
+                        submit(Data(bytes))
                     }
-                    guard pending.shouldTransmit() else { return }
-                    self.writeWaiters.append(pending)
-                    p.writeValue(Data(bytes), for: ch, type: .withResponse)
                 }
             }
         } onCancel: {
@@ -435,9 +464,7 @@ extension BluetoothTransport: CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
-        guard !writeWaiters.isEmpty else { return }
-        let pending = writeWaiters.removeFirst()
-        if let error { pending.finish(.failure(error)) } else { pending.finish(.success(())) }
+        handleWriteCallback(error: error)
     }
 }
 
