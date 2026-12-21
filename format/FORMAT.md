@@ -121,9 +121,13 @@ left out) is for the modes `heelToe` and `stop`, `latch` for `switch`.
 
 - `presets`: one entry per preset, `{ "number", "status", "preset" }`. `preset` is exactly the object of a preset file,
   so one can be taken out. `status` is `ok`, `empty`, `partial` (something was not read) or `failed` (nothing was).
-- `ok` means nothing is left to a default: every parameter of every effect is there, the `expression` is there (empty
-  when nothing is assigned), and a factory cab that is on has its `mic` and `position`. An effect from newer firmware
-  needs its `params`, at least one, named as well as the editor can. Anything less is `partial`.
+- `ok` means nothing readable was missed: every parameter of every switched-on effect (and every read switched-off
+  effect) is there, the `expression` is there (empty when nothing is assigned), and a factory cab that is on has its
+  `mic` and `position`. A switched-off effect marked `"unread": true` still counts as `ok` (still recorded
+  transparently as `"unread": true`, because querying switched-off effects on the pedal is unsafe). An effect from
+  newer firmware that is on needs its `params`, at least one, named as well as the editor can. True read failures
+  (including a switched-on `"unread": true` effect, omitted parameters without `"unread": true`, missing `expression`,
+  or missing factory cab `mic`/`position`) stay `partial`.
 - `complete` is true only when all 64 are there as `ok` or `empty`.
 - `pedal`: the four footswitch places (preset numbers) and what was in the capture and cab slots, with the same
   references as in a preset.

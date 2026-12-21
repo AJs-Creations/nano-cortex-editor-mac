@@ -49,10 +49,11 @@ function startHelper(dir) {
 
 // ------------------------------------------------------------------ the fake editor
 
-function startEditor(dir, token, behave) {
+function startEditor(dir, token, behave, contractOverride) {
   const sock = path.join(dir, 'editor.sock');
   try { fs.unlinkSync(sock); } catch { /* none */ }
   const ed = { hellos: [], calls: [], conns: new Set() };
+  const expectContract = contractOverride !== undefined ? contractOverride : CONTRACT.contractVersion;
   ed.server = net.createServer((c) => {
     ed.conns.add(c);
     c.on('close', () => ed.conns.delete(c));
@@ -61,8 +62,9 @@ function startEditor(dir, token, behave) {
       if (!greeted) {
         ed.hellos.push(msg);
         if (msg.type !== 'hello' || msg.token !== token) { c.end(JSON.stringify({ type: 'hello', ok: false, error: 'bad token' }) + '\n'); return; }
+        if (msg.contract !== expectContract) { c.end(JSON.stringify({ type: 'hello', ok: false, error: CONTRACT.messages.contractMismatch }) + '\n'); return; }
         greeted = true;
-        c.write(JSON.stringify({ type: 'hello', ok: true, editor: { name: 'Fake editor', edition: 'test', version: '0', contract: CONTRACT.contractVersion } }) + '\n');
+        c.write(JSON.stringify({ type: 'hello', ok: true, editor: { name: 'Fake editor', edition: 'test', version: '0', contract: expectContract } }) + '\n');
         return;
       }
       ed.calls.push(msg);
@@ -120,6 +122,38 @@ function hasRef(node) {
   check('cloud tools are open-world', ['cloud_search', 'cloud_open', 'cloud_preview', 'cloud_send'].every((n) => ann[n] && ann[n].openWorldHint === true));
   const amp = listed.find((t) => t.name === 'set_amp');
   check('set_amp schema inlined from $defs', amp && amp.inputSchema.properties && amp.inputSchema.properties.gain && amp.inputSchema.properties.gain.maximum === 10, amp && amp.inputSchema);
+  check('contractVersion is 2 with all 37 tools (including 7 preset/library tools)',
+    CONTRACT.contractVersion === 2 && listed.length === 37
+    && ['export_current_preset', 'inspect_preset', 'import_preset', 'list_library_presets', 'get_library_preset', 'search_library_presets', 'save_preset_to_library'].every((n) => listed.some((t) => t.name === n)),
+    { contractVersion: CONTRACT.contractVersion, count: listed.length });
+  const getLib = listed.find((t) => t.name === 'get_library_preset');
+  const inspPreset = listed.find((t) => t.name === 'inspect_preset');
+  const impPreset = listed.find((t) => t.name === 'import_preset');
+  const saveLib = listed.find((t) => t.name === 'save_preset_to_library');
+  const libIdOk = (schema) => {
+    if (!schema || schema.type !== 'string' || schema.minLength !== 10 || schema.maxLength !== 10 || schema.pattern !== '^p_[0-9a-f]{8}$') return false;
+    const re = new RegExp(schema.pattern);
+    const accept = (s) => typeof s === 'string' && s.length >= schema.minLength && s.length <= schema.maxLength && re.test(s);
+    return accept('p_0123abcd')
+      && !accept('p_0123abcd\n')
+      && !accept(' p_0123abcd')
+      && !accept('p_0123ABCD')
+      && !accept('p_0123abc')
+      && !accept('p_0123abcde')
+      && !accept('../evil');
+  };
+  check('preset/library tool schemas inline strict libraryId (^p_[0-9a-f]{8}$, len 10, rejects trailing newline) and carry expected annotations',
+    libIdOk(getLib && getLib.inputSchema.properties && getLib.inputSchema.properties.library_id)
+    && libIdOk(inspPreset && inspPreset.inputSchema.properties && inspPreset.inputSchema.properties.library_id)
+    && libIdOk(impPreset && impPreset.inputSchema.properties && impPreset.inputSchema.properties.library_id)
+    && ann.export_current_preset && ann.export_current_preset.readOnlyHint === true && ann.export_current_preset.destructiveHint === false
+    && ann.inspect_preset && ann.inspect_preset.readOnlyHint === true && ann.inspect_preset.destructiveHint === false
+    && ann.list_library_presets && ann.list_library_presets.readOnlyHint === true && ann.list_library_presets.destructiveHint === false
+    && ann.get_library_preset && ann.get_library_preset.readOnlyHint === true && ann.get_library_preset.destructiveHint === false
+    && ann.search_library_presets && ann.search_library_presets.readOnlyHint === true && ann.search_library_presets.destructiveHint === false
+    && impPreset && ann.import_preset.destructiveHint === true && ann.import_preset.readOnlyHint === false
+    && saveLib && ann.save_preset_to_library.readOnlyHint === false && ann.save_preset_to_library.destructiveHint === false,
+    { getLib: getLib && getLib.inputSchema, imp: ann.import_preset, saveLib: ann.save_preset_to_library });
 
   // prompts
   r = await h.request('prompts/list', {});
@@ -187,6 +221,12 @@ function hasRef(node) {
   ed = await startEditor(dir, 'f'.repeat(64), () => {});
   r = await h.request('tools/call', { name: 'get_status', arguments: {} });
   check('a refused hello is isError with the editor\'s reason', r.result && r.result.isError === true && /bad token/.test(textOf(r)), r);
+  await closeEditor(ed);
+
+  // a contract version mismatch: the editor refuses with messages.contractMismatch
+  ed = await startEditor(dir, token, () => {}, CONTRACT.contractVersion - 1);
+  r = await h.request('tools/call', { name: 'get_status', arguments: {} });
+  check('a contract version mismatch is isError with messages.contractMismatch', r.result && r.result.isError === true && textOf(r) === CONTRACT.messages.contractMismatch, r);
   await closeEditor(ed);
 
   // a folder others can read is refused

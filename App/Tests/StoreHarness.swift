@@ -7,18 +7,23 @@ final class StoreRig {
     let store: PedalStore
     let pedal: FakePedal
     let bridge: AgentBridge
+    let library: LibraryStore
     let gate = WriteGate()
     private let log: URL
+    private let libraryDir: URL
 
     /// `firmware` "2.2.1": the tempo frames from before 2.3.
     init(firmware: String = "2.3.0") async throws {
         UserDefaults.standard.set(true, forKey: "ai.noActivate")   // of the test runner, not the app's
-        log = FileManager.default.temporaryDirectory.appending(path: "nano-store-\(UUID().uuidString)/activity.log")
+        let base = FileManager.default.temporaryDirectory.appending(path: "nano-store-\(UUID().uuidString)")
+        log = base.appending(path: "activity.log")
+        libraryDir = base.appending(path: "Nano Cortex Library", directoryHint: .isDirectory)
+        library = LibraryStore(rootURL: libraryDir)
         store = PedalStore(logFile: log)
         await store.connect(demo: true, firmware: firmware, demoReplyMs: 2)
         pedal = try XCTUnwrap(store.demoPedal)
         let contract = try XCTUnwrap(Bundle(for: StoreRig.self).url(forResource: "tools", withExtension: "json"))
-        bridge = AgentBridge(store: store, cloud: CloudController(offline: true), contract: try MCPContract(data: Data(contentsOf: contract)))
+        bridge = AgentBridge(store: store, cloud: CloudController(offline: true), contract: try MCPContract(data: Data(contentsOf: contract)), library: library)
         XCTAssertNotNil(store.state, "connected and read")
         await pedal.setModelOnPedal(.pre2, id: EditKind.overdrive.id!)   // an effect that is off (the demo has none)
         await pedal.mutate { $0.fxOn[.pre2] = false }

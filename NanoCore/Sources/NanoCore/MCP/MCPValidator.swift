@@ -28,16 +28,21 @@ public enum MCPValidator {
                 if let hi { return "\(field) must be at most \(format(hi))." }
             }
         case .string(let s):
-            let count = s.count
+            let count = s.unicodeScalars.count
             let lo = schema["minLength"]?.intValue, hi = schema["maxLength"]?.intValue
             if (lo.map { count < $0 } ?? false) || (hi.map { count > $0 } ?? false) {
                 if let lo, let hi { return "\(field) must be \(lo) to \(hi) characters long." }
                 if let lo { return "\(field) must be at least \(lo) characters long." }
                 if let hi { return "\(field) must be at most \(hi) characters long." }
             }
-            if let pattern = schema["pattern"]?.stringValue, s.range(of: pattern, options: .regularExpression) == nil {
-                return pattern.contains("{8}-") ? "\(field) must be a Cortex Cloud product id (a UUID such as 3f2b9c1e-…), as cloud_search returns it."
-                                                : "\(field) is not in the expected format."
+            if let pattern = schema["pattern"]?.stringValue, !matchesPattern(pattern, s) {
+                if pattern.contains("{8}-") {
+                    return "\(field) must be a Cortex Cloud product id (a UUID such as 3f2b9c1e-…), as cloud_search returns it."
+                }
+                if pattern == "^p_[0-9a-f]{8}$" {
+                    return "\(field) must be a local library preset id (such as p_0123abcd), as list_library_presets returns it."
+                }
+                return "\(field) is not in the expected format."
             }
         case .array(let items):
             if let max = schema["maxItems"]?.intValue, items.count > max { return "\(field) may have at most \(max) entries." }
@@ -65,6 +70,16 @@ public enum MCPValidator {
         default: break
         }
         return nil
+    }
+
+    /// Matches a JSON Schema regex strictly (`$` anchors to the true end of the string, never before a trailing `\n`).
+    private static func matchesPattern(_ pattern: String, _ str: String) -> Bool {
+        var anchored = pattern
+        if anchored.hasPrefix("^") { anchored = "\\A" + anchored.dropFirst() }
+        if anchored.hasSuffix("$") { anchored = String(anchored.dropLast()) + "\\z" }
+        guard let re = try? NSRegularExpression(pattern: anchored) else { return false }
+        let range = NSRange(str.startIndex..<str.endIndex, in: str)
+        return re.firstMatch(in: str, range: range) != nil
     }
 
     private static func join(_ path: String, _ key: String) -> String { path.isEmpty ? key : "\(path).\(key)" }

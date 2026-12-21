@@ -79,6 +79,9 @@ public struct PresetExportSnapshot: Sendable {
     public var captureAuthor: String?
     public var appVersion: String
     public var exportedAt: Date
+    public var includeRaw: Bool
+    public var metaAuthor: String?
+    public var metaDescription: String?
 
     public init(
         presetName: String,
@@ -91,7 +94,10 @@ public struct PresetExportSnapshot: Sendable {
         captureCloudId: String? = nil,
         captureAuthor: String? = nil,
         appVersion: String = "1.3.1",
-        exportedAt: Date = Date()
+        exportedAt: Date = Date(),
+        includeRaw: Bool = true,
+        metaAuthor: String? = nil,
+        metaDescription: String? = nil
     ) {
         self.presetName = presetName
         self.state = state
@@ -104,12 +110,20 @@ public struct PresetExportSnapshot: Sendable {
         self.captureAuthor = captureAuthor
         self.appVersion = appVersion
         self.exportedAt = exportedAt
+        self.includeRaw = includeRaw
+        self.metaAuthor = metaAuthor
+        self.metaDescription = metaDescription
     }
 }
 
 public enum PresetExportFailure: Error, Equatable, Sendable {
     case unreportedGate
     case unreadActiveCab
+    case unreadActiveEffect(slot: Slot, name: String)
+    case undecodableEffect(slot: Slot, rawId: String)
+    case missingCaptureReference
+    case missingCabReference
+    case invalidOutput(String)
 
     public var message: String {
         switch self {
@@ -117,6 +131,16 @@ public enum PresetExportFailure: Error, Equatable, Sendable {
             "Cannot export preset: the pedal did not report its gate reduction value."
         case .unreadActiveCab:
             "Cannot export preset: the pedal has not reported the active cab’s level and filter values yet."
+        case .unreadActiveEffect(let slot, let name):
+            "Cannot export preset: active effect “\(name)” (\(slot.rawValue)) is switched on, but its parameter values have not been read from the pedal yet."
+        case .undecodableEffect(let slot, let rawId):
+            "Cannot export preset: effect in \(slot.rawValue) has an undecodable effect id (“\(rawId)”)."
+        case .missingCaptureReference:
+            "Cannot export preset: the active capture’s name or hash is not known yet."
+        case .missingCabReference:
+            "Cannot export preset: the active cab / IR’s name is not known yet."
+        case .invalidOutput(let detail):
+            "Export self-check failed: \(detail)"
         }
     }
 }
@@ -125,13 +149,22 @@ public struct PresetExportOutput: Equatable, Sendable {
     public let json: String
     public let data: Data
     public let warnings: [String]
+    public let unreadSlots: [Slot]
+
+    public init(json: String, data: Data, warnings: [String], unreadSlots: [Slot] = []) {
+        self.json = json
+        self.data = data
+        self.warnings = warnings
+        self.unreadSlots = unreadSlots
+    }
 }
 
 public enum PresetExporter {
     /// Serializes a pedal snapshot to canonical pretty-printed `nano-preset` `1.0-draft.1` JSON
     /// along with any export notes (such as fractional gate raw rounding or unread bypassed cab tone).
-    /// Refuses lossy exports when required live values (gate reduction, or active cab tone) were not
-    /// reported by the pedal. Never includes pedal serial number, pedal name, or capture binary files.
+    /// Refuses lossy exports when required live values (gate reduction, active cab tone, unread active FX,
+    /// undecodable unknown FX id, or missing active capture/cab references) were not reported by the pedal.
+    /// Never includes pedal serial number, pedal name, or capture binary files.
     public static func export(_ snap: PresetExportSnapshot) -> Result<PresetExportOutput, PresetExportFailure> {
         if snap.state.gate.value == nil {
             return .failure(.unreportedGate)
@@ -139,10 +172,30 @@ public enum PresetExporter {
         if snap.cab.on && !snap.cab.toneKnown {
             return .failure(.unreadActiveCab)
         }
+        if snap.state.captureOn && snap.state.captureName.isEmpty && !isValidHash64(snap.state.captureId.lowercased()) {
+            return .failure(.missingCaptureReference)
+        }
+        if snap.cab.on && snap.cab.name.isEmpty {
+            return .failure(.missingCabReference)
+        }
         var warnings: [String] = []
-        let root = buildObject(snap, warnings: &warnings)
+        var unreadSlots: [Slot] = []
+        let effectsJSON: OrderedJSON
+        switch buildEffects(snap, warnings: &warnings, unreadSlots: &unreadSlots) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let fx):
+            effectsJSON = fx
+        }
+        let root = buildObject(snap, effects: effectsJSON, warnings: &warnings)
         let json = OrderedJSON.render(root) + "\n"
-        return .success(PresetExportOutput(json: json, data: Data(json.utf8), warnings: warnings))
+        let data = Data(json.utf8)
+        let checked = NanoPresetChecker.shared.check(data)
+        if !checked.ok {
+            let detail = checked.errors.map { ($0.path.isEmpty ? "" : "\($0.path): ") + $0.message }.joined(separator: " ")
+            return .failure(.invalidOutput(detail))
+        }
+        return .success(PresetExportOutput(json: json, data: data, warnings: warnings, unreadSlots: unreadSlots))
     }
 
     public static func exportJSON(_ snap: PresetExportSnapshot) throws -> String {
@@ -153,7 +206,7 @@ public enum PresetExporter {
         try export(snap).get().data
     }
 
-    private static func buildObject(_ snap: PresetExportSnapshot, warnings: inout [String]) -> OrderedJSON {
+    private static func buildObject(_ snap: PresetExportSnapshot, effects: OrderedJSON, warnings: inout [String]) -> OrderedJSON {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
         iso.timeZone = TimeZone(secondsFromGMT: 0)
@@ -175,21 +228,33 @@ public enum PresetExporter {
                 ("value", .number(tempoRounded)),
                 ("unit", .string("BPM")),
             ])),
-            ("gate", buildGate(snap.state, warnings: &warnings)),
-            ("amp", buildAmp(snap.state)),
+            ("gate", buildGate(snap.state, includeRaw: snap.includeRaw, warnings: &warnings)),
+            ("amp", buildAmp(snap.state, includeRaw: snap.includeRaw)),
             ("capture", buildCapture(snap)),
             ("cab", buildCab(snap, warnings: &warnings)),
-            ("effects", buildEffects(snap)),
+            ("effects", effects),
         ] + (snap.expression.map { [("expression", buildExpression($0))] } ?? []) + [
             ("incomplete", .array([.string("irPhase"), .string("usbMidiOut")])),
         ]
 
-        return .object([
+        var metaFields: [(String, OrderedJSON)] = []
+        if let author = snap.metaAuthor?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            metaFields.append(("author", .string(author)))
+        }
+        if let desc = snap.metaDescription?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+            metaFields.append(("description", .string(desc)))
+        }
+
+        var rootFields: [(String, OrderedJSON)] = [
             ("format", .string("nano-preset")),
             ("formatVersion", .string(NanoPresetChecker.version)),
             ("origin", origin),
             ("preset", .object(presetFields)),
-        ])
+        ]
+        if !metaFields.isEmpty {
+            rootFields.append(("meta", .object(metaFields)))
+        }
+        return .object(rootFields)
     }
 
     private static func sanitizedPresetName(_ name: String, index: Int) -> String {
@@ -204,7 +269,7 @@ public enum PresetExporter {
         return out.isEmpty ? "Preset \(index + 1)" : out
     }
 
-    private static func buildGate(_ st: StateDump, warnings: inout [String]) -> OrderedJSON {
+    private static func buildGate(_ st: StateDump, includeRaw: Bool, warnings: inout [String]) -> OrderedJSON {
         let reduction: OrderedJSON
         if let f = st.gate.value {
             let exactRaw = Double(f) * 255.0
@@ -213,12 +278,14 @@ public enum PresetExporter {
                 warnings.append("Gate reduction (raw \(String(format: "%.1f", exactRaw))) lies between two whole steps and was rounded to raw \(roundedRaw) in the exported file.")
             }
             if roundedRaw >= 108 && roundedRaw <= 208 {
-                reduction = .object([
+                var fields: [(String, OrderedJSON)] = [
                     ("value", .int(roundedRaw - 108)),
                     ("unit", .string("%")),
-                    ("raw", .int(roundedRaw)),
-                ])
+                ]
+                if includeRaw { fields.append(("raw", .int(roundedRaw))) }
+                reduction = .object(fields)
             } else {
+                // Out-of-range raw gate has no percentage value, so raw is always preserved.
                 reduction = .object([
                     ("value", .null),
                     ("raw", .int(roundedRaw)),
@@ -237,14 +304,13 @@ public enum PresetExporter {
         ])
     }
 
-    private static func buildAmp(_ st: StateDump) -> OrderedJSON {
+    private static func buildAmp(_ st: StateDump, includeRaw: Bool) -> OrderedJSON {
         func knob(_ raw: Int) -> OrderedJSON {
             let r = max(0, min(255, raw))
             let val = FXParams.roundToStep(Double(r) / 25.5, 0.1)
-            return .object([
-                ("value", .number(val)),
-                ("raw", .int(r)),
-            ])
+            var fields: [(String, OrderedJSON)] = [("value", .number(val))]
+            if includeRaw { fields.append(("raw", .int(r))) }
+            return .object(fields)
         }
         return .object([
             ("gain", knob(st.gain)),
@@ -304,6 +370,12 @@ public enum PresetExporter {
 
         let slotHint: Int? = st.captureSlot.flatMap { (1...25).contains($0) ? $0 : nil }
 
+        var volFields: [(String, OrderedJSON)] = [
+            ("value", .number(volDb)),
+            ("unit", .string("dB")),
+        ]
+        if snap.includeRaw { volFields.append(("raw", .int(rawVol))) }
+
         return .object([
             ("on", .bool(st.captureOn)),
             ("source", .string(source)),
@@ -313,11 +385,7 @@ public enum PresetExporter {
             ("author", author.map(OrderedJSON.string) ?? .null),
             ("slotHint", slotHint.map(OrderedJSON.int) ?? .null),
             ("fromLibrary", .bool(st.captureFromLibrary)),
-            ("volume", .object([
-                ("value", .number(volDb)),
-                ("unit", .string("dB")),
-                ("raw", .int(rawVol)),
-            ])),
+            ("volume", .object(volFields)),
         ])
     }
 
@@ -349,21 +417,26 @@ public enum PresetExporter {
             let levelNorm = sig9(Cab.levelDbToNormalized(c.levelDb))
             let hpfNorm = sig9(Cab.highPassToNormalized(c.highPassHz))
             let lpfNorm = sig9(Cab.lowPassToNormalized(c.lowPassHz))
-            levelObj = .object([
+            var levelFields: [(String, OrderedJSON)] = [
                 ("value", .number(FXParams.roundToStep(Cab.levelNormalizedToDb(levelNorm), 0.1))),
                 ("unit", .string("dB")),
-                ("raw", .number(levelNorm)),
-            ])
-            hpfObj = .object([
+            ]
+            var hpfFields: [(String, OrderedJSON)] = [
                 ("value", .number(Cab.normalizedToHighPass(hpfNorm))),
                 ("unit", .string("Hz")),
-                ("raw", .number(hpfNorm)),
-            ])
-            lpfObj = .object([
+            ]
+            var lpfFields: [(String, OrderedJSON)] = [
                 ("value", .number(Cab.normalizedToLowPass(lpfNorm))),
                 ("unit", .string("Hz")),
-                ("raw", .number(lpfNorm)),
-            ])
+            ]
+            if snap.includeRaw {
+                levelFields.append(("raw", .number(levelNorm)))
+                hpfFields.append(("raw", .number(hpfNorm)))
+                lpfFields.append(("raw", .number(lpfNorm)))
+            }
+            levelObj = .object(levelFields)
+            hpfObj = .object(hpfFields)
+            lpfObj = .object(lpfFields)
         } else {
             // Only reachable when cab is bypassed (`!c.on`); mark `x-toneUnread: true` (valid `x-` extension
             // per FORMAT.md) so reimporting never overwrites the pedal's stored cab tone with placeholder values.
@@ -391,7 +464,11 @@ public enum PresetExporter {
         ] + extraFields)
     }
 
-    private static func buildEffects(_ snap: PresetExportSnapshot) -> OrderedJSON {
+    private static func buildEffects(
+        _ snap: PresetExportSnapshot,
+        warnings: inout [String],
+        unreadSlots: inout [Slot]
+    ) -> Result<OrderedJSON, PresetExportFailure> {
         let presetIndex = snap.state.presetIndex
         var entries: [(String, OrderedJSON)] = []
         for slot in Slot.allCases {
@@ -401,7 +478,7 @@ public enum PresetExporter {
             }
             if let model = block.model, let idBytes = model.id, let (idNum, _) = Varint.read(idBytes, at: 0) {
                 let idInt = Int(idNum)
-                if block.valuesKnown(preset: presetIndex) {
+                if model.params.isEmpty || block.valuesKnown(preset: presetIndex) {
                     var paramEntries: [(String, OrderedJSON)] = []
                     for (i, p) in model.params.enumerated() {
                         let val = i < block.values.count ? block.values[i] : p.defaultValue
@@ -409,21 +486,19 @@ public enum PresetExporter {
                         switch p.meta {
                         case .options(let opts)?:
                             let idx = max(0, min(opts.count - 1, Int(val.rounded())))
-                            paramEntries.append((p.name, .object([
-                                ("value", .string(opts[idx])),
-                                ("raw", .number(raw)),
-                            ])))
+                            var fields: [(String, OrderedJSON)] = [("value", .string(opts[idx]))]
+                            if snap.includeRaw { fields.append(("raw", .number(raw))) }
+                            paramEntries.append((p.name, .object(fields)))
                         case .range(_, _, let step, let unit, _, _, _)?:
                             let rounded = FXParams.roundToStep(val, step > 0 ? step : 0.1)
                             var fields: [(String, OrderedJSON)] = [("value", .number(rounded))]
                             if !unit.isEmpty { fields.append(("unit", .string(unit))) }
-                            fields.append(("raw", .number(raw)))
+                            if snap.includeRaw { fields.append(("raw", .number(raw))) }
                             paramEntries.append((p.name, .object(fields)))
                         case nil:
-                            paramEntries.append((p.name, .object([
-                                ("value", .number(FXParams.roundToStep(val, 0.1))),
-                                ("raw", .number(raw)),
-                            ])))
+                            var fields: [(String, OrderedJSON)] = [("value", .number(FXParams.roundToStep(val, 0.1)))]
+                            if snap.includeRaw { fields.append(("raw", .number(raw))) }
+                            paramEntries.append((p.name, .object(fields)))
                         }
                     }
                     entries.append((slot.rawValue, .object([
@@ -432,19 +507,29 @@ public enum PresetExporter {
                         ("on", .bool(block.on)),
                         ("params", .object(paramEntries)),
                     ])))
+                } else if block.on {
+                    // Active effect without live-read values: refuse lossy export rather than fabricating defaults or mislabeling it off.
+                    return .failure(.unreadActiveEffect(slot: slot, name: model.name))
                 } else {
-                    // Values not read live (e.g. bypassed effect): mark unread and omit params.
+                    // Values not read live (bypassed effect): mark unread and omit params; never query off effects.
+                    unreadSlots.append(slot)
                     entries.append((slot.rawValue, .object([
                         ("model", .string(model.name)),
                         ("id", .int(idInt)),
-                        ("on", .bool(block.on)),
+                        ("on", .bool(false)),
                         ("unread", .bool(true)),
                     ])))
                 }
-            } else if let unknownHex = block.unknownId,
-                      let bytes = hexBytes(unknownHex),
+            } else if let unknownHex = block.unknownId {
+                guard let bytes = hexBytes(unknownHex),
                       let (idNum, _) = Varint.read(bytes, at: 0),
-                      idNum >= 1, idNum <= 2_147_483_647 {
+                      idNum >= 1, idNum <= 2_147_483_647 else {
+                    return .failure(.undecodableEffect(slot: slot, rawId: unknownHex))
+                }
+                unreadSlots.append(slot)
+                if block.on {
+                    warnings.append("Unknown newer-firmware effect (id \(idNum)) in \(slot.rawValue) is active (on) and its values could not be read.")
+                }
                 entries.append((slot.rawValue, .object([
                     ("model", .null),
                     ("id", .int(Int(idNum))),
@@ -455,7 +540,7 @@ public enum PresetExporter {
                 entries.append((slot.rawValue, .null))
             }
         }
-        return .object(entries)
+        return .success(.object(entries))
     }
 
     private static func buildExpression(_ exp: ExpressionAssignments) -> OrderedJSON {
@@ -628,6 +713,27 @@ public struct PresetImportEnvironment: Sendable {
     }
 }
 
+public struct PresetImportOptions: Equatable, Sendable {
+    public enum MissingReferencePolicy: String, Equatable, Sendable {
+        case keep
+        case bypass
+    }
+
+    public var missingCapture: MissingReferencePolicy
+    public var missingCab: MissingReferencePolicy
+    public var applyExpression: Bool
+
+    public init(
+        missingCapture: MissingReferencePolicy = .keep,
+        missingCab: MissingReferencePolicy = .keep,
+        applyExpression: Bool = true
+    ) {
+        self.missingCapture = missingCapture
+        self.missingCab = missingCab
+        self.applyExpression = applyExpression
+    }
+}
+
 public struct PresetImportPlan: Equatable, Sendable {
     public enum CaptureAction: Equatable, Sendable {
         case bypass
@@ -654,14 +760,19 @@ public struct PresetImportPlan: Equatable, Sendable {
     public var gateReductionRaw: Int
     public var ampRaw: [AmpKnob: Int]
     public var capture: CaptureAction
+    public var captureMatchedBy: String
+    public var missingCapturePolicy: PresetImportOptions.MissingReferencePolicy
     public var captureVolumeRaw: Int
     public var cab: CabAction
+    public var cabMicDiffers: Bool
+    public var missingCabPolicy: PresetImportOptions.MissingReferencePolicy
     public var applyCabTone: Bool
     public var cabLevelNorm: Float
     public var cabHighPassNorm: Float
     public var cabLowPassNorm: Float
     public var effects: [Slot: EffectAction]
     public var expression: ExpressionAssignments?
+    public var hasExpressionInPreset: Bool
     public var warnings: [String]
     public var unapplied: [String]
 }
@@ -675,9 +786,10 @@ public enum PresetImportPlanner {
     public static func plan(
         data: Data,
         environment env: PresetImportEnvironment,
+        options: PresetImportOptions = .init(),
         checker: NanoPresetChecker = .shared
     ) -> PresetImportPlanResult {
-        plan(checked: checker.check(data), environment: env, effects: checker.effects)
+        plan(checked: checker.check(data), environment: env, options: options, effects: checker.effects)
     }
 
     /// Builds an import plan from an already-validated `PresetFormatCheckResult`
@@ -685,6 +797,7 @@ public enum PresetImportPlanner {
     public static func plan(
         checked: PresetFormatCheckResult,
         environment env: PresetImportEnvironment,
+        options: PresetImportOptions = .init(),
         effects effectRegistry: PresetEffectTable = NanoPresetChecker.shared.effects
     ) -> PresetImportPlanResult {
         guard checked.ok else {
@@ -752,10 +865,22 @@ public enum PresetImportPlanner {
         }()
 
         // Capture reference resolution (hash first, then exact name; slotHint tie-breaker only, NEVER blind)
-        let captureAction = resolveCapture(p["capture"] ?? .null, env: env, warnings: &warnings, unapplied: &unapplied)
+        let (captureAction, captureMatchedBy) = resolveCapture(
+            p["capture"] ?? .null,
+            env: env,
+            missingPolicy: options.missingCapture,
+            warnings: &warnings,
+            unapplied: &unapplied
+        )
 
         // Cab reference resolution (exact name; slotHint tie-breaker only, NEVER blind; keeps mic + position)
-        let cabAction = resolveCab(p["cab"] ?? .null, env: env, warnings: &warnings, unapplied: &unapplied)
+        let (cabAction, cabMicDiffers) = resolveCab(
+            p["cab"] ?? .null,
+            env: env,
+            missingPolicy: options.missingCab,
+            warnings: &warnings,
+            unapplied: &unapplied
+        )
         let cabToneUnread = p["cab"]?["on"]?.boolValue == false && p["cab"]?["x-toneUnread"]?.boolValue == true
         let applyCabTone = !cabToneUnread
         if cabToneUnread {
@@ -838,8 +963,20 @@ public enum PresetImportPlanner {
             effects[slot] = .apply(model: model, on: on, unread: unread, wireFloats: wireFloats, uiValues: uiValues)
         }
 
-        // Expression (nil / omitted -> leave alone)
-        let expression = parseExpression(p["expression"])
+        // Expression (nil / omitted -> leave alone; or skipped when options.applyExpression is false)
+        let parsedExpression = parseExpression(p["expression"])
+        let hasExpressionInPreset = parsedExpression != nil
+        let expression: ExpressionAssignments?
+        if let parsedExpression {
+            if options.applyExpression {
+                expression = parsedExpression
+            } else {
+                expression = nil
+                unapplied.append("Expression assignments were not applied (apply_expression is off).")
+            }
+        } else {
+            expression = nil
+        }
 
         return .valid(PresetImportPlan(
             presetName: presetName,
@@ -849,14 +986,19 @@ public enum PresetImportPlanner {
             gateReductionRaw: gateReductionRaw,
             ampRaw: ampRaw,
             capture: captureAction,
+            captureMatchedBy: captureMatchedBy,
+            missingCapturePolicy: options.missingCapture,
             captureVolumeRaw: captureVolumeRaw,
             cab: cabAction,
+            cabMicDiffers: cabMicDiffers,
+            missingCabPolicy: options.missingCab,
             applyCabTone: applyCabTone,
             cabLevelNorm: cabLevelNorm,
             cabHighPassNorm: cabHighPassNorm,
             cabLowPassNorm: cabLowPassNorm,
             effects: effects,
             expression: expression,
+            hasExpressionInPreset: hasExpressionInPreset,
             warnings: warnings,
             unapplied: unapplied
         ))
@@ -865,10 +1007,11 @@ public enum PresetImportPlanner {
     private static func resolveCapture(
         _ cap: JSONValue,
         env: PresetImportEnvironment,
+        missingPolicy: PresetImportOptions.MissingReferencePolicy,
         warnings: inout [String],
         unapplied: inout [String]
-    ) -> PresetImportPlan.CaptureAction {
-        guard cap["on"]?.boolValue == true else { return .bypass }
+    ) -> (PresetImportPlan.CaptureAction, String) {
+        guard cap["on"]?.boolValue == true else { return (.bypass, "none") }
         let name = cap["name"]?.stringValue ?? ""
         let hash = cap["hash"]?.stringValue?.lowercased()
         let source = cap["source"]?.stringValue ?? "unknown"
@@ -902,28 +1045,30 @@ public enum PresetImportPlanner {
         }
 
         if !hashMatchedNames.isEmpty, let slot = pickSlot(matching: { hashMatchedNames.contains($0) }) {
-            return .selectSlot(slot: slot, name: env.captureSlotNames[slot - 1])
+            return (.selectSlot(slot: slot, name: env.captureSlotNames[slot - 1]), "hash")
         }
         if !name.isEmpty, let slot = pickSlot(matching: { $0 == name }) {
-            return .selectSlot(slot: slot, name: env.captureSlotNames[slot - 1])
+            return (.selectSlot(slot: slot, name: env.captureSlotNames[slot - 1]), "name")
         }
 
         let label = name.isEmpty ? (hash.map { String($0.prefix(12)) } ?? "unnamed capture") : "“\(name)”"
+        let actionTail = missingPolicy == .bypass ? "Capture was switched off." : "The current capture was kept."
         let detail = inLibrary
-            ? "Capture \(label) is in the pedal’s library but not loaded into any capture slot. The current capture was kept."
-            : "Capture \(label) is not on this pedal. The current capture was kept."
+            ? "Capture \(label) is in the pedal’s library but not loaded into any capture slot. \(actionTail)"
+            : "Capture \(label) is not on this pedal. \(actionTail)"
         warnings.append(detail)
         unapplied.append(detail)
-        return .missing(name: name, hash: hash, inLibrary: inLibrary, source: source)
+        return (.missing(name: name, hash: hash, inLibrary: inLibrary, source: source), "none")
     }
 
     private static func resolveCab(
         _ cab: JSONValue,
         env: PresetImportEnvironment,
+        missingPolicy: PresetImportOptions.MissingReferencePolicy,
         warnings: inout [String],
         unapplied: inout [String]
-    ) -> PresetImportPlan.CabAction {
-        guard cab["on"]?.boolValue == true else { return .bypass }
+    ) -> (PresetImportPlan.CabAction, Bool) {
+        guard cab["on"]?.boolValue == true else { return (.bypass, false) }
         let name = cab["name"]?.stringValue ?? ""
         let source = cab["source"]?.stringValue ?? "unknown"
         let slotHint = cab["slotHint"]?.intValue
@@ -950,22 +1095,31 @@ public enum PresetImportPlanner {
             (!slotName.isEmpty && slotName == name) ? (idx + 1) : nil
         }
         if let slot = (slotHint.flatMap { matches.contains($0) ? $0 : nil } ?? matches.first) {
-            return .selectSlot(
+            let micDiffers: Bool
+            if isFactory && (mic != nil || position != nil) {
+                let mDiff = mic != nil && env.currentCabMic != nil && mic != env.currentCabMic
+                let pDiff = position != nil && env.currentCabPosition != nil && position != env.currentCabPosition
+                micDiffers = mDiff || pDiff
+            } else {
+                micDiffers = false
+            }
+            return (.selectSlot(
                 slot: slot,
                 name: env.cabSlotNames[slot - 1],
                 mic: isFactory ? mic : nil,
                 position: isFactory ? position : nil,
                 isFactory: isFactory
-            )
+            ), micDiffers)
         }
 
         let label = name.isEmpty ? "unnamed cab" : "“\(name)”"
+        let actionTail = missingPolicy == .bypass ? "Cab / IR was switched off." : "The current cab was kept."
         let detail = inLibrary
-            ? "Cab/IR \(label) is in the pedal’s library but not loaded into any cab slot. The current cab was kept."
-            : "Cab/IR \(label) is not on this pedal. The current cab was kept."
+            ? "Cab/IR \(label) is in the pedal’s library but not loaded into any cab slot. \(actionTail)"
+            : "Cab/IR \(label) is not on this pedal. \(actionTail)"
         warnings.append(detail)
         unapplied.append(detail)
-        return .missing(name: name, inLibrary: inLibrary, source: source)
+        return (.missing(name: name, inLibrary: inLibrary, source: source), false)
     }
 
     private static func parseExpression(_ value: JSONValue?) -> ExpressionAssignments? {
@@ -1040,10 +1194,18 @@ public struct PresetImportReadback: Sendable {
 public struct PresetImportVerificationResult: Equatable, Sendable {
     public let mismatches: [PresetImportMismatch]
     public let unverified: [String]
+    /// True read-back verification gaps (excluding intentionally skipped shared cab-slot mic changes).
+    public let unverifiedReadbacks: [String]
     public let notes: [String]
-    public init(mismatches: [PresetImportMismatch], unverified: [String], notes: [String] = []) {
+    public init(
+        mismatches: [PresetImportMismatch],
+        unverified: [String],
+        unverifiedReadbacks: [String]? = nil,
+        notes: [String] = []
+    ) {
         self.mismatches = mismatches
         self.unverified = unverified
+        self.unverifiedReadbacks = unverifiedReadbacks ?? unverified
         self.notes = notes
     }
 }
@@ -1064,8 +1226,14 @@ public enum PresetImportVerification {
     ) -> PresetImportVerificationResult {
         var out: [PresetImportMismatch] = []
         var unverified: [String] = []
+        var unverifiedReadbacks: [String] = []
         var notes: [String] = []
         let st = actual.state
+
+        func addReadbackGap(_ msg: String) {
+            unverified.append(msg)
+            unverifiedReadbacks.append(msg)
+        }
 
         // Amp knobs (raw 0–255 exact)
         let actualAmp: [AmpKnob: Int] = [.gain: st.gain, .level: st.level, .bass: st.bass, .mid: st.mid, .treble: st.treble]
@@ -1091,7 +1259,9 @@ public enum PresetImportVerification {
                 out.append(PresetImportMismatch(field: "Capture", expected: "slot \(slot) (\(name))", actual: st.captureOn ? "slot \(st.captureSlot.map(String.init) ?? "library") (\(st.captureName))" : "off"))
             }
         case .missing:
-            break
+            if plan.missingCapturePolicy == .bypass && st.captureOn {
+                out.append(PresetImportMismatch(field: "Capture", expected: "off", actual: "on (slot \(st.captureSlot.map(String.init) ?? "library"))"))
+            }
         }
 
         // Gate
@@ -1103,6 +1273,8 @@ public enum PresetImportVerification {
             if abs(gotRaw - plan.gateReductionRaw) > 1 {
                 out.append(PresetImportMismatch(field: "Gate reduction", expected: "raw \(plan.gateReductionRaw)", actual: "raw \(gotRaw)"))
             }
+        } else {
+            addReadbackGap("Gate reduction could not be verified from the pedal read-back (expected raw \(plan.gateReductionRaw)).")
         }
 
         // Cab selection, mic/position, and tone
@@ -1110,6 +1282,23 @@ public enum PresetImportVerification {
         case .bypass:
             if st.cabOn {
                 out.append(PresetImportMismatch(field: "Cab", expected: "off", actual: "on (slot \(st.cabSlot))"))
+            } else if plan.applyCabTone {
+                if let c = actual.cab {
+                    let expLevel = Cab.levelNormalizedToDb(Double(plan.cabLevelNorm))
+                    let expHPF = Cab.normalizedToHighPass(Double(plan.cabHighPassNorm))
+                    let expLPF = Cab.normalizedToLowPass(Double(plan.cabLowPassNorm))
+                    if abs(c.levelDb - expLevel) > 0.25 {
+                        out.append(PresetImportMismatch(field: "Cab level", expected: String(format: "%.1f dB", expLevel), actual: String(format: "%.1f dB", c.levelDb)))
+                    }
+                    if abs(c.highPassHz - expHPF) > 2.0 {
+                        out.append(PresetImportMismatch(field: "Cab high pass", expected: "\(Int(expHPF.rounded())) Hz", actual: "\(Int(c.highPassHz.rounded())) Hz"))
+                    }
+                    if abs(c.lowPassHz - expLPF) > 25.0 {
+                        out.append(PresetImportMismatch(field: "Cab low pass", expected: "\(Int(expLPF.rounded())) Hz", actual: "\(Int(c.lowPassHz.rounded())) Hz"))
+                    }
+                } else {
+                    addReadbackGap("Bypassed cab tone (level, high pass, low pass) was sent, but the pedal does not report cab tone while the cab is off, so it could not be verified.")
+                }
             }
         case .selectSlot(let slot, let name, let mic, let position, let isFactory):
             if !st.cabOn || st.cabSlot != slot {
@@ -1119,10 +1308,10 @@ public enum PresetImportVerification {
                     let gotMic = actual.cab?.mic ?? st.cabMicAndPosition?.mic
                     let gotPos = actual.cab?.position ?? st.cabMicAndPosition?.position
                     if let mic, gotMic == nil {
-                        unverified.append("Cab slot \(slot) (“\(name)”): the pedal did not report its microphone, so “\(mic)” could not be confirmed.")
+                        addReadbackGap("Cab slot \(slot) (“\(name)”): the pedal did not report its microphone, so “\(mic)” could not be confirmed.")
                     }
                     if let position, gotPos == nil {
-                        unverified.append("Cab slot \(slot) (“\(name)”): the pedal did not report its mic position, so position \(position) could not be confirmed.")
+                        addReadbackGap("Cab slot \(slot) (“\(name)”): the pedal did not report its mic position, so position \(position) could not be confirmed.")
                     }
                     let micDiffers = mic != nil && gotMic != nil && mic != gotMic
                     let posDiffers = position != nil && gotPos != nil && position != gotPos
@@ -1153,11 +1342,13 @@ public enum PresetImportVerification {
                         out.append(PresetImportMismatch(field: "Cab low pass", expected: "\(Int(expLPF.rounded())) Hz", actual: "\(Int(c.lowPassHz.rounded())) Hz"))
                     }
                 } else {
-                    unverified.append("Cab/IR tone (level, filters, mic) could not be read back from the pedal to confirm.")
+                    addReadbackGap("Cab/IR tone (level, filters, mic) could not be read back from the pedal to confirm.")
                 }
             }
         case .missing:
-            break
+            if plan.missingCabPolicy == .bypass && st.cabOn {
+                out.append(PresetImportMismatch(field: "Cab", expected: "off", actual: "on (slot \(st.cabSlot))"))
+            }
         }
 
         // Tempo
@@ -1191,7 +1382,7 @@ public enum PresetImportVerification {
                     if let gotWire = actual.activeFXWireFloats[slot] {
                         for p in model.params where p.wireIndex < expWire.count {
                             guard p.wireIndex < gotWire.count else {
-                                unverified.append("\(slot.title) (“\(model.name)”) \(p.name): pedal returned a truncated parameter reply (\(gotWire.count) of \(model.params.count) values), so this parameter could not be confirmed.")
+                                addReadbackGap("\(slot.title) (“\(model.name)”) \(p.name): pedal returned a truncated parameter reply (\(gotWire.count) of \(model.params.count) values), so this parameter could not be confirmed.")
                                 continue
                             }
                             let diff = abs(expWire[p.wireIndex] - gotWire[p.wireIndex])
@@ -1202,7 +1393,7 @@ public enum PresetImportVerification {
                             }
                         }
                     } else {
-                        unverified.append("\(slot.title) (“\(model.name)”): parameters could not be read back from the pedal to confirm.")
+                        addReadbackGap("\(slot.title) (“\(model.name)”): parameters could not be read back from the pedal to confirm.")
                     }
                 }
             }
@@ -1215,11 +1406,16 @@ public enum PresetImportVerification {
                     out.append(PresetImportMismatch(field: "Expression assignments", expected: "\(exp.count) assignments", actual: "\(got.count) assignments"))
                 }
             } else {
-                unverified.append("Expression pedal assignments could not be read back from the pedal to confirm.")
+                addReadbackGap("Expression pedal assignments could not be read back from the pedal to confirm.")
             }
         }
 
-        return PresetImportVerificationResult(mismatches: out, unverified: unverified, notes: notes)
+        return PresetImportVerificationResult(
+            mismatches: out,
+            unverified: unverified,
+            unverifiedReadbacks: unverifiedReadbacks,
+            notes: notes
+        )
     }
 
     private static func formatParam(_ v: Double, _ meta: ParamMeta?) -> String {

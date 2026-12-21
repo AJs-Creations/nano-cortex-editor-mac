@@ -237,6 +237,33 @@ final class PresetFormatTests: XCTestCase {
             expression: nil
         )
         XCTAssertEqual(PresetExporter.export(unreportedGateSnap), .failure(.unreportedGate))
+
+        // 3. Active effect whose parameters were not read live -> refused
+        dump = StateDump.parse(StateEncoder.dump(demo, withLists: false))
+        let green808 = Models.pre1.first { $0.name == "Green 808" }!
+        let unreadActive = FXSlotState(model: green808, on: true, preset: dump.presetIndex)
+        XCTAssertFalse(unreadActive.valuesKnown(preset: dump.presetIndex))
+        let unreadActiveSnap = PresetExportSnapshot(
+            presetName: "Unread Active FX",
+            state: dump,
+            blocks: [.pre1: unreadActive],
+            cab: .init(on: true, slot: 1, fromLibrary: false, name: "412 V30", mic: "Dynamic 57", position: 3, levelDb: 0, highPassHz: 20, lowPassHz: 20000, toneKnown: true),
+            tempo: 120,
+            expression: nil
+        )
+        XCTAssertEqual(PresetExporter.export(unreadActiveSnap), .failure(.unreadActiveEffect(slot: .pre1, name: "Green 808")))
+
+        // 4. Undecodable unknown effect ID -> refused instead of silently turning into null
+        let undecodableFX = FXSlotState(model: nil, on: true, unknownId: "ZZZZ")
+        let undecodableSnap = PresetExportSnapshot(
+            presetName: "Bad Unknown FX",
+            state: dump,
+            blocks: [.post1: undecodableFX],
+            cab: .init(on: true, slot: 1, fromLibrary: false, name: "412 V30", mic: "Dynamic 57", position: 3, levelDb: 0, highPassHz: 20, lowPassHz: 20000, toneKnown: true),
+            tempo: 120,
+            expression: nil
+        )
+        XCTAssertEqual(PresetExporter.export(undecodableSnap), .failure(.undecodableEffect(slot: .post1, rawId: "ZZZZ")))
     }
 
     func testSessionPresetGenerationDropsWritesEvenAfterNewPresetStateArrives() async throws {
@@ -518,5 +545,49 @@ final class PresetFormatTests: XCTestCase {
         XCTAssertTrue(mismatches.contains { $0.field == "Amp gain" })
         XCTAssertTrue(mismatches.contains { $0.field == "Cab microphone" })
         XCTAssertTrue(mismatches.contains { $0.field == "Cab position" })
+    }
+
+    /// Astra P1-2: Omitted gate reduction and unverified bypassed cab tone must be flagged in `unverifiedReadbacks`
+    /// (and mismatched bypassed cab tone flagged in `mismatches`), never silently passing verification.
+    func testVerificationFlagsMissingGateReductionAndUnverifiedBypassedCabTone() throws {
+        let offData = try loadFormatFile("tests/valid/everything-off.json")
+        let demo = DemoState.demo()
+        let env = PresetImportEnvironment(captureSlotNames: demo.captureNames, cabSlotNames: demo.irNames, firmware: "2.3.0")
+        guard case .valid(let plan) = PresetImportPlanner.plan(data: offData, environment: env) else {
+            return XCTFail("everything-off should plan")
+        }
+        XCTAssertTrue(plan.applyCabTone)
+
+        var actualState = demo
+        actualState.amp = plan.ampRaw
+        actualState.captureSlot = 0
+        actualState.captureVolumeRaw = plan.captureVolumeRaw
+        actualState.cabSlot = 0
+        actualState.gateOn = plan.gateOn
+        actualState.fxOn = [.pre1: false, .pre2: false, .post1: false, .post2: false, .post3: false]
+        var dump = StateDump.parse(StateEncoder.dump(actualState, withLists: false))
+        dump.gate = GateReduction(value: nil) // omitted gate reduction in read-back
+
+        let res = PresetImportVerification.verify(
+            plan: plan,
+            actual: PresetImportReadback(state: dump, cab: nil, activeFXWireFloats: [:], tempo: plan.tempoBpm, expression: nil),
+            verifyCabMic: false
+        )
+        XCTAssertTrue(res.unverifiedReadbacks.contains { $0.lowercased().contains("gate reduction") },
+                      "Missing gate reduction must be flagged in unverifiedReadbacks: \(res.unverifiedReadbacks)")
+        XCTAssertTrue(res.unverifiedReadbacks.contains { $0.lowercased().contains("bypassed cab tone") },
+                      "Unverified bypassed cab tone must be flagged in unverifiedReadbacks: \(res.unverifiedReadbacks)")
+
+        // If bypassed cab tone IS reported back with wrong values, flag mismatches explicitly.
+        dump.gate = GateReduction(raw: plan.gateReductionRaw)
+        let wrongCab = CabSettings(libraryIndex: 0, name: "", mic: nil, position: nil, levelDb: -12.0, highPassHz: 20, lowPassHz: 20000)
+        let mismatchRes = PresetImportVerification.verify(
+            plan: plan,
+            actual: PresetImportReadback(state: dump, cab: wrongCab, activeFXWireFloats: [:], tempo: plan.tempoBpm, expression: nil),
+            verifyCabMic: false
+        )
+        XCTAssertTrue(mismatchRes.mismatches.contains { $0.field == "Cab level" }, "\(mismatchRes.mismatches)")
+        XCTAssertTrue(mismatchRes.mismatches.contains { $0.field == "Cab high pass" }, "\(mismatchRes.mismatches)")
+        XCTAssertTrue(mismatchRes.mismatches.contains { $0.field == "Cab low pass" }, "\(mismatchRes.mismatches)")
     }
 }
