@@ -690,7 +690,12 @@ final class PresetFileTests: XCTestCase {
         let modelTask = Task {
             await session.setFXModel(.pre1, green808, expectedGeneration: gen)
         }
-        try await Task.sleep(for: .milliseconds(30))
+        // Wait until Session has started pumping the first write onto the held BLE serial queue.
+        let deadline = Date().addingTimeInterval(2.0)
+        while !(await session.isBusy) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await Task.sleep(for: .milliseconds(20))
 
         // Device switches to preset 5 while type-99 is sitting in BluetoothTransport's serial queue.
         let switchPacket = Messages.presetChange(index: 5, footswitch: nil)
@@ -711,9 +716,11 @@ final class PresetFileTests: XCTestCase {
         let sentTypes = newPackets.compactMap { Frame.type(of: [UInt8]($0)) }
         XCTAssertFalse(sentTypes.contains(99), "Real BluetoothTransport serial queue must NOT transmit cancelled type-99 (setFXParam) write: \(sentTypes)")
         XCTAssertFalse(sentTypes.contains(136), "Real BluetoothTransport serial queue must NOT transmit cancelled type-136 (setFXModel) write: \(sentTypes)")
-        // Only the session's type-30 preset-change ack (if any) may be transmitted after receiving type-29.
-        let unexpectedTypes = sentTypes.filter { $0 != 30 }
-        XCTAssertTrue(unexpectedTypes.isEmpty, "Unexpected writes transmitted after preset switch: \(unexpectedTypes)")
+        // After receiving a device-side type-29 preset switch, Session legitimately enqueues only
+        // Messages.presetChangeAck (type 30) followed by Writes.stateRequest (type 1, via askForState()).
+        let allowedAfterSwitch = Set([Data(Messages.presetChangeAck), Data(Writes.stateRequest)])
+        let unexpectedPackets = newPackets.filter { !allowedAfterSwitch.contains($0) }
+        XCTAssertTrue(unexpectedPackets.isEmpty, "Unexpected writes transmitted after preset switch (types: \(unexpectedPackets.compactMap { Frame.type(of: [UInt8]($0)) }))")
         await session.disconnect()
     }
 
@@ -749,6 +756,7 @@ final class PresetFileTests: XCTestCase {
         let state = State()
         let firstEntered = AsyncSemaphore()
         let secondEntered = AsyncSemaphore()
+        let thirdEntered = AsyncSemaphore()
 
         let transport = BluetoothTransport(testQueue: bleQueue) { _ in
             let n = state.beginSubmit()
@@ -758,6 +766,8 @@ final class PresetFileTests: XCTestCase {
                 state.markFirstSubmitFinished()
             } else if n == 2 {
                 Task { await secondEntered.signal() }
+            } else if n == 3 {
+                Task { await thirdEntered.signal() }
             }
             // Intentionally do NOT auto-ack here: callbacks are delivered manually via deliverTestWriteAck()
             // to exercise the exact shared `writeWaiters` FIFO path.
@@ -804,7 +814,7 @@ final class PresetFileTests: XCTestCase {
         let write3 = Task {
             try await transport.write(Writes.amp(.bass, 90))
         }
-        try await Task.sleep(for: .milliseconds(20))
+        await thirdEntered.wait()
         transport.deliverTestWriteAck(error: TransportError.notConnected)
         do {
             try await write3.value
