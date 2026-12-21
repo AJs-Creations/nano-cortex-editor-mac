@@ -231,11 +231,19 @@ final class BackupTests: XCTestCase {
             hooks.ignoreMuteOutputWrite = true
             await rig.pedal.setHooks(hooks)
 
+            // Hold attempt 1 briefly so we can re-arm hold(67) BEFORE attempt 2 sends its post-write type-65!
+            rig.gate.forget()
+            rig.gate.hold(67)
             let task = Task { await s.runMutedBackup() }
-            // Wait until second type-67 write (retry attempt 2) arrives, then drop type-65 replies!
-            try await rig.until("attempt 2 type-67 write") { rig.gate.arrived(67) >= 2 }
+            try await rig.until("attempt 1 type-67 write") { rig.gate.arrived(67) >= 1 }
+            rig.gate.open(67)
+            // Wait until attempt 1's post-write type-65 starts (1 pre-backup + 1 attempt-1 = 2), then hold attempt 2's type-67!
+            try await rig.until("attempt 1 post-write type-65") { rig.gate.arrived(65) >= 2 }
+            rig.gate.hold(67)
+            try await rig.until("attempt 2 type-67 write held") { rig.gate.arrived(67) >= 2 }
             hooks.dropDeviceSettings = true
             await rig.pedal.setHooks(hooks)
+            rig.gate.open(67)
 
             let res = await task.value
             XCTAssertFalse(res.ok)
@@ -879,7 +887,6 @@ final class BackupTests: XCTestCase {
             dropHooks.dropStateReads = true
             await rig.pedal.setHooks(dropHooks)
             _ = try? await s.session?.requestState(timeout: 0.12)
-            _ = try? await s.session?.requestState(timeout: 0.12)
             await rig.pedal.setHooks(FakePedal.Hooks())
 
             s.monitor.written.removeAll()
@@ -980,6 +987,172 @@ final class BackupTests: XCTestCase {
             XCTAssertTrue(pedalMute, "Pedal MUST stay safely muted ON after cancelled OFF write!")
             let marker = try rig.library.interruptedBackup()
             XCTAssertNotNil(marker, "Recovery marker MUST be retained after cancelled OFF write!")
+        }
+    }
+
+    // MARK: - Astra Round-5 Regression Tests (P0 #1, P1 #2)
+
+    /// Round-5 P0 (1): Reverse-order twin of Round-4 P0 (1): with 1 outstanding state request, if the FRESH
+    /// changed-preset reply arrives FIRST and the DELAYED old origin reply arrives SECOND, `statesFromNow` MUST
+    /// fail closed (rejected, ZERO OFF write, pedal stays muted ON, recovery marker retained)!
+    func testR5_P0_1_ReverseOrderFreshChangedThenLateOriginReplyRejectedWithZeroOffWrite() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+            let staleOriginBody = await StateEncoder.dump(rig.pedal.state, withLists: false)
+
+            // Part A: Direct Mute OFF revalidation (`setAndConfirmMuteOutput` line 304) — fresh changed-preset reply FIRST,
+            // delayed stale origin reply SECOND!
+            await rig.pedal.mutate { $0.muteOutputs = true }
+            await s.readMonitoring()
+            try await rig.settled()
+
+            var dropHooks = FakePedal.Hooks()
+            dropHooks.dropStateReads = true
+            await rig.pedal.setHooks(dropHooks)
+            // Seed 1 timed-out earlier state request (`statesAsked.count == 1`). Keep `dropStateReads = true` so the test
+            // delivers BOTH replies in exact reverse order!
+            _ = try? await s.session?.requestState(timeout: 0.12)
+
+            await rig.pedal.pressFootswitch(to: 0, report: false)
+            let freshChangedBody = await StateEncoder.dump(rig.pedal.state, withLists: false)
+
+            let writesBeforeA = await rig.sent()
+            rig.gate.forget()
+            let offTask = Task {
+                await s.setAndConfirmMuteOutput(false, timeout: 2.0, retries: 1, expectedPresetForUnmute: 2, allowDirtyForUnmute: false)
+            }
+            try await rig.until("stateFromNow call 1 sent") { rig.gate.arrived(1) >= 1 }
+            // 1. Fresh changed-preset reply arrives FIRST!
+            await rig.pedal.notify(type: 2, body: freshChangedBody)
+            try await rig.until("stateFromNow call 2 sent") { rig.gate.arrived(1) >= 2 }
+            // 2. Delayed stale origin reply arrives SECOND!
+            await rig.pedal.notify(type: 2, body: staleOriginBody)
+
+            let resA = await offTask.value
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            XCTAssertFalse(resA.confirmed, "Reverse-order fresh-changed then delayed-origin replies MUST be rejected!")
+            let deliveredA = await rig.types(since: writesBeforeA)
+            XCTAssertFalse(deliveredA.contains(67), "ZERO type-67 OFF write allowed on reverse-order reply mismatch! Got: \(deliveredA)")
+            let muteA = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(muteA, "Pedal MUST remain safely muted ON!")
+
+            // Part B: Full backup flow (`preSwitchSafetyCheck`) — reverse-order replies reject with ZERO switches,
+            // ZERO OFF writes, and retained recovery marker!
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = false; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+            s.monitor.written.removeAll()
+            let staleOriginBodyB = await StateEncoder.dump(rig.pedal.state, withLists: false)
+
+            await rig.pedal.setHooks(dropHooks)
+            _ = try? await s.session?.requestState(timeout: 0.12)
+            await rig.pedal.setHooks(FakePedal.Hooks())
+
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let taskB = Task { await s.runMutedBackup() }
+            try await rig.until("mute ON hit gate") { rig.gate.arrived(67) >= 1 }
+            // Enable dropStateReads now (after readAll finished) so we control BOTH preSwitchSafetyCheck replies!
+            await rig.pedal.setHooks(dropHooks)
+            rig.gate.forget()
+            rig.gate.open(67)
+
+            try await rig.until("preSwitch call 1 sent") { rig.gate.arrived(1) >= 1 }
+            await rig.pedal.pressFootswitch(to: 0, report: false)
+            let freshChangedBodyB = await StateEncoder.dump(rig.pedal.state, withLists: false)
+            // 1. Fresh changed-preset reply arrives FIRST!
+            await rig.pedal.notify(type: 2, body: freshChangedBodyB)
+            try await rig.until("preSwitch call 2 sent") { rig.gate.arrived(1) >= 2 }
+            // 2. Delayed stale origin reply arrives SECOND!
+            await rig.pedal.notify(type: 2, body: staleOriginBodyB)
+
+            let resB = await taskB.value
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            XCTAssertFalse(resB.ok, "Reverse-order replies in preSwitchSafetyCheck MUST fail closed!")
+            XCTAssertFalse(resB.switchedAny)
+            let loadedB = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedB.isEmpty, "ZERO preset switches allowed! Got: \(loadedB)")
+            let offWritesB = s.monitor.written.filter { $0 == "outputs=0" }
+            XCTAssertTrue(offWritesB.isEmpty, "ZERO Mute OFF writes allowed! Got: \(s.monitor.written)")
+            let muteB = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(muteB, "Pedal MUST remain safely muted ON!")
+            let markerB = try rig.library.interruptedBackup()
+            XCTAssertNotNil(markerB, "Recovery marker MUST be retained!")
+        }
+    }
+
+    /// Round-5 P1 (2): A held automatic Mute OFF write cancelled by a reported footswitch that reloads the SAME preset
+    /// MUST propagate `TransportError.presetChanged` (even though `w.sent` was already true) and send ZERO second OFF attempt!
+    func testR5_P1_2_HeldAutomaticMuteOffCancelledBySamePresetFootswitchReloadSendsZeroRetry() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+            s.monitor.written.removeAll()
+
+            // Let Mute ON complete, then hold type 67 to catch the FIRST automatic Mute OFF write right before delivery!
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let task = Task { await s.runMutedBackup() }
+            try await rig.until("Mute ON hit gate") { rig.gate.arrived(67) >= 1 }
+            rig.gate.open(67)
+            try await rig.until("Mute ON confirmed on pedal") { await rig.pedal.state.muteOutputs == true }
+
+            rig.gate.forget()
+            rig.gate.hold(67)
+            try await rig.until("first automatic Mute OFF write held at gate") { rig.gate.arrived(67) >= 1 }
+            let writesBeforeOff = await rig.sent()
+
+            // Reported footswitch reloads the SAME preset (index 1 = Preset 2)!
+            await rig.pedal.pressFootswitch(to: 1, report: true)
+            try await rig.until("store saw same-preset footswitch reload") { s.loads.loading }
+            try? await Task.sleep(for: .milliseconds(30))
+            rig.gate.open(67)
+
+            let res = await task.value
+            XCTAssertFalse(res.ok, "Backup must fail closed when same-preset footswitch cancels held Mute OFF!")
+            XCTAssertFalse(res.muteRestored, "Mute must NOT be restored after held Mute OFF was cancelled!")
+            XCTAssertTrue(
+                s.log.contains(where: { $0.contains("cancelled before transmission: preset changed") }),
+                "Cancelled held write MUST throw TransportError.presetChanged instead of falling through to retry as notConnected! Log: \(s.log.suffix(8))"
+            )
+            XCTAssertFalse(
+                s.log.contains(where: { $0.contains("Backup Mute Guitar Output write failed:") }),
+                "Held write cancellation must NOT fall into generic retry catch! Log: \(s.log.suffix(8))"
+            )
+            let offAttempts = s.monitor.written.filter { $0 == "outputs=0" }
+            XCTAssertEqual(offAttempts.count, 1, "ZERO second OFF attempt allowed when held Mute OFF is cancelled by same-preset footswitch reload! Got: \(s.monitor.written)")
+            let deliveredAfterHold = await rig.types(since: writesBeforeOff)
+            XCTAssertFalse(deliveredAfterHold.contains(67), "ZERO type-67 OFF write may be delivered to pedal! Got: \(deliveredAfterHold)")
+            let pedalMute = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(pedalMute, "Pedal MUST remain safely muted ON!")
+            let marker = try rig.library.interruptedBackup()
+            XCTAssertNotNil(marker, "Recovery marker MUST be retained!")
+
+            // Direct Session primitive verification: held writeMonitoring cancelled by same-preset footswitch reload
+            // MUST throw TransportError.presetChanged (NOT TransportError.notConnected)!
+            if let id = res.backupId { try rig.library.clearInterruptedBackup(backupId: id, dismissed: true) }
+            try await rig.settled()
+            let session = try XCTUnwrap(s.session)
+            let gen = await session.currentPresetGeneration
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let directTask = Task {
+                try await session.writeMonitoring(.outputs, on: false, timeout: 2.0, expectedGeneration: gen)
+            }
+            try await rig.until("direct writeMonitoring held at gate") { rig.gate.arrived(67) >= 1 }
+            await rig.pedal.pressFootswitch(to: 1, report: true)
+            do {
+                _ = try await directTask.value
+                XCTFail("Expected TransportError.presetChanged when held writeMonitoring is cancelled by same-preset reload")
+            } catch TransportError.presetChanged {
+                // Expected!
+            } catch {
+                XCTFail("Expected TransportError.presetChanged, got: \(error)")
+            }
+            rig.gate.open(67)
         }
     }
 }

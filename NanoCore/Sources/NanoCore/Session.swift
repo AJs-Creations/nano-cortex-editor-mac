@@ -478,7 +478,11 @@ public actor Session {
             Task {
                 let sent = await self.send(bytes, key: nil, label: label, request: id, expectedGeneration: expectedGeneration)
                 let genChanged = expectedGeneration.map { $0 != self.presetGeneration } ?? false
-                if !sent { self.fail(waiter: id, type: type, with: TransportError.notConnected, unsent: (genChanged || (self.presetUnread && Self.isForThisPreset(bytes))) ? .presetChanged : .notSent(label)) }
+                if !sent {
+                    let err: TransportError = genChanged ? .presetChanged : .notConnected
+                    let unsentErr: TransportError = (genChanged || (self.presetUnread && Self.isForThisPreset(bytes))) ? .presetChanged : .notSent(label)
+                    self.fail(waiter: id, type: type, with: err, unsent: unsentErr)
+                }
             }
             Task {
                 try? await Task.sleep(for: .seconds(timeout))
@@ -649,18 +653,25 @@ public actor Session {
         }
     }
 
-    /// The state as it is after everything that went out before. Answers carry no number, so one question more than may still be
-    /// answered: the last answer is to one asked from here on.
-    public func stateFromNow(timeout: TimeInterval = 5) async throws -> StateDump {
+    /// Reads enough state replies to cover every outstanding state request plus one fresh request, returning ALL
+    /// observed replies in arrival order so callers that must fail closed on any disagreement never discard a
+    /// fresh changed-preset reply if a delayed earlier reply arrives out of order after it.
+    public func statesFromNow(timeout: TimeInterval = 5) async throws -> [StateDump] {
         let old = statesAsked.count + queue.filter { Frame.type(of: $0.bytes) == 1 }.count
         let end = Date() + timeout
-        var now = try await requestState(timeout: max(0.1, end.timeIntervalSinceNow))
+        var seen: [StateDump] = [try await requestState(timeout: max(0.1, end.timeIntervalSinceNow))]
         for _ in 0..<old {
             let remaining = end.timeIntervalSinceNow
             guard remaining > 0 else { throw TransportError.timeout("Current preset state request") }
-            now = try await requestState(timeout: remaining)
+            seen.append(try await requestState(timeout: remaining))
         }
-        return now
+        return seen
+    }
+
+    /// The state as it is after everything that went out before. Answers carry no number, so one question more than may still be
+    /// answered: the last answer is to one asked from here on.
+    public func stateFromNow(timeout: TimeInterval = 5) async throws -> StateDump {
+        try await statesFromNow(timeout: timeout).last!
     }
 
     public func selectPreset(index: Int) async throws -> StateDump {

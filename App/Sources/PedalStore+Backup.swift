@@ -302,7 +302,7 @@ extension PedalStore {
                     }
                     let genBefore = await activeSession.currentPresetGeneration
                     do {
-                        let fresh = try await activeSession.stateFromNow(timeout: timeout)
+                        let replies = try await activeSession.statesFromNow(timeout: timeout)
                         let genAfter = await activeSession.currentPresetGeneration
                         guard connected, session === activeSession, !loads.loading, genAfter == genBefore else {
                             return BackupMuteReadResult(
@@ -312,16 +312,18 @@ extension PedalStore {
                                 error: "Pedal state changed while verifying origin preset before restoring Mute OFF; kept Mute ON for safety."
                             )
                         }
-                        if fresh.presetIndex + 1 != expectedPreset {
-                            _ = await applyState(fresh, presetLoad: false, reload: false)
+                        // Round-5 P0 (1): Fail closed if ANY state reply observed during the statesFromNow window
+                        // disagrees on preset or dirty state (even if a delayed old origin reply arrives second!).
+                        if let mismatch = replies.first(where: { $0.presetIndex + 1 != expectedPreset }) {
+                            _ = await applyState(mismatch, presetLoad: false, reload: false)
                             return BackupMuteReadResult(
                                 ok: false,
                                 fresh: false,
                                 confirmed: false,
-                                error: "Active preset changed to Preset \(fresh.presetIndex + 1) (expected Preset \(expectedPreset)) before restoring Mute OFF; kept Mute ON for safety."
+                                error: "Active preset changed to Preset \(mismatch.presetIndex + 1) (expected Preset \(expectedPreset)) before restoring Mute OFF; kept Mute ON for safety."
                             )
                         }
-                        if !allowDirtyForUnmute && (fresh.dirty || dirtyForPrompt) {
+                        if !allowDirtyForUnmute && (replies.contains(where: \.dirty) || dirtyForPrompt) {
                             dirty = true
                             return BackupMuteReadResult(
                                 ok: false,
@@ -779,7 +781,7 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
         // so delayed type-2 replies from timed-out earlier requests cannot spoof the origin preset!
         let genBefore = await session.currentPresetGeneration
         do {
-            let fresh = try await session.stateFromNow(timeout: timeout)
+            let replies = try await session.statesFromNow(timeout: timeout)
             let genAfter = await session.currentPresetGeneration
             guard store.connected, store.session === session else {
                 return BackupPreSwitchCheckResult(ok: false, code: "disconnected", error: "Pedal disconnected before switching presets.")
@@ -791,17 +793,17 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                     error: "A preset change occurred on the pedal before switching presets. Nothing was switched."
                 )
             }
-            // Round-3 P0 (1): Apply fresh state whenever preset changed (Session.requestState returns type 2 directly
-            // without emitting .state), so store.state NEVER stays stale on the old origin preset!
-            if fresh.presetIndex + 1 != expectedOrigin {
-                _ = await store.applyState(fresh, presetLoad: false, reload: false)
+            // Round-3 & Round-5 P0 (1): Apply fresh state & fail closed if ANY reply observed during statesFromNow
+            // disagrees with expectedOrigin (even if a delayed old origin reply arrives out of order after it!).
+            if let mismatch = replies.first(where: { $0.presetIndex + 1 != expectedOrigin }) {
+                _ = await store.applyState(mismatch, presetLoad: false, reload: false)
                 return BackupPreSwitchCheckResult(
                     ok: false,
                     code: "origin_changed",
-                    error: "The active preset changed on the pedal (now Preset \(fresh.presetIndex + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
+                    error: "The active preset changed on the pedal (now Preset \(mismatch.presetIndex + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
                 )
             }
-            if fresh.dirty || store.dirtyForPrompt {
+            if replies.contains(where: \.dirty) || store.dirtyForPrompt {
                 store.dirty = true
                 return BackupPreSwitchCheckResult(
                     ok: false,
