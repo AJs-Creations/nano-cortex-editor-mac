@@ -42,6 +42,7 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
     case invalidManifest(String)
     case backupFinalized(String)
     case backupNotFound(String)
+    case unresolvedRecoveryMarker(String)
     case invalidMetadata(String)
     case entryNotFound(String)
     case integrityMismatch(String)
@@ -81,6 +82,8 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
             return "Backup folder “\(id)” is already finalized and cannot be overwritten."
         case .backupNotFound(let id):
             return "Backup not found: \(id)"
+        case .unresolvedRecoveryMarker(let id):
+            return "An unresolved backup recovery marker exists for “\(id)”; resolve or dismiss it first."
         case .invalidMetadata(let reason):
             return "Invalid library metadata: \(reason)"
         case .entryNotFound(let id):
@@ -535,6 +538,8 @@ public final class LibraryStore: @unchecked Sendable {
     private let lock = NSLock()
     private let clock: @Sendable () -> Date
     private let idHexGenerator: @Sendable () -> String
+    /// Test hook invoked immediately before `renameat` commits `manifest.json` during `saveBackup`.
+    var onBeforeBackupManifestRename: (@Sendable () throws -> Void)? = nil
 
     /// Default shared library folder:
     /// - macOS: `~/Documents/Nano Cortex Library/` (shared with Electron)
@@ -1003,6 +1008,10 @@ public final class LibraryStore: @unchecked Sendable {
 
                 var markerData: Data? = nil
                 if let marker = interruptedMarker {
+                    if let existingMarker = try readExistingInterruptedMarkerIfPresent(backupsFD: backupsFD),
+                       existingMarker.backupId != backupID {
+                        throw LibraryStoreError.unresolvedRecoveryMarker(existingMarker.backupId)
+                    }
                     var withID = marker
                     withID.backupId = backupID
                     guard let cleanMarker = BackupManifestValidator.sanitizeInterruptedMarker(withID, fallbackBackupID: backupID, now: now) else {
@@ -1090,8 +1099,9 @@ public final class LibraryStore: @unchecked Sendable {
                     backupWarnings = checked.warnings
                 }
 
-                // Determine authoritative on-disk SHA-256 if backup.nano-backup.json already exists and we are updating manifest only.
-                var existingBackupDiskSHA: String? = nil
+                // P1 (6a): On manifest-only updates (`backupData == nil`), VERIFY existing backup.nano-backup.json
+                // SHA-256 against `existingManifest.backupSha256` instead of blessing changed/tampered bytes!
+                var verifiedExistingDiskSHA: String? = nil
                 if validatedBackupBytes == nil {
                     var bst = stat()
                     if fstatat(backupDirFD, Self.backupFileName, &bst, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -1101,8 +1111,18 @@ public final class LibraryStore: @unchecked Sendable {
                             maxBytes: Self.maxBackupBytes,
                             displayPath: "\(Self.backupsDirectoryName)/\(backupId)/\(Self.backupFileName)"
                         )
-                        existingBackupDiskSHA = Self.sha256Hex(diskBytes)
-                    } else if errno != ENOENT {
+                        let diskSHA = Self.sha256Hex(diskBytes)
+                        guard let expectedSHA = existingManifest?.backupSha256,
+                              BackupManifestValidator.isValidSHA256(expectedSHA),
+                              diskSHA == expectedSHA else {
+                            throw LibraryStoreError.integrityMismatch(backupId)
+                        }
+                        verifiedExistingDiskSHA = diskSHA
+                    } else if errno == ENOENT {
+                        if existingManifest?.backupSha256 != nil {
+                            throw LibraryStoreError.integrityMismatch(backupId)
+                        }
+                    } else {
                         throw LibraryStoreError.ioError("Failed to inspect \(Self.backupFileName): \(Self.errnoMessage(errno))")
                     }
                 }
@@ -1112,8 +1132,7 @@ public final class LibraryStore: @unchecked Sendable {
                 if var incoming = manifest {
                     if let sha = computedSHA256 {
                         incoming.backupSha256 = sha
-                    } else if let diskSHA = existingBackupDiskSHA {
-                        // Keep manifest.backupSha256 strictly consistent with the existing backup file on disk.
+                    } else if let diskSHA = verifiedExistingDiskSHA {
                         incoming.backupSha256 = diskSHA
                     } else {
                         incoming.backupSha256 = nil
@@ -1139,11 +1158,23 @@ public final class LibraryStore: @unchecked Sendable {
                     manifestBytesToWrite = encoded
                 }
 
+                // P1 (5): Inspect existing interrupted-backup.json under .index.lock so a later run
+                // can NEVER clear or clobber an earlier backup's unresolved recovery marker!
+                let existingMarker = try readExistingInterruptedMarkerIfPresent(backupsFD: backupsFD)
                 var markerBytesToWrite: Data? = nil
+                var shouldClearMarker = false
                 switch interruptedMarker {
-                case .unchanged, .clear:
+                case .unchanged:
                     break
+                case .clear:
+                    if let existingMarker, existingMarker.backupId != backupId {
+                        throw LibraryStoreError.unresolvedRecoveryMarker(existingMarker.backupId)
+                    }
+                    shouldClearMarker = true
                 case .set(var m):
+                    if let existingMarker, existingMarker.backupId != backupId {
+                        throw LibraryStoreError.unresolvedRecoveryMarker(existingMarker.backupId)
+                    }
                     m.backupId = backupId
                     guard let clean = BackupManifestValidator.sanitizeInterruptedMarker(m, fallbackBackupID: backupId, now: now) else {
                         throw LibraryStoreError.invalidManifest("Invalid interrupted backup marker.")
@@ -1154,25 +1185,32 @@ public final class LibraryStore: @unchecked Sendable {
                 }
 
                 // Phase 2: Publish atomically ONLY after every payload has passed validation!
-                if let backupBytes = validatedBackupBytes {
-                    try writeAtomicRegularFile(dirFD: backupDirFD, name: Self.backupFileName, prefix: "backup", data: backupBytes)
+                // P1 (6b): When writing BOTH backup.nano-backup.json and manifest.json, stage+fsync BOTH temps
+                // first and hard-link rollback the previous backup file so a failed second rename can NEVER
+                // leave backup.nano-backup.json and manifest.json with mismatched hashes!
+                if let backupBytes = validatedBackupBytes, let manifestBytes = manifestBytesToWrite {
+                    try writePairedBackupAndManifestAtomically(
+                        dirFD: backupDirFD,
+                        backupData: backupBytes,
+                        manifestData: manifestBytes
+                    )
+                } else {
+                    if let backupBytes = validatedBackupBytes {
+                        try writeAtomicRegularFile(dirFD: backupDirFD, name: Self.backupFileName, prefix: "backup", data: backupBytes)
+                    }
+                    if let manifestBytes = manifestBytesToWrite {
+                        if let hook = onBeforeBackupManifestRename { try hook() }
+                        try writeAtomicRegularFile(dirFD: backupDirFD, name: Self.manifestFileName, prefix: "manifest", data: manifestBytes)
+                    }
                 }
-                if let manifestBytes = manifestBytesToWrite {
-                    try writeAtomicRegularFile(dirFD: backupDirFD, name: Self.manifestFileName, prefix: "manifest", data: manifestBytes)
-                }
-                switch interruptedMarker {
-                case .unchanged:
-                    break
-                case .clear:
+                if shouldClearMarker {
                     try unlinkConfinedRegularFileIfPresent(
                         dirFD: backupsFD,
                         name: Self.interruptedBackupFileName,
                         displayPath: "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
                     )
-                case .set:
-                    if let markerBytes = markerBytesToWrite {
-                        try writeAtomicRegularFile(dirFD: backupsFD, name: Self.interruptedBackupFileName, prefix: "interrupted", data: markerBytes)
-                    }
+                } else if let markerBytes = markerBytesToWrite {
+                    try writeAtomicRegularFile(dirFD: backupsFD, name: Self.interruptedBackupFileName, prefix: "interrupted", data: markerBytes)
                 }
 
                 return LibraryBackupSaveResult(
@@ -2092,6 +2130,100 @@ public final class LibraryStore: @unchecked Sendable {
         if renameat(dirFD, tmpName, dirFD, name) != 0 {
             unlinkat(dirFD, tmpName, 0)
             throw LibraryStoreError.ioError("Failed to replace \(name): \(Self.errnoMessage(errno))")
+        }
+    }
+
+    /// Reads `backups/interrupted-backup.json` if present and valid (rejects symlink/non-regular file).
+    private func readExistingInterruptedMarkerIfPresent(backupsFD: Int32) throws -> BackupInterruptedMarker? {
+        let display = "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
+        var st = stat()
+        if fstatat(backupsFD, Self.interruptedBackupFileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            let e = errno
+            if e == ENOENT { return nil }
+            throw LibraryStoreError.ioError("Failed to inspect \(display): \(Self.errnoMessage(e))")
+        }
+        try Self.ensureRegularStat(st, displayPath: display)
+        let (bytes, _) = try readConfinedRegularFile(
+            dirFD: backupsFD,
+            name: Self.interruptedBackupFileName,
+            maxBytes: Self.maxManifestBytes,
+            displayPath: display
+        )
+        guard let parsed = try? JSONValue.parse(bytes) else { return nil }
+        return BackupManifestValidator.sanitizeInterruptedMarker(from: parsed, now: clock())
+    }
+
+    /// Stages and fsyncs BOTH `backup.nano-backup.json` and `manifest.json` temp files before renaming either,
+    /// creating a hard-link rollback of any existing `backup.nano-backup.json`. If the second rename (`manifest.json`)
+    /// fails, rolls back `backup.nano-backup.json` so disk state and recorded SHA-256 remain strictly consistent!
+    private func writePairedBackupAndManifestAtomically(
+        dirFD: Int32,
+        backupData: Data,
+        manifestData: Data
+    ) throws {
+        var existingBackupStat = stat()
+        let hadPreviousBackup: Bool
+        if fstatat(dirFD, Self.backupFileName, &existingBackupStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            try Self.ensureRegularStat(existingBackupStat, displayPath: Self.backupFileName)
+            hadPreviousBackup = true
+        } else if errno == ENOENT {
+            hadPreviousBackup = false
+        } else {
+            throw LibraryStoreError.ioError("Failed to inspect \(Self.backupFileName): \(Self.errnoMessage(errno))")
+        }
+
+        var existingManifestStat = stat()
+        if fstatat(dirFD, Self.manifestFileName, &existingManifestStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            try Self.ensureRegularStat(existingManifestStat, displayPath: Self.manifestFileName)
+        } else if errno != ENOENT {
+            throw LibraryStoreError.ioError("Failed to inspect \(Self.manifestFileName): \(Self.errnoMessage(errno))")
+        }
+
+        // 1. Stage + fsync BOTH temp files BEFORE mutating either live file.
+        let (tmpBackup, _) = try writeTempFile(dirFD: dirFD, prefix: "backup", data: backupData)
+        var tmpBackupAlive = true
+        defer { if tmpBackupAlive { unlinkat(dirFD, tmpBackup, 0) } }
+
+        let (tmpManifest, _) = try writeTempFile(dirFD: dirFD, prefix: "manifest", data: manifestData)
+        var tmpManifestAlive = true
+        defer { if tmpManifestAlive { unlinkat(dirFD, tmpManifest, 0) } }
+
+        // 2. Snapshot previous backup file via same-directory hard link for instant rollback.
+        var rollbackName: String? = nil
+        if hadPreviousBackup {
+            let candidate = ".backup-rollback.\(Self.randomHex(byteCount: 6)).tmp"
+            if linkat(dirFD, Self.backupFileName, dirFD, candidate, 0) != 0 {
+                throw LibraryStoreError.ioError("Failed to snapshot previous \(Self.backupFileName) for rollback: \(Self.errnoMessage(errno))")
+            }
+            rollbackName = candidate
+        }
+        defer {
+            if let rb = rollbackName { unlinkat(dirFD, rb, 0) }
+        }
+
+        // 3. First rename: commit backup.nano-backup.json
+        if renameat(dirFD, tmpBackup, dirFD, Self.backupFileName) != 0 {
+            throw LibraryStoreError.ioError("Failed to replace \(Self.backupFileName): \(Self.errnoMessage(errno))")
+        }
+        tmpBackupAlive = false
+
+        // 4. Second rename: commit manifest.json (roll back backup.nano-backup.json on ANY failure!)
+        do {
+            if let hook = onBeforeBackupManifestRename { try hook() }
+            if renameat(dirFD, tmpManifest, dirFD, Self.manifestFileName) != 0 {
+                throw LibraryStoreError.ioError("Failed to replace \(Self.manifestFileName): \(Self.errnoMessage(errno))")
+            }
+            tmpManifestAlive = false
+        } catch {
+            // Roll back backup.nano-backup.json so on-disk bytes and manifest.backupSha256 NEVER diverge!
+            if let rb = rollbackName {
+                if renameat(dirFD, rb, dirFD, Self.backupFileName) == 0 {
+                    rollbackName = nil
+                }
+            } else {
+                _ = unlinkat(dirFD, Self.backupFileName, 0)
+            }
+            throw error
         }
     }
 

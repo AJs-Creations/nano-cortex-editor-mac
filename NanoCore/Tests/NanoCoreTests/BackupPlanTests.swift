@@ -384,6 +384,10 @@ final class BackupPlanTests: XCTestCase {
         }
         func isStillConnected() async -> Bool { connected }
         func isListStillValid(token: Int) async -> Bool { connected && token == 1 }
+        func isMuteConfirmedOn() async -> Bool { connected && (muteOutput || (freshMuteResult?.reportedRaw == 1)) }
+        func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
+            BackupPreSwitchCheckResult(ok: connected && currentPreset == expectedOrigin)
+        }
         func currentPresetNumber() async -> Int { currentPreset }
         func appVersion() async -> String? { "1.3.1" }
         func stopAudition() async -> Bool { true }
@@ -505,6 +509,7 @@ final class BackupPlanTests: XCTestCase {
         XCTAssertEqual(res.counts, BackupCounts(ok: 3, empty: 61, partial: 0, failed: 0))
         XCTAssertEqual(env.trace, [
             "read-list-and-library",
+            "mute:read-fresh",
             "mute:on",
             "settle:2",
             "switch:1",
@@ -661,5 +666,118 @@ final class BackupPlanTests: XCTestCase {
         XCTAssertEqual(marker.state, .interrupted)
         XCTAssertEqual(marker.originalMuteOutput, false)
         XCTAssertTrue(marker.muteWasForcedOn)
+    }
+
+    // MARK: - 4. Astra Review Regression Tests (P1 #4, #5, #6)
+
+    /// P1 (4): Stale cached OFF must NOT unmute an originally muted pedal — always read fresh mute first!
+    func testP1_4_StaleCachedOffDoesNotUnmuteOriginallyMutedPedal() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let env = MockEnv(store: store, usedPresets: [1, 2], originPreset: 2, initialMute: false) { _, name in
+            try self.samplePresetJSON(name: name)
+        }
+        // Cache says OFF (initialMute: false), but pedal hardware is ACTUALLY muted ON (fresh type 66 field 16 === 1)!
+        env.freshMuteResult = BackupMuteReadResult(
+            ok: true, fresh: true, confirmed: true, reportedRaw: 1, reportedBool: true
+        )
+
+        let res = await BackupRunner.run(env: env)
+        XCTAssertTrue(res.ok)
+        XCTAssertTrue(env.trace.contains("mute:read-fresh"), "Must perform fresh pre-backup mute read even when cached mute is OFF")
+        XCTAssertFalse(env.trace.contains("mute:off"), "Must NEVER unmute a pedal that was actually muted ON!")
+        XCTAssertEqual(res.originalMuteOutput, true)
+        XCTAssertFalse(res.muteWasForcedOn)
+    }
+
+    /// P1 (5): A later backup run MUST NOT clear or overwrite an earlier unresolved recovery marker!
+    func testP1_5_LaterRunDoesNotClearEarlierUnresolvedRecoveryMarker() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let backupData = try sampleValidBackupData()
+
+        let b1 = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_130))
+        let unresolved = BackupInterruptedMarker(
+            backupId: b1.backupId,
+            state: .muteUnrestored,
+            startedAt: "2026-12-21T10:15:30Z",
+            updatedAt: "2026-12-21T10:15:35Z",
+            originPreset: 2,
+            originalMuteOutput: false,
+            muteConfirmed: true,
+            muteWasForcedOn: true,
+            muteRestored: false,
+            reason: "Earlier run failed to restore Mute OFF"
+        )
+        _ = try store.saveBackup(backupId: b1.backupId, manifest: b1.manifest, interruptedMarker: .set(unresolved))
+
+        // A second backup folder B2 trying to clear or overwrite B1's unresolved recovery marker MUST NOT remove B1's marker!
+        let b2 = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_131))
+        var b2Manifest = b2.manifest
+        b2Manifest.state = .complete
+        b2Manifest.inProgress = false
+        b2Manifest.incomplete = false
+        _ = try? store.saveBackup(backupId: b2.backupId, backupData: backupData, manifest: b2Manifest, interruptedMarker: .clear)
+
+        let stillThere = try store.interruptedBackup()
+        XCTAssertEqual(stillThere?.backupId, b1.backupId, "B2 must NEVER clear B1's unresolved recovery marker!")
+        XCTAssertEqual(stillThere?.state, .muteUnrestored)
+    }
+
+    /// P1 (6a): Manifest-only update MUST verify existing backup JSON SHA-256 instead of blessing tampered bytes!
+    func testP1_6_ManifestOnlySaveRejectsTamperedBackupInsteadOfBlessingHash() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let backupData = try sampleValidBackupData()
+
+        let created = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_130))
+        let saved = try store.saveBackup(backupId: created.backupId, backupData: backupData)
+        let origSHA = try XCTUnwrap(saved.sha256)
+
+        // Tamper with backup.nano-backup.json on disk
+        let backupURL = dir.appendingPathComponent("backups/\(created.backupId)/backup.nano-backup.json")
+        var tampered = try Data(contentsOf: backupURL)
+        tampered.append(contentsOf: " \n".utf8)
+        try tampered.write(to: backupURL)
+
+        // Manifest-only save MUST throw integrityMismatch instead of recomputing and blessing the tampered hash!
+        var nextManifest = try XCTUnwrap(saved.manifest)
+        nextManifest.lastCompletedPreset = 2
+        XCTAssertThrowsError(try store.saveBackup(backupId: created.backupId, backupData: nil, manifest: nextManifest)) { err in
+            XCTAssertEqual(err as? LibraryStoreError, .integrityMismatch(created.backupId))
+        }
+
+        // Manifest on disk must STILL hold original SHA, not tampered SHA
+        let manifestData = try Data(contentsOf: dir.appendingPathComponent("backups/\(created.backupId)/manifest.json"))
+        let manifestJSON = try JSONValue.parse(manifestData)
+        XCTAssertEqual(manifestJSON["backupSha256"]?.stringValue, origSHA)
+    }
+
+    /// P1 (6b): If the second rename (manifest.json) fails after backup.nano-backup.json rename, rollback keeps files hash-consistent!
+    func testP1_6_FailedManifestRenameRollsBackBackupFileToStayHashConsistent() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let v1Data = try sampleValidBackupData(usedPresets: [1])
+        let v2Data = try sampleValidBackupData(usedPresets: [1, 2])
+
+        let created = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_130))
+        let savedV1 = try store.saveBackup(backupId: created.backupId, backupData: v1Data)
+        let shaV1 = try XCTUnwrap(savedV1.sha256)
+
+        // Fail right before manifest.json rename on v2 save!
+        store.onBeforeBackupManifestRename = {
+            throw LibraryStoreError.ioError("Simulated second rename failure")
+        }
+        XCTAssertThrowsError(try store.saveBackup(backupId: created.backupId, backupData: v2Data))
+        store.onBeforeBackupManifestRename = nil
+
+        // Backup on disk MUST still match manifest.json's shaV1 (no stale hash mismatch!)
+        let rec = try store.getBackup(backupId: created.backupId)
+        XCTAssertEqual(rec.manifest.backupSha256, shaV1)
+        XCTAssertEqual(rec.rawData, v1Data)
     }
 }

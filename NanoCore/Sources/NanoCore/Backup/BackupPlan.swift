@@ -73,6 +73,7 @@ public enum BackupPreflightCode: String, Equatable, Sendable {
     case listUnknown = "list_unknown"
     case dirty
     case muteUnreadable = "mute_unreadable"
+    case unresolvedRecovery = "unresolved_recovery"
 }
 
 // MARK: - Manifest & Recovery Marker Models (shared byte-compatible schema with Electron)
@@ -591,6 +592,7 @@ public struct BackupPreflightInput: Equatable, Sendable {
     public var muteOutput: Bool?
     public var originPreset: Int          // 1...64
     public var emptyPresets: Set<Int>     // 1-based preset numbers (1...64)
+    public var unresolvedRecoveryBackupId: String?
 
     public init(
         connected: Bool,
@@ -600,7 +602,8 @@ public struct BackupPreflightInput: Equatable, Sendable {
         dirty: Bool,
         muteOutput: Bool?,
         originPreset: Int,
-        emptyPresets: Set<Int>
+        emptyPresets: Set<Int>,
+        unresolvedRecoveryBackupId: String? = nil
     ) {
         self.connected = connected
         self.busyReason = busyReason
@@ -610,6 +613,7 @@ public struct BackupPreflightInput: Equatable, Sendable {
         self.muteOutput = muteOutput
         self.originPreset = originPreset
         self.emptyPresets = emptyPresets
+        self.unresolvedRecoveryBackupId = unresolvedRecoveryBackupId
     }
 }
 
@@ -770,6 +774,13 @@ public enum BackupPlan {
         }
         if let busy = input.busyReason, !busy.isEmpty {
             return BackupPreflightResult(ok: false, code: .busy, message: busy)
+        }
+        if let unresolvedId = input.unresolvedRecoveryBackupId, !unresolvedId.isEmpty {
+            return BackupPreflightResult(
+                ok: false,
+                code: .unresolvedRecovery,
+                message: "A previous backup (\(unresolvedId)) was interrupted and Mute Guitar Output may still be ON. Restore Mute Output or dismiss the recovery banner before starting a new backup."
+            )
         }
         guard input.listReady else {
             return BackupPreflightResult(
@@ -1043,6 +1054,8 @@ public struct BackupListAndLibraryResult: Sendable {
     public var pedal: BackupPedalData
     public var firmware: String?
     public var listToken: Int
+    public var freshDirty: Bool
+    public var freshCurrentPreset: Int?
 
     public init(
         ok: Bool,
@@ -1054,7 +1067,9 @@ public struct BackupListAndLibraryResult: Sendable {
         presetNames: [Int: String] = [:],
         pedal: BackupPedalData = BackupPedalData(),
         firmware: String? = nil,
-        listToken: Int = 0
+        listToken: Int = 0,
+        freshDirty: Bool = false,
+        freshCurrentPreset: Int? = nil
     ) {
         self.ok = ok
         self.error = error
@@ -1066,6 +1081,8 @@ public struct BackupListAndLibraryResult: Sendable {
         self.pedal = pedal
         self.firmware = firmware
         self.listToken = listToken
+        self.freshDirty = freshDirty
+        self.freshCurrentPreset = freshCurrentPreset
     }
 }
 
@@ -1150,10 +1167,26 @@ public struct BackupStorageSaveResult: Equatable, Sendable {
     }
 }
 
+public struct BackupPreSwitchCheckResult: Equatable, Sendable {
+    public var ok: Bool
+    public var code: String?
+    public var error: String?
+
+    public init(ok: Bool, code: String? = nil, error: String? = nil) {
+        self.ok = ok
+        self.code = code
+        self.error = error
+    }
+}
+
 public protocol BackupEnvironment: Sendable {
     func preflightInput() async -> BackupPreflightInput
     func isStillConnected() async -> Bool
     func isListStillValid(token: Int) async -> Bool
+    /// Live check that Mute Guitar Output is still confirmed ON (field 16 === 1) during preset scanning.
+    func isMuteConfirmedOn() async -> Bool
+    /// Fresh pre-switch guard verifying the pedal has no unsaved edits and is still on `expectedOrigin` before switching.
+    func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult
     func currentPresetNumber() async -> Int
     func appVersion() async -> String?
     func stopAudition() async -> Bool
@@ -1323,6 +1356,27 @@ public enum BackupRunner {
                 switchedAny: false
             )
         }
+        // P0 (3): Re-verify !dirty and pinned originPreset from the fresh readAll() state before muting or switching!
+        if listRes.freshDirty {
+            await onState(.failed)
+            return BackupRunResult(
+                ok: false,
+                phase: .failed,
+                code: "dirty",
+                error: "Unsaved edits appeared on the pedal before backup started. Save or discard edits first; nothing was switched.",
+                switchedAny: false
+            )
+        }
+        if let freshPreset = listRes.freshCurrentPreset, freshPreset != originPreset {
+            await onState(.failed)
+            return BackupRunResult(
+                ok: false,
+                phase: .failed,
+                code: "origin_changed",
+                error: "The active preset changed on the pedal (from Preset \(originPreset) to Preset \(freshPreset)) before backup started. Nothing was switched.",
+                switchedAny: false
+            )
+        }
 
         let listToken = listRes.listToken
         let firmware = listRes.firmware
@@ -1417,62 +1471,64 @@ public enum BackupRunner {
             )
         }
 
-        // 4. MUTE_OUTPUT — ALWAYS confirm fresh type-66 field 16 === 1 before switching a single preset!
-        // Never trust cached/optimistic ON or any nonzero value != 1.
+        // 4. MUTE_OUTPUT — ALWAYS perform a fresh pre-backup mute read (type 65 -> type 66 strictly after request)
+        // BEFORE locking `effectiveOriginalMute`! Never trust stale cached ON OR stale cached OFF, and reject nonzero != 1.
         await onState(.muteOutput)
         var muteConfirmed = false
         var muteWasForcedOn = false
         var effectiveOriginalMute = initialMuteOutput
+        var wroteRecoveryMarker = false
 
-        if effectiveOriginalMute {
-            await onProgress(BackupProgress(
-                phase: .muteOutput,
-                done: 0,
-                total: totalUsed,
-                message: "Confirming Mute Guitar Output is ON…",
-                muteStatus: "Mute Guitar Output: confirming ON…"
-            ))
-            let freshRead = await env.readFreshMuteOutput(timeout: timing.muteTimeoutSeconds, retries: 1)
-            if BackupPlan.isFreshExactMute(freshRead, wantOn: true) {
-                muteConfirmed = true
-                muteWasForcedOn = false
-            } else if BackupPlan.isFreshExactMute(freshRead, wantOn: false) {
-                // Cached ON was stale — pedal is actually OFF. Turn Mute ON and restore OFF afterward.
-                effectiveOriginalMute = false
-            } else {
-                let errMsg = freshRead.error
-                    ?? "Could not freshly confirm Mute Guitar Output ON (type 66 field 16 === 1) from the pedal. Nothing was switched."
-                let finishedAt = BackupManifestValidator.formatISO8601(now())
-                errors.append(BackupErrorEntry(preset: nil, message: errMsg))
-                _ = await safeSave(
+        await onProgress(BackupProgress(
+            phase: .muteOutput,
+            done: 0,
+            total: totalUsed,
+            message: "Checking live Mute Guitar Output state on the pedal…",
+            muteStatus: "Mute Guitar Output: checking live state…"
+        ))
+        let freshPreMute = await env.readFreshMuteOutput(timeout: timing.muteTimeoutSeconds, retries: 1)
+        if BackupPlan.isFreshExactMute(freshPreMute, wantOn: true) {
+            // Pedal is genuinely muted ON right now — keep it ON and NEVER unmute it afterward!
+            effectiveOriginalMute = true
+            muteConfirmed = true
+            muteWasForcedOn = false
+        } else if BackupPlan.isFreshExactMute(freshPreMute, wantOn: false) {
+            // Pedal is genuinely OFF right now — proceed to turn Mute ON and restore OFF afterward.
+            effectiveOriginalMute = false
+        } else {
+            let errMsg = freshPreMute.error
+                ?? "Could not freshly read Mute Guitar Output (type 66 field 16 === 0 or 1) from the pedal. Nothing was switched."
+            let finishedAt = BackupManifestValidator.formatISO8601(now())
+            errors.append(BackupErrorEntry(preset: nil, message: errMsg))
+            _ = await safeSave(
+                backupId: backupId,
+                manifest: buildManifest(
                     backupId: backupId,
-                    manifest: buildManifest(
-                        backupId: backupId,
-                        state: .failed,
-                        inProgress: false,
-                        interrupted: false,
-                        incomplete: true,
-                        finishedAt: finishedAt,
-                        originalMute: effectiveOriginalMute,
-                        muteConfirmed: false,
-                        muteWasForcedOn: false,
-                        muteRestored: true
-                    ),
-                    marker: .clear
-                )
-                await onState(.failed)
-                return BackupRunResult(
-                    ok: false,
-                    phase: .failed,
-                    code: "mute_unconfirmed",
-                    error: errMsg,
-                    backupId: backupId,
-                    errors: errors,
-                    originPreset: originPreset,
-                    originalMuteOutput: effectiveOriginalMute,
-                    switchedAny: false
-                )
-            }
+                    state: .failed,
+                    inProgress: false,
+                    interrupted: false,
+                    incomplete: true,
+                    finishedAt: finishedAt,
+                    originalMute: effectiveOriginalMute,
+                    muteConfirmed: false,
+                    muteWasForcedOn: false,
+                    muteRestored: true
+                ),
+                // Never clear any earlier unresolved recovery marker on disk!
+                marker: .unchanged
+            )
+            await onState(.failed)
+            return BackupRunResult(
+                ok: false,
+                phase: .failed,
+                code: "mute_unconfirmed",
+                error: errMsg,
+                backupId: backupId,
+                errors: errors,
+                originPreset: originPreset,
+                originalMuteOutput: nil,
+                switchedAny: false
+            )
         }
 
         if !muteConfirmed {
@@ -1517,6 +1573,7 @@ public enum BackupRunner {
                     switchedAny: false
                 )
             }
+            wroteRecoveryMarker = true
 
             let muteRes = await env.setAndConfirmMuteOutput(true, timeout: timing.muteTimeoutSeconds, retries: 1)
             let muteOnConfirmed = muteRes.confirmed && BackupPlan.isFreshExactMute(muteRes, wantOn: true)
@@ -1621,9 +1678,13 @@ public enum BackupRunner {
                     effectiveOriginalMute: effectiveOriginalMute,
                     muteConfirmed: muteConfirmed,
                     muteWasForcedOn: muteWasForcedOn,
+                    wroteRecoveryMarker: wroteRecoveryMarker,
                     switchedAny: false,
                     cancelled: false,
                     disconnected: false,
+                    muteLostDuringScan: false,
+                    preSwitchAbortCode: nil,
+                    preSwitchAbortError: nil,
                     interruptReason: "",
                     storageFailureError: errText,
                     lastCompletedPreset: nil,
@@ -1652,6 +1713,9 @@ public enum BackupRunner {
         var switchedAny = false
         var cancelled = false
         var disconnected = false
+        var muteLostDuringScan = false
+        var preSwitchAbortCode: String? = nil
+        var preSwitchAbortError: String? = nil
         var interruptReason = ""
         var storageFailureError = ""
         var lastCompletedPreset: Int? = nil
@@ -1672,6 +1736,13 @@ public enum BackupRunner {
                 interruptReason = "The preset list changed on the pedal during backup."
                 break
             }
+            // P0 (1): Never continue switching presets if Mute Guitar Output left confirmed ON!
+            if !(await env.isMuteConfirmedOn()) {
+                muteLostDuringScan = true
+                interruptReason = "Mute Guitar Output left confirmed ON during backup; stopped switching presets immediately."
+                errors.append(BackupErrorEntry(preset: n, message: interruptReason))
+                break
+            }
 
             let presetLabel = listRes.presetNames[n].flatMap { $0.isEmpty ? nil : $0 } ?? "Preset \(n)"
             await onProgress(BackupProgress(
@@ -1687,6 +1758,28 @@ public enum BackupRunner {
             let current = await env.currentPresetNumber()
             let readRes: BackupPresetReadResult
             if current != n {
+                // P0 (3): Immediately before the VERY FIRST preset switch, freshly re-verify !dirty & pinned originPreset!
+                if !switchedAny {
+                    let guardRes = await env.preSwitchSafetyCheck(expectedOrigin: originPreset, timeout: timing.presetTimeoutSeconds)
+                    if !(await env.isStillConnected()) {
+                        disconnected = true
+                        interruptReason = "Pedal disconnected before switching to preset \(n)."
+                        break
+                    }
+                    if !guardRes.ok {
+                        preSwitchAbortCode = guardRes.code ?? "pre_switch_aborted"
+                        preSwitchAbortError = guardRes.error ?? "Pedal state changed before switching presets; nothing was switched."
+                        errors.append(BackupErrorEntry(preset: originPreset, message: preSwitchAbortError!))
+                        break
+                    }
+                    // Re-check mute right after preSwitchSafetyCheck await before sending type-29!
+                    if !(await env.isMuteConfirmedOn()) {
+                        muteLostDuringScan = true
+                        interruptReason = "Mute Guitar Output left confirmed ON before switching presets; aborted."
+                        errors.append(BackupErrorEntry(preset: n, message: interruptReason))
+                        break
+                    }
+                }
                 switchedAny = true
                 readRes = await env.loadAndSettlePreset(n, timeout: timing.presetTimeoutSeconds, retries: 1, originRestore: false)
             } else {
@@ -1701,6 +1794,12 @@ public enum BackupRunner {
             if !(await env.isListStillValid(token: listToken)) {
                 disconnected = true
                 interruptReason = "The preset list changed while reading preset \(n)."
+                break
+            }
+            if !(await env.isMuteConfirmedOn()) {
+                muteLostDuringScan = true
+                interruptReason = "Mute Guitar Output left confirmed ON while reading preset \(n); stopped switching presets immediately."
+                errors.append(BackupErrorEntry(preset: n, message: interruptReason))
                 break
             }
 
@@ -1800,9 +1899,13 @@ public enum BackupRunner {
             effectiveOriginalMute: effectiveOriginalMute,
             muteConfirmed: muteConfirmed,
             muteWasForcedOn: muteWasForcedOn,
+            wroteRecoveryMarker: wroteRecoveryMarker,
             switchedAny: switchedAny,
             cancelled: cancelled,
             disconnected: disconnected,
+            muteLostDuringScan: muteLostDuringScan,
+            preSwitchAbortCode: preSwitchAbortCode,
+            preSwitchAbortError: preSwitchAbortError,
             interruptReason: interruptReason,
             storageFailureError: storageFailureError,
             lastCompletedPreset: lastCompletedPreset,
@@ -1835,9 +1938,13 @@ public enum BackupRunner {
         effectiveOriginalMute: Bool,
         muteConfirmed: Bool,
         muteWasForcedOn: Bool,
+        wroteRecoveryMarker: Bool,
         switchedAny: Bool,
         cancelled: Bool,
         disconnected initialDisconnected: Bool,
+        muteLostDuringScan: Bool,
+        preSwitchAbortCode: String?,
+        preSwitchAbortError: String?,
         interruptReason initialInterruptReason: String,
         storageFailureError: String,
         lastCompletedPreset: Int?,
@@ -1870,7 +1977,20 @@ public enum BackupRunner {
                 originSkippedEmpty = true
                 originRestored = !switchedAny
                 originNote = "Origin Preset \(originPreset) is empty, so it was not reloaded after the backup."
-            } else if currentAfter != originPreset {
+            } else if muteLostDuringScan {
+                // P0 (1): Do NOT perform an unmuted preset switch back to origin after mute was lost!
+                originRestored = !switchedAny && (currentAfter == originPreset)
+                if !originRestored {
+                    originRestoreWarning = interruptReason
+                }
+            } else if preSwitchAbortCode != nil && !switchedAny {
+                // P0 (3): Pre-switch safety aborted BEFORE switching any preset (e.g. hardware footswitch
+                // changed presets or edits appeared). Never send a preset switch during cleanup — only restore Mute!
+                originRestored = true
+            } else if switchedAny || currentAfter != originPreset {
+                // P0 (2): Whenever ANY switch was attempted (even if its reply dropped and cached currentAfter still
+                // looks like originPreset!), ALWAYS send type-29 and require a FRESH confirmed state dump on originPreset
+                // before authorizing Mute OFF!
                 await onProgress(BackupProgress(
                     phase: .restoreOriginAndMute,
                     done: done,
@@ -1892,7 +2012,10 @@ public enum BackupRunner {
 
             let stillConnectedForMute = await env.isStillConnected()
             if !disconnected && stillConnectedForMute && muteWasForcedOn {
-                if !originRestored && !originSkippedEmpty {
+                if muteLostDuringScan {
+                    muteRestored = false
+                    muteRestoreWarning = interruptReason
+                } else if !originRestored && !originSkippedEmpty {
                     // Failed origin restore: DO NOT silently unmute onto the wrong preset!
                     muteRestored = false
                     muteRestoreWarning = originRestoreWarning
@@ -1931,15 +2054,16 @@ public enum BackupRunner {
             entries: entriesByNumber
         )
         let checkRes = checker.check(backupDoc.data)
-        let needRecoveryBanner = disconnected || (muteWasForcedOn && !muteRestored)
-        let originFailed = !originRestored && !originSkippedEmpty && !disconnected
+        let needRecoveryBanner = disconnected || muteLostDuringScan || (muteWasForcedOn && !muteRestored)
+        let originFailed = !originRestored && !originSkippedEmpty && !disconnected && !muteLostDuringScan
+        let preSwitchAborted = preSwitchAbortCode != nil
         let counts = BackupPlan.countStatuses(entriesByNumber)
 
         func makeMarker(reason: String) -> BackupInterruptedMarker? {
             guard needRecoveryBanner else { return nil }
             return BackupInterruptedMarker(
                 backupId: backupId,
-                state: disconnected ? .interrupted : .muteUnrestored,
+                state: (disconnected || muteLostDuringScan) ? .interrupted : .muteUnrestored,
                 startedAt: startedAt,
                 updatedAt: finishedAt,
                 originPreset: originPreset,
@@ -1952,6 +2076,11 @@ public enum BackupRunner {
                 reason: reason
             )
         }
+        // P1 (5): Only clear the recovery marker if THIS run wrote it; otherwise leave any existing marker untouched.
+        func markerUpdateFor(_ marker: BackupInterruptedMarker?) -> BackupMarkerUpdate {
+            if let marker { return .set(marker) }
+            return wroteRecoveryMarker ? .clear : .unchanged
+        }
 
         if !checkRes.ok {
             let schemaErr = "Backup schema validation failed: " + checkRes.errors.map {
@@ -1963,7 +2092,7 @@ public enum BackupRunner {
                 backupId: backupId,
                 state: .failed,
                 inProgress: false,
-                interrupted: disconnected || cancelled || originFailed,
+                interrupted: disconnected || muteLostDuringScan || cancelled || originFailed,
                 incomplete: true,
                 startedAt: startedAt,
                 finishedAt: finishedAt,
@@ -1983,7 +2112,7 @@ public enum BackupRunner {
                 appVersion: appVersion,
                 firmware: firmware
             )
-            _ = await safeSave(backupId, nil, failedManifest, marker.map(BackupMarkerUpdate.set) ?? .clear)
+            _ = await safeSave(backupId, nil, failedManifest, markerUpdateFor(marker))
             await onState(.failed)
             return BackupRunResult(
                 ok: false,
@@ -2013,9 +2142,9 @@ public enum BackupRunner {
 
         let finalPhase: BackupPhase
         let manifestState: BackupManifestState
-        if disconnected {
+        if disconnected || muteLostDuringScan {
             finalPhase = .interrupted; manifestState = .interrupted
-        } else if !storageFailureError.isEmpty {
+        } else if preSwitchAborted || !storageFailureError.isEmpty {
             finalPhase = .failed; manifestState = .failed
         } else if cancelled {
             finalPhase = .cancelled; manifestState = .cancelled
@@ -2032,8 +2161,8 @@ public enum BackupRunner {
             backupId: backupId,
             state: manifestState,
             inProgress: false,
-            interrupted: disconnected || cancelled || originFailed || !storageFailureError.isEmpty,
-            incomplete: !backupDoc.complete || !storageFailureError.isEmpty,
+            interrupted: disconnected || muteLostDuringScan || cancelled || originFailed || !storageFailureError.isEmpty,
+            incomplete: !backupDoc.complete || !storageFailureError.isEmpty || preSwitchAborted || muteLostDuringScan,
             startedAt: startedAt,
             finishedAt: finishedAt,
             originPreset: originPreset,
@@ -2053,7 +2182,7 @@ public enum BackupRunner {
             firmware: firmware
         )
 
-        let saved = await safeSave(backupId, backupDoc.data, finalManifest, marker.map(BackupMarkerUpdate.set) ?? .clear)
+        let saved = await safeSave(backupId, backupDoc.data, finalManifest, markerUpdateFor(marker))
         if !saved.ok {
             let saveErr = !storageFailureError.isEmpty
                 ? "\(storageFailureError) (Final save also failed: \(saved.error ?? "write failed"))"
@@ -2085,13 +2214,15 @@ public enum BackupRunner {
             )
         }
 
-        let overallOk = !disconnected && !cancelled && storageFailureError.isEmpty && !originFailed && !(muteWasForcedOn && !muteRestored)
-        let resultCode: String? = !storageFailureError.isEmpty
-            ? "storage_write_failed"
-            : originFailed ? "origin_restore_failed" : nil
-        let resultError: String? = !storageFailureError.isEmpty
-            ? storageFailureError
-            : originFailed ? originRestoreWarning : nil
+        let overallOk = !disconnected && !muteLostDuringScan && !preSwitchAborted && !cancelled && storageFailureError.isEmpty && !originFailed && !(muteWasForcedOn && !muteRestored)
+        let resultCode: String? = muteLostDuringScan
+            ? "mute_lost"
+            : preSwitchAbortCode
+            ?? (!storageFailureError.isEmpty ? "storage_write_failed" : (originFailed ? "origin_restore_failed" : nil))
+        let resultError: String? = muteLostDuringScan
+            ? interruptReason
+            : preSwitchAbortError
+            ?? (!storageFailureError.isEmpty ? storageFailureError : (originFailed ? originRestoreWarning : nil))
 
         await onState(finalPhase)
         return BackupRunResult(
@@ -2100,7 +2231,7 @@ public enum BackupRunner {
             code: resultCode,
             error: resultError,
             backupId: backupId,
-            complete: backupDoc.complete,
+            complete: backupDoc.complete && !muteLostDuringScan && !preSwitchAborted,
             manifest: saved.manifest ?? finalManifest,
             counts: counts,
             bypassedUnreadSlots: bypassedUnreadSlots,

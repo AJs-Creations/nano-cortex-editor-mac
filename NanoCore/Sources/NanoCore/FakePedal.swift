@@ -645,11 +645,13 @@ public actor FakePedal: NanoTransport {
         case 29:  // preset change (the footswitch slots stay as they are)
             let target = Int(f.int(4) ?? 0)
             loadedPresets.append(target)
-            if hooks.failPresetLoads.contains(target) { break }
+            // Apply the preset switch BEFORE checking failPresetLoads so tests accurately model
+            // a delivered BLE switch whose type-30 reply was lost on the wire!
             state.presetIndex = target; state.dirty = false; state.currentFootswitch = Int(min(f.int(9) ?? 0, 4))
             if stored.indices.contains(state.presetIndex) { let e = saved.expression; saved = stored[state.presetIndex]; saved.expression = e }
             restoreSavedSound()
             state.tempo = state.presetTempos[state.presetIndex] ?? Tempo.defaultBPM; state.liveTempo = state.tempo
+            if hooks.failPresetLoads.contains(target) { break }
             reply(body: ProtoWriter().int(4, 1).build(), type: 30)
             dirty(false)
         case 111: // rename

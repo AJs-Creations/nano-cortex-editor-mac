@@ -139,6 +139,8 @@ extension PedalStore {
 
         let empty1Based = Set((metadata?.emptyPresets ?? []).map { $0 + 1 })
         let origin1Based = state.map { $0.presetIndex + 1 } ?? 0
+        // P1 (5): Check disk & memory for any unresolved recovery marker before permitting a new backup!
+        let unresolvedId = (try? backup.libraryStore.interruptedBackup())?.backupId ?? backup.interruptedMarker?.backupId
         return BackupPreflightInput(
             connected: connected,
             busyReason: busy,
@@ -147,7 +149,8 @@ extension PedalStore {
             dirty: dirtyForPrompt,
             muteOutput: muteOutput,
             originPreset: origin1Based,
-            emptyPresets: empty1Based
+            emptyPresets: empty1Based,
+            unresolvedRecoveryBackupId: unresolvedId
         )
     }
 
@@ -650,6 +653,70 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
         }
     }
 
+    func isMuteConfirmedOn() async -> Bool {
+        await MainActor.run {
+            guard let store else { return false }
+            return store.connected
+                && store.session === self.session
+                && !store.monitor.pending.contains(.outputs)
+                && store.monitor.reportedOutputsRaw == 1
+        }
+    }
+
+    func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
+        await preSwitchCheckOnMain(expectedOrigin: expectedOrigin, timeout: timeout)
+    }
+
+    @MainActor
+    private func preSwitchCheckOnMain(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
+        guard let store, store.connected, store.session === session else {
+            return BackupPreSwitchCheckResult(ok: false, code: "disconnected", error: "Pedal disconnected before switching presets.")
+        }
+        if store.dirtyForPrompt || store.state?.dirty == true {
+            return BackupPreSwitchCheckResult(
+                ok: false,
+                code: "dirty",
+                error: "Unsaved edits appeared on the pedal before switching presets. Save or discard edits first; nothing was switched."
+            )
+        }
+        if let cur = store.state?.presetIndex, cur + 1 != expectedOrigin {
+            return BackupPreSwitchCheckResult(
+                ok: false,
+                code: "origin_changed",
+                error: "The active preset changed on the pedal (now Preset \(cur + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
+            )
+        }
+        // Perform a fresh state dump check right before the first destructive switch!
+        do {
+            let fresh = try await session.requestState(timeout: timeout)
+            guard store.connected, store.session === session else {
+                return BackupPreSwitchCheckResult(ok: false, code: "disconnected", error: "Pedal disconnected before switching presets.")
+            }
+            if fresh.dirty || store.dirtyForPrompt {
+                store.dirty = true
+                return BackupPreSwitchCheckResult(
+                    ok: false,
+                    code: "dirty",
+                    error: "Unsaved edits appeared on the pedal before switching presets. Save or discard edits first; nothing was switched."
+                )
+            }
+            if fresh.presetIndex + 1 != expectedOrigin {
+                return BackupPreSwitchCheckResult(
+                    ok: false,
+                    code: "origin_changed",
+                    error: "The active preset changed on the pedal (now Preset \(fresh.presetIndex + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
+                )
+            }
+            return BackupPreSwitchCheckResult(ok: true)
+        } catch {
+            return BackupPreSwitchCheckResult(
+                ok: false,
+                code: "state_unconfirmed",
+                error: "Could not confirm clean origin preset before switching: \(error)"
+            )
+        }
+    }
+
     func currentPresetNumber() async -> Int {
         await MainActor.run {
             guard let store, let st = store.state else { return 0 }
@@ -736,6 +803,7 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
             irNames[idx + 1] = freshMeta.irNames[idx]
         }
 
+        if freshState.dirty { store.dirty = true }
         let pedal = BackupPedalData(
             footswitches: fsDict,
             captureNames: capNames,
@@ -751,7 +819,9 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
             presetNames: presetNames,
             pedal: pedal,
             firmware: freshState.firmware ?? store.state?.firmware,
-            listToken: listToken
+            listToken: listToken,
+            freshDirty: freshState.dirty || store.dirtyForPrompt,
+            freshCurrentPreset: freshState.presetIndex + 1
         )
     }
 

@@ -149,16 +149,34 @@ final class BackupTests: XCTestCase {
             try await self.prepareSmallPedal(rig)
             s.backup.timing = BackupTiming(muteTimeoutSeconds: 0.4, presetTimeoutSeconds: 2, listTimeoutSeconds: 5)
 
-            // Pedal reports field 16 = 2 (nonzero != 1) when reading settings after Mute ON write!
+            // Part 1: Pre-backup fresh read returns field 16 = 2 (nonzero != 1) -> aborts with ZERO switches and ZERO mute writes!
             await rig.pedal.mutate { $0.muteOutputsRawOverride = 2 }
+            let preRes = await s.runMutedBackup()
+            XCTAssertFalse(preRes.ok)
+            XCTAssertEqual(preRes.code, "mute_unconfirmed")
+            XCTAssertFalse(preRes.switchedAny)
+            let preLoaded = await rig.pedal.loadedPresets
+            XCTAssertTrue(preLoaded.isEmpty, "ZERO preset switches allowed when pre-backup Mute readback is non-1!")
 
-            let res = await s.runMutedBackup()
+            // Part 2: Pre-backup fresh read returns 0, then post-write Mute ON readback returns 2 (nonzero != 1) ->
+            // aborts with ZERO switches AND keeps recovery marker active!
+            await rig.pedal.mutate { $0.muteOutputsRawOverride = nil }
+            await s.readMonitoring()
+            try await rig.settled()
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let postTask = Task { await s.runMutedBackup() }
+            try await rig.until("type 67 held") { rig.gate.arrived(67) >= 1 }
+            await rig.pedal.mutate { $0.muteOutputsRawOverride = 2 }
+            rig.gate.open(67)
+
+            let res = await postTask.value
             XCTAssertFalse(res.ok)
             XCTAssertEqual(res.code, "mute_unconfirmed")
             XCTAssertFalse(res.switchedAny)
             let loaded = await rig.pedal.loadedPresets
-            XCTAssertTrue(loaded.isEmpty, "ZERO preset switches allowed when Mute ON is unconfirmed!")
-            XCTAssertNotNil(try rig.library.interruptedBackup(), "Recovery marker MUST stay active on non-1 readback")
+            XCTAssertTrue(loaded.isEmpty, "ZERO preset switches allowed when post-write Mute ON readback is non-1!")
+            XCTAssertNotNil(try rig.library.interruptedBackup(), "Recovery marker MUST stay active on non-1 post-write readback")
         }
     }
 
@@ -168,17 +186,22 @@ final class BackupTests: XCTestCase {
             try await self.prepareSmallPedal(rig)
             s.backup.timing = BackupTiming(muteTimeoutSeconds: 0.35, presetTimeoutSeconds: 2, listTimeoutSeconds: 5)
 
-            // Ignore Mute Output writes so pedal actually remains OFF, and hold type-65 so we can inject
-            // a delayed pre-write type-66 ON strictly BEFORE type-65 completes!
+            // Ignore Mute Output writes so pedal actually remains OFF. Wait for type-67 Mute ON write,
+            // then hold the post-write type-65 so we can inject a delayed pre-write type-66 ON strictly BEFORE type-65 completes!
             var hooks = FakePedal.Hooks()
             hooks.ignoreMuteOutputWrite = true
             await rig.pedal.setHooks(hooks)
-            rig.gate.hold(65)
+            rig.gate.forget()
+            rig.gate.hold(67)
 
             let task = Task { await s.runMutedBackup() }
-            try await rig.until("type 65 held at gate") { rig.gate.arrived(65) >= 1 }
+            try await rig.until("type 67 reached gate") { rig.gate.arrived(67) >= 1 }
+            let type65BeforeWrite = rig.gate.arrived(65)
+            rig.gate.hold(65)
+            rig.gate.open(67)
+            try await rig.until("post-write type 65 held at gate") { rig.gate.arrived(65) > type65BeforeWrite }
 
-            // Inject delayed pre-write type-66 reporting field 16 = 1 BEFORE type-65 completes!
+            // Inject delayed pre-write type-66 reporting field 16 = 1 BEFORE post-write type-65 completes!
             var fakeOnState = await rig.pedal.state
             fakeOnState.muteOutputs = true
             await rig.pedal.notify(type: 66, body: StateEncoder.settings(fakeOnState))
@@ -378,6 +401,177 @@ final class BackupTests: XCTestCase {
             XCTAssertFalse(pedalMute, "Must restore Mute Guitar Output OFF after cancel")
             XCTAssertNil(try rig.library.interruptedBackup(), "Clean cancel with confirmed mute restore clears recovery marker")
             XCTAssertNil(s.backup.interruptedMarker)
+        }
+    }
+
+    // MARK: - Astra Review Regression Tests (P0 #1, #2, #3 & P1 #4, #5)
+
+    /// P0 (1): Settings mute write MUST be blocked during backup, AND if pedal unmutes externally mid-scan,
+    /// backup MUST abort immediately with ZERO further preset switches!
+    func testP0_1_SettingsUnmuteBlockedAndExternalUnmuteAbortsScan() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Hold first preset switch so backup is actively inside SCAN_PRESETS
+            rig.gate.hold(29)
+            let task = Task { await s.runMutedBackup() }
+            try await rig.until("entered scan with type 29 held") { rig.gate.arrived(29) >= 1 }
+
+            // 1. Settings setMute(.outputs, false) MUST be ignored while backup is running!
+            let writesBefore = await rig.sent()
+            s.setMute(.outputs, false)
+            try await Task.sleep(for: .milliseconds(30))
+            let muteWrites = await rig.types(since: writesBefore).filter { $0 == 67 }
+            XCTAssertTrue(muteWrites.isEmpty, "Settings setMute(.outputs, false) MUST be blocked while backup is running!")
+
+            // 2. Simulate external pedal-side unmute (unsolicited type 66 with muteOutputs = false) mid-scan!
+            await rig.pedal.mutate { $0.muteOutputs = false }
+            let unmutedSettings = await StateEncoder.settings(rig.pedal.state)
+            await rig.pedal.notify(type: 66, body: unmutedSettings)
+            try await rig.until("store saw external unmute") { s.monitor.reportedOutputsRaw == 0 }
+
+            rig.gate.open(29)
+            let res = await task.value
+
+            XCTAssertFalse(res.ok, "Backup MUST abort when Mute Guitar Output leaves confirmed ON during scan!")
+            // Should NOT continue switching to preset 3 (index 2) after external unmute!
+            let loaded = await rig.pedal.loadedPresets
+            XCTAssertFalse(loaded.contains(2), "Must NOT keep switching presets after Mute Output turned OFF mid-scan!")
+        }
+    }
+
+    /// P0 (2): Delivered preset switch with lost type-30 reply MUST NOT trust cached origin to unmute on wrong preset!
+    func testP0_2_DeliveredSwitchWithLostReplyDoesNotTrustCachedOriginToUnmute() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            // 2-preset pedal (slots 1 & 2 only; origin = 2): ONLY switch is to preset 1 (index 0).
+            // FakePedal delivers the switch (pedal ACTUALLY moves to index 0!) while dropping type-30 reply.
+            // Store's cached state still thinks it is on origin (index 1) even though pedal moved to index 0!
+            await rig.pedal.mutate { st in
+                for i in 0..<64 { st.presetNames[i] = "" }
+                st.presetNames[0] = "Clean One"
+                st.presetNames[1] = "Lead Two"
+                st.presetIndex = 1
+                st.muteOutputs = false
+                st.muteOutputsRawOverride = nil
+                st.dirty = false
+            }
+            await rig.pedal.rememberPresets()
+            _ = await s.readTheList()
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+
+            s.backup.timing = BackupTiming(muteTimeoutSeconds: 1.0, presetTimeoutSeconds: 0.35, listTimeoutSeconds: 5)
+            var hooks = FakePedal.Hooks()
+            hooks.failPresetLoads = [0, 1]
+            await rig.pedal.setHooks(hooks)
+
+            let res = await s.runMutedBackup()
+            // Pedal actually moved to index 0 while reply dropped; cached origin MUST NOT authorize unmuting!
+            XCTAssertFalse(res.ok)
+            XCTAssertFalse(res.originRestored, "Must NEVER trust cached origin after a delivered switch whose reply dropped!")
+            XCTAssertFalse(res.muteRestored, "Must NEVER unmute when origin cannot be freshly confirmed!")
+            let pedalMute = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(pedalMute, "Pedal Mute Output MUST remain ON for safety!")
+            XCTAssertNotNil(try rig.library.interruptedBackup())
+        }
+    }
+
+    /// P0 (3): Fresh dirty edits OR changed origin preset occurring before switches MUST abort with ZERO switches!
+    func testP0_3_FreshDirtyOrChangedOriginBeforeSwitchesAbortsWithZeroSwitches() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Case A: Pedal becomes dirty on hardware while metadata/mute is in flight (before first type-29 switch)
+            rig.gate.hold(67)
+            let taskA = Task { await s.runMutedBackup() }
+            try await rig.until("mute write reached gate") { rig.gate.arrived(67) >= 1 }
+            await rig.pedal.turnOnPedal(.amp(.gain), raw: 210) // makes pedal dirty on hardware!
+            rig.gate.open(67)
+
+            let resA = await taskA.value
+            XCTAssertFalse(resA.ok, "Backup must abort when pedal becomes dirty before switching!")
+            XCTAssertFalse(resA.switchedAny)
+            let loadedA = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedA.isEmpty, "ZERO preset switches allowed when pedal became dirty before switches!")
+            let muteA = await rig.pedal.state.muteOutputs
+            XCTAssertFalse(muteA, "Mute must still be cleanly restored OFF after pre-switch abort!")
+
+            // Clean up dirty state for Case B
+            _ = await s.discardEdits()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+            rig.gate.forget()
+
+            // Case B: User presses hardware footswitch to another preset (index 0) before switches start!
+            rig.gate.hold(67)
+            let taskB = Task { await s.runMutedBackup() }
+            try await rig.until("mute write reached gate (case B)") { rig.gate.arrived(67) >= 1 }
+            await rig.pedal.pressFootswitch(to: 0, report: true)
+            rig.gate.open(67)
+
+            let resB = await taskB.value
+            XCTAssertFalse(resB.ok, "Backup must abort when origin preset changed on pedal before switching!")
+            XCTAssertFalse(resB.switchedAny)
+            let loadedB = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedB.isEmpty, "ZERO preset switches allowed when origin preset changed before switches!")
+        }
+    }
+
+    /// P1 (4): Stale cached OFF on PedalStore when pedal is actually muted ON must NOT unmute the pedal!
+    func testP1_4_StaleCachedOffOnStoreDoesNotUnmutePedal() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Pedal is actually muted ON on hardware, while store's cached monitor still thinks it is OFF!
+            await rig.pedal.mutate { $0.muteOutputs = true }
+            XCTAssertEqual(s.monitor.reportedOutputsRaw, 0)
+
+            let res = await s.runMutedBackup()
+            XCTAssertTrue(res.ok)
+            XCTAssertEqual(res.originalMuteOutput, true)
+            XCTAssertFalse(res.muteWasForcedOn)
+            let pedalMute = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(pedalMute, "Originally muted pedal MUST stay muted ON after backup!")
+        }
+    }
+
+    /// P1 (5): Unresolved recovery marker from an earlier backup MUST block a new backup from clearing it!
+    func testP1_5_UnresolvedRecoveryMarkerBlocksNewBackupFromClearingIt() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Seed an unresolved recovery marker from an earlier interrupted run
+            let earlier = try rig.library.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_130))
+            let marker = BackupInterruptedMarker(
+                backupId: earlier.backupId,
+                state: .muteUnrestored,
+                startedAt: "2026-12-21T10:15:30Z",
+                updatedAt: "2026-12-21T10:15:35Z",
+                originPreset: 2,
+                originalMuteOutput: false,
+                muteConfirmed: true,
+                muteWasForcedOn: true,
+                muteRestored: false,
+                reason: "Mute was not restored after earlier backup"
+            )
+            _ = try rig.library.saveBackup(backupId: earlier.backupId, manifest: earlier.manifest, interruptedMarker: .set(marker))
+            s.refreshBackupRecoveryBanner()
+
+            // Attempting a new backup MUST be refused until the unresolved marker is resolved/dismissed!
+            let pf = s.requestBackupPedal()
+            XCTAssertFalse(pf.ok, "Pre-flight MUST refuse starting a new backup while an unresolved recovery marker exists!")
+            let res = await s.runMutedBackup()
+            XCTAssertFalse(res.ok)
+            XCTAssertFalse(res.switchedAny)
+            let stillThere = try rig.library.interruptedBackup()
+            XCTAssertEqual(stillThere?.backupId, earlier.backupId, "Unresolved earlier recovery marker MUST remain intact!")
         }
     }
 }

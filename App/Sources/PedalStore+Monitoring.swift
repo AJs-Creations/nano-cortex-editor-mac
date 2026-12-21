@@ -84,6 +84,10 @@ extension PedalStore {
 
     /// The Settings switches and the header button: flips at once, writes 67, reads 66 back after the 68.
     func setMute(_ which: Monitor, _ on: Bool) {
+        if backup.running, which == .outputs {
+            toast("Wait for the pedal backup to finish before changing Mute Guitar Output.")
+            return
+        }
         guard connected, session != nil, let current = monitor.value(which) else { return }
         if which == .input { monitor.inputRevision += 1 }
         if current == on, !monitor.pending.contains(which) { return }
@@ -101,6 +105,11 @@ extension PedalStore {
             defer { monitor.writing = false }
             while !monitor.queue.isEmpty, let session, connected {
                 let (which, on) = monitor.queue.removeFirst()
+                if backup.running, which == .outputs {
+                    monitor.pending.remove(.outputs)
+                    monitor.set(.outputs, monitor.confirmed[.outputs])
+                    continue
+                }
                 monitor.written.append("\(which.rawValue)=\(on ? 1 : 0)")
                 var ok = false
                 do {
@@ -196,10 +205,11 @@ struct MonitoringSection: View {
     @Environment(PedalStore.self) private var store
     var body: some View {
         let ready = store.connected && store.monitor.ready
+        let outputsReady = ready && !store.backup.running
         VStack(alignment: .leading, spacing: 10) {
             SectionLabel(text: "Monitoring")
             row(.input, title: "Mute Guitar Input", note: "Mutes the Guitar Input. USB input remains available.", ready: ready)
-            row(.outputs, title: "Mute Guitar Output", note: "Mutes processed audio to Outputs 1L/2R. USB playback remains available.", ready: ready)
+            row(.outputs, title: "Mute Guitar Output", note: store.backup.running ? "Locked while a muted pedal backup is running." : "Mutes processed audio to Outputs 1L/2R. USB playback remains available.", ready: outputsReady)
             if let e = store.monitor.error {
                 Text(e).font(Theme.font(12)).foregroundStyle(Theme.warn).accessibilityIdentifier("monitor-error")
             } else if !store.monitor.pending.isEmpty {
