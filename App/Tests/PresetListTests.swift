@@ -208,8 +208,10 @@ final class PresetListTests: XCTestCase {
         let args: [String: JSONValue] = ["apply_tone": ["amp": ["gain": 5]], "set_amp": ["gain": 5], "set_effect": ["slot": "pre1", "on": false], "set_effect_param": ["slot": "pre1", "param": "Drive", "value": 1], "set_gate": ["on": false],
             "set_cab_tone": ["high_pass_hz": 200], "use_capture_slot": ["slot": 3], "use_cab_slot": ["slot": 3], "set_tempo": ["bpm": 99], "select_preset": ["number": 9], "preview_cab": ["name": "x", "source": "factory"], "save_as": ["name": "From outside"], "rename": ["name": "From outside"],
             "load_capture_into_slot": ["name": "x", "slot": 3, "source": "factory"], "load_cab_into_slot": ["name": "x", "slot": 3, "source": "factory"], "set_cab_mic": ["mic": "Ribbon 121", "position": 2], "assign_footswitch": ["footswitch": "IA", "preset": 4], "list_library": ["kind": "capture"],
-            "cloud_preview": ["product_id": "5d3e0c10-0d00-4a11-8c55-0000000000a5"], "cloud_send": ["product_id": "5d3e0c10-0d00-4a11-8c55-0000000000a5"]]
-        let tools = try XCTUnwrap(b.contract).tools.map(\.name).filter { !["cloud_search", "cloud_open"].contains($0) }; XCTAssertGreaterThan(tools.count, 25)
+            "cloud_preview": ["product_id": "5d3e0c10-0d00-4a11-8c55-0000000000a5"], "cloud_send": ["product_id": "5d3e0c10-0d00-4a11-8c55-0000000000a5"],
+            "import_preset": ["library_id": "p_0123abcd"], "save_preset_to_library": ["from_current": true]]
+        let offlineExceptStatus = MCPRules.offlineTools.subtracting(["get_status"])
+        let tools = try XCTUnwrap(b.contract).tools.map(\.name).filter { !offlineExceptStatus.contains($0) }; XCTAssertGreaterThan(tools.count, 25)
         let calls = tools.map { tool in (tool, Task { await b.call(tool, args: args[tool] ?? [:], client: "test") }) }
         for (tool, call) in calls {
             switch await call.value {

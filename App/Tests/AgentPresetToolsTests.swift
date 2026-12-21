@@ -1,0 +1,453 @@
+// End-to-end tests for all 7 MCP contract v2 preset & local library tools (item 332, Phase A5):
+//   export_current_preset, inspect_preset, import_preset,
+//   list_library_presets, get_library_preset, search_library_presets, save_preset_to_library
+//
+// Runs through the real AgentBridge + PedalStore + LibraryStore + Session + FakePedal (no window, no Bluetooth).
+
+import XCTest
+import NanoCore
+
+@MainActor
+final class AgentPresetToolsTests: XCTestCase {
+    private static let repoRoot: URL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+
+    private func formatExampleJSON(_ name: String) throws -> JSONValue {
+        let data = try Data(contentsOf: Self.repoRoot.appending(path: "format/examples").appending(path: name))
+        return try JSONValue.parse(data)
+    }
+
+    private func makeOfflineBridge() throws -> (AgentBridge, LibraryStore, URL) {
+        UserDefaults.standard.set(true, forKey: "ai.noActivate")
+        let base = FileManager.default.temporaryDirectory.appending(path: "nano-agent-offline-\(UUID().uuidString)")
+        let log = base.appending(path: "activity.log")
+        let libDir = base.appending(path: "Nano Cortex Library", directoryHint: .isDirectory)
+        let library = LibraryStore(rootURL: libDir)
+        let store = PedalStore(logFile: log)
+        let contractURL = try XCTUnwrap(Bundle(for: StoreRig.self).url(forResource: "tools", withExtension: "json"))
+        let contract = try MCPContract(data: Data(contentsOf: contractURL))
+        let bridge = AgentBridge(store: store, cloud: CloudController(offline: true), contract: contract, library: library)
+        return (bridge, library, base)
+    }
+
+    // MARK: - Offline tools (zero pedal / disconnected)
+
+    func testOfflineLibraryAndInspectToolsWorkDisconnected() async throws {
+        let (bridge, library, tempDir) = try makeOfflineBridge()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let blues = try formatExampleJSON("blues-club.nano-preset.json")
+        let hand = try formatExampleJSON("hand-written.nano-preset.json")
+        let cloud = try formatExampleJSON("cloud-references.nano-preset.json")
+
+        // 1. Disconnected pedal-only tools must refuse with errors.notConnected
+        let notConnected = bridge.contract!.errors.notConnected
+        if case .failure(let err) = await bridge.call("export_current_preset", args: [:], client: "claude-code") {
+            XCTAssertEqual(err.message, notConnected)
+        } else { XCTFail("export_current_preset must require pedal") }
+
+        if case .failure(let err) = await bridge.call("import_preset", args: ["preset": blues], client: "claude-code") {
+            XCTAssertEqual(err.message, notConnected)
+        } else { XCTFail("import_preset must require pedal") }
+
+        if case .failure(let err) = await bridge.call("save_preset_to_library", args: ["from_current": true], client: "claude-code") {
+            XCTAssertEqual(err.message, notConnected)
+        } else { XCTFail("save_preset_to_library(from_current: true) must require pedal") }
+
+        // 2. save_preset_to_library works offline with inline preset JSON and strips cab.wav
+        let savedCloud = try await bridge.call("save_preset_to_library", args: [
+            "preset": cloud,
+            "name": "Cloud Ambient",
+            "tags": ["ambient", "cloud"],
+            "folder": "Studio",
+            "notes": "Delay tails",
+            "favorite": true,
+        ], client: "claude-code").get()
+        XCTAssertEqual(savedCloud["saved"], true)
+        let cloudID = try XCTUnwrap(savedCloud["id"]?.stringValue)
+        XCTAssertTrue(LibraryStore.isValidPresetID(cloudID))
+        XCTAssertEqual(savedCloud["name"], "Cloud Ambient")
+        XCTAssertEqual(savedCloud["folder"], "Studio")
+        let cloudWarnings = savedCloud["warnings"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        XCTAssertTrue(cloudWarnings.contains { $0.contains("cab.wav") }, "Expected cab.wav strip warning: \(cloudWarnings)")
+
+        let savedBlues = try await bridge.call("save_preset_to_library", args: [
+            "preset": blues,
+            "tags": ["blues", "live"],
+            "folder": "Live Set",
+            "notes": "Neck pickup",
+            "favorite": true,
+        ], client: "claude-code").get()
+        let bluesID = try XCTUnwrap(savedBlues["id"]?.stringValue)
+        XCTAssertNotEqual(bluesID, cloudID)
+
+        let savedHand = try await bridge.call("save_preset_to_library", args: [
+            "preset": hand,
+            "tags": ["rock"],
+            "folder": "Studio",
+            "favorite": false,
+        ], client: "claude-code").get()
+        let handID = try XCTUnwrap(savedHand["id"]?.stringValue)
+
+        // Saving the same preset again must never overwrite (always new opaque ID)
+        let savedBlues2 = try await bridge.call("save_preset_to_library", args: ["preset": blues], client: "claude-code").get()
+        XCTAssertNotEqual(savedBlues2["id"]?.stringValue, bluesID)
+
+        // 3. list_library_presets works offline with sorting & pagination
+        let listed = try await bridge.call("list_library_presets", args: ["limit": 2, "offset": 0, "sort": "name"], client: "claude-code").get()
+        XCTAssertEqual(listed["total"]?.intValue, 4)
+        XCTAssertEqual(listed["limit"]?.intValue, 2)
+        XCTAssertEqual(listed["offset"]?.intValue, 0)
+        XCTAssertEqual(listed["library_ready"], true)
+        XCTAssertEqual(listed["presets"]?.arrayValue?.count, 2)
+
+        // 4. get_library_preset works offline, strips raw when include_raw: false, and checks has_local_ir
+        let gotFull = try await bridge.call("get_library_preset", args: ["library_id": .string(bluesID), "include_raw": true], client: "claude-code").get()
+        XCTAssertEqual(gotFull["id"], .string(bluesID))
+        XCTAssertEqual(gotFull["name"], "Blues Club")
+        XCTAssertEqual(gotFull["folder"], "Live Set")
+        XCTAssertEqual(gotFull["notes"], "Neck pickup")
+        XCTAssertEqual(gotFull["favorite"], true)
+        XCTAssertEqual(gotFull["has_local_ir"], false)
+        XCTAssertNotNil(gotFull["preset"]?["preset"]?["amp"]?["gain"]?["raw"])
+
+        let gotNoRaw = try await bridge.call("get_library_preset", args: ["library_id": .string(bluesID), "include_raw": false], client: "claude-code").get()
+        XCTAssertNil(gotNoRaw["preset"]?["preset"]?["amp"]?["gain"]?["raw"], "include_raw: false must strip raw when value is present")
+        XCTAssertNotNil(gotNoRaw["preset"]?["preset"]?["amp"]?["gain"]?["value"])
+
+        // Verify cab.wav was actually stripped from the saved cloud preset file on disk
+        let gotCloud = try await bridge.call("get_library_preset", args: ["library_id": .string(cloudID)], client: "claude-code").get()
+        XCTAssertNil(gotCloud["preset"]?["preset"]?["cab"]?["wav"])
+        XCTAssertEqual(gotCloud["preset"]?["preset"]?["name"], "Cloud Ambient")
+
+        // 5. search_library_presets works offline across every filter
+        let byTag = try await bridge.call("search_library_presets", args: ["tag": "ROCK"], client: "claude-code").get()
+        XCTAssertEqual(byTag["presets"]?.arrayValue?.map { $0["id"]?.stringValue }, [handID])
+
+        let byFolderFav = try await bridge.call("search_library_presets", args: ["folder": "studio", "favorite": true], client: "claude-code").get()
+        XCTAssertEqual(byFolderFav["presets"]?.arrayValue?.map { $0["id"]?.stringValue }, [cloudID])
+
+        let byQuery = try await bridge.call("search_library_presets", args: ["query": "neck pickup"], client: "claude-code").get()
+        XCTAssertEqual(byQuery["presets"]?.arrayValue?.map { $0["id"]?.stringValue }, [bluesID])
+
+        let byEffect = try await bridge.call("search_library_presets", args: ["effect": "analog delay"], client: "claude-code").get()
+        XCTAssertGreaterThanOrEqual(byEffect["total"]?.intValue ?? 0, 1)
+
+        // 6. inspect_preset works offline (inline & library_id) and returns ok:false for invalid preset JSON
+        let inspectedLib = try await bridge.call("inspect_preset", args: ["library_id": .string(bluesID)], client: "claude-code").get()
+        XCTAssertEqual(inspectedLib["ok"], true)
+        XCTAssertEqual(inspectedLib["format_version"], .string(NanoPresetChecker.version))
+        XCTAssertEqual(inspectedLib["summary"]?["name"], "Blues Club")
+        XCTAssertEqual(inspectedLib["summary"]?["tempo_bpm"], 96)
+        XCTAssertEqual(inspectedLib["summary"]?["cab"]?["mic"], "Dynamic 57")
+        XCTAssertEqual(inspectedLib["pedal_check"], .null)
+
+        let inspectedBad = try await bridge.call("inspect_preset", args: ["preset": ["format": "nano-preset", "formatVersion": "9.9"]], client: "claude-code").get()
+        XCTAssertEqual(inspectedBad["ok"], false)
+        XCTAssertEqual(inspectedBad["summary"], .null)
+        XCTAssertFalse((inspectedBad["errors"]?.arrayValue ?? []).isEmpty)
+
+        // Both or neither preset/library_id -> refusal
+        if case .success = await bridge.call("inspect_preset", args: [:], client: "claude-code") {
+            XCTFail("inspect_preset with neither preset nor library_id must refuse")
+        }
+        if case .success = await bridge.call("inspect_preset", args: ["preset": blues, "library_id": .string(bluesID)], client: "claude-code") {
+            XCTFail("inspect_preset with both preset and library_id must refuse")
+        }
+
+        // Strict untrimmed library_id check at MCP schema boundary
+        for badID in ["p_0123abcd\n", "p_0123ABCD", "../evil123", "p_123"] {
+            if case .success = await bridge.call("get_library_preset", args: ["library_id": .string(badID)], client: "claude-code") {
+                XCTFail("Expected get_library_preset to reject \(badID.debugDescription)")
+            }
+        }
+
+        // Security guard: forbidden capture/privacy/sidecar/unknown fields rejected by save_preset_to_library
+        if case .object(var withWeights) = hand {
+            withWeights["x-weights"] = .array([.number(0.1), .number(0.2)])
+            if case .success = await bridge.call("save_preset_to_library", args: ["preset": .object(withWeights)], client: "claude-code") {
+                XCTFail("save_preset_to_library must reject capture payload fields")
+            }
+        }
+        if case .object(var withSidecar) = hand {
+            withSidecar["x-tags"] = .array(["inline-tag"])
+            if case .success = await bridge.call("save_preset_to_library", args: ["preset": .object(withSidecar)], client: "claude-code") {
+                XCTFail("save_preset_to_library must reject sidecar fields inside preset JSON")
+            }
+        }
+        if case .object(var withExtra) = hand {
+            withExtra["unexpectedField"] = "nope"
+            if case .success = await bridge.call("save_preset_to_library", args: ["preset": .object(withExtra)], client: "claude-code") {
+                XCTFail("save_preset_to_library must reject unknown extra fields")
+            }
+        }
+        _ = library
+    }
+
+    // MARK: - export_current_preset & save_preset_to_library(from_current: true)
+
+    func testExportCurrentPresetAndSaveFromCurrent() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.mutate { s in
+                s.amp = [.gain: 150, .bass: 115, .mid: 140, .treble: 153, .level: 133]
+                s.captureSlot = 3
+                s.cabSlot = 1
+                s.cabMic = "Ribbon 160"
+                s.cabPosition = 4
+                s.gateOn = true
+                s.gateReduction = 25
+                s.tempo = 104.5
+                s.expression[s.presetIndex] = ExpressionAssignments(
+                    ranges: [.gain: .init(inverted: false, min: 30, max: 200)],
+                    bypasses: [.pre1: .heelToe(inverted: false, delayMs: 500)]
+                )
+            }
+            _ = await rig.store.refreshState()
+            try await rig.settled()
+
+            let exp = try await rig.call("export_current_preset", [
+                "include_raw": true,
+                "include_expression": true,
+                "meta": ["author": "Anup", "description": "Live crunch"],
+            ]).get()
+            let presetDoc = try XCTUnwrap(exp["preset"])
+            XCTAssertEqual(presetDoc["format"], "nano-preset")
+            XCTAssertEqual(presetDoc["formatVersion"], .string(NanoPresetChecker.version))
+            XCTAssertEqual(presetDoc["meta"]?["author"], "Anup")
+            XCTAssertEqual(presetDoc["meta"]?["description"], "Live crunch")
+            XCTAssertEqual(presetDoc["preset"]?["cab"]?["mic"], "Ribbon 160")
+            XCTAssertEqual(presetDoc["preset"]?["cab"]?["position"], 4)
+            XCTAssertNotNil(presetDoc["preset"]?["expression"])
+            XCTAssertEqual(exp["incomplete"], ["irPhase", "usbMidiOut"])
+            // Bypassed pre2 must appear in unread_slots and NEVER be queried over BLE!
+            XCTAssertEqual(exp["unread_slots"], ["pre2"])
+            let bypassedReads = await rig.pedal.bypassedReads
+            XCTAssertEqual(bypassedReads, 0)
+            // Privacy: never leak serial or pedal name
+            XCTAssertFalse(presetDoc.compact.contains("NP00"))
+            XCTAssertFalse(presetDoc.compact.contains("Demo pedal"))
+
+            // include_raw: false + include_expression: false
+            let expNoRaw = try await rig.call("export_current_preset", [
+                "include_raw": false,
+                "include_expression": false,
+            ]).get()
+            XCTAssertNil(expNoRaw["preset"]?["preset"]?["amp"]?["gain"]?["raw"])
+            XCTAssertNil(expNoRaw["preset"]?["preset"]?["expression"])
+
+            // save_preset_to_library with from_current: true
+            let saved = try await rig.call("save_preset_to_library", [
+                "from_current": true,
+                "tags": ["live"],
+                "folder": "Gig",
+            ]).get()
+            XCTAssertEqual(saved["saved"], true)
+            let savedID = try XCTUnwrap(saved["id"]?.stringValue)
+            XCTAssertTrue(LibraryStore.isValidPresetID(savedID))
+
+            // inspect_preset enriched with pedal_check while connected
+            let inspected = try await rig.call("inspect_preset", ["library_id": .string(savedID)]).get()
+            XCTAssertEqual(inspected["ok"], true)
+            let check = try XCTUnwrap(inspected["pedal_check"])
+            XCTAssertEqual(check["connected"], true)
+            XCTAssertEqual(check["capture"]?["found"], true)
+            XCTAssertEqual(check["capture"]?["slot"]?.intValue, 3)
+            XCTAssertEqual(check["cab"]?["found"], true)
+            XCTAssertEqual(check["cab"]?["slot"]?.intValue, 1)
+            XCTAssertEqual(check["cab"]?["mic_differs"], false)
+        }
+    }
+
+    // MARK: - import_preset (confirm, unsaved edits only, apply_expression default false, missing_*, cancel, preset switch, honest errors)
+
+    func testImportPresetConfirmCancelAndApplyExpressionDefaultFalse() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 10
+            let hand = try formatExampleJSON("hand-written.nano-preset.json")
+
+            // Add expression assignments to the preset JSON to verify default apply_expression: false skips them!
+            var presetWithExpr = hand
+            if case .object(var root) = presetWithExpr, case .object(var p) = root["preset"] {
+                p["expression"] = [
+                    "sweeps": ["gain": ["heel": ["raw": 20], "toe": ["raw": 220], "inverted": false]],
+                    "switches": [:],
+                ]
+                // Raise amp level to 9.5 so loudness jump notice appears in confirmation dialog
+                if case .object(var amp) = p["amp"] {
+                    amp["level"] = ["value": 9.5, "raw": 242]
+                    p["amp"] = .object(amp)
+                }
+                root["preset"] = .object(p)
+                presetWithExpr = .object(root)
+            }
+
+            // Plant an existing expression assignment on the pedal that must survive apply_expression: false
+            let existingExpr = ExpressionAssignments(
+                ranges: [.bass: .init(inverted: true, min: 10, max: 90)],
+                bypasses: [:]
+            )
+            await rig.pedal.mutate { s in
+                s.amp[.level] = 100
+                s.expression[s.presetIndex] = existingExpr
+            }
+            _ = await rig.store.refreshState()
+            try await rig.settled()
+
+            // 1. Cancel in dialog -> errors.cancelled and ZERO writes
+            let writesBeforeCancel = await rig.sent()
+            let cancelTask = Task {
+                await rig.bridge.call("import_preset", args: ["preset": presetWithExpr], client: "claude-code")
+            }
+            try await rig.until("import_preset prompt opens") { rig.store.agentPrompt != nil }
+            let prompt = try XCTUnwrap(rig.store.agentPrompt)
+            XCTAssertEqual(prompt.tool, "import_preset")
+            XCTAssertEqual(prompt.askedBy, "Claude Code")
+            XCTAssertTrue(prompt.title.contains("unsaved edits"), prompt.title)
+            XCTAssertTrue(prompt.lines.contains { $0.contains("Nothing is saved on the pedal") }, "\(prompt.lines)")
+            XCTAssertTrue(prompt.lines.contains { $0.contains("Loudness change") }, "\(prompt.lines)")
+            XCTAssertTrue(prompt.lines.contains { $0.contains("apply_expression is off") }, "\(prompt.lines)")
+            rig.store.answerAgentPrompt(false)
+
+            let cancelOutcome = await cancelTask.value
+            if case .failure(let err) = cancelOutcome {
+                XCTAssertEqual(err.message, rig.bridge.contract!.errors.cancelled)
+            } else { XCTFail("Expected cancellation refusal") }
+            // Allow at most read-only library/cab queries; zero edit/save writes!
+            let cancelTypes = await rig.types(since: writesBeforeCancel)
+            XCTAssertFalse(cancelTypes.contains(3))
+            XCTAssertFalse(cancelTypes.contains(26))
+
+            // 2. Confirm with default apply_expression: false and missing_capture: "off"
+            let writesBeforeConfirm = await rig.sent()
+            let confirmTask = Task {
+                await rig.bridge.call("import_preset", args: [
+                    "preset": presetWithExpr,
+                    "missing_capture": "off",
+                ], client: "claude-code")
+            }
+            try await rig.until("import_preset prompt opens again") { rig.store.agentPrompt != nil }
+            rig.store.answerAgentPrompt(true)
+
+            let imported = try await confirmTask.value.get()
+            XCTAssertEqual(imported["applied"], true, "\(imported)")
+            XCTAssertEqual(imported["verified"], true, "\(imported)")
+            XCTAssertEqual(imported["unsaved"], true)
+            XCTAssertEqual(imported["name"], "Hand Written")
+            XCTAssertEqual(imported["missing"]?["capture"], "off")
+            XCTAssertEqual(imported["missing"]?["cab"], .null)
+
+            // Verify zero Save frames, zero Rename frames, zero bypassed FX reads, zero shared cab mic writes (type 94 field 3)
+            let sentTypes = await rig.types(since: writesBeforeConfirm)
+            XCTAssertFalse(sentTypes.contains(3), "import_preset must NEVER send Save (type 3)")
+            XCTAssertFalse(sentTypes.contains(111), "import_preset must NEVER send Rename (type 111)")
+            let sentFrames = await rig.pedal.writes.dropFirst(writesBeforeConfirm)
+            let micWrites = sentFrames.filter { bytes in
+                Frame.type(of: bytes) == 94 && (Frame.body(of: bytes).map { ProtoFields.parse($0).message(3) != nil } ?? false)
+            }
+            XCTAssertEqual(micWrites.count, 0, "import_preset must NEVER mutate shared cab-slot mic (type 94 field 3)")
+            let bypassed = await rig.pedal.bypassedReads
+            XCTAssertEqual(bypassed, 0, "import_preset must NEVER query off-FX values")
+
+            let finalState = await rig.pedal.state
+            XCTAssertEqual(finalState.captureSlot, 0, "missing_capture: off must bypass capture")
+            XCTAssertFalse(rig.store.captureOn, "missing_capture: off must bypass capture in store")
+            XCTAssertEqual(finalState.amp[.level], 242)
+            // Expression was NOT overwritten because apply_expression defaulted to false!
+            XCTAssertEqual(finalState.expression[finalState.presetIndex], existingExpr)
+
+            // 3. Explicit apply_expression: true DOES apply and verify expression
+            let exprTask = Task {
+                await rig.bridge.call("import_preset", args: [
+                    "preset": presetWithExpr,
+                    "missing_capture": "keep",
+                    "apply_expression": true,
+                ], client: "claude-code")
+            }
+            try await rig.until("import_preset prompt opens for expression") { rig.store.agentPrompt != nil }
+            rig.store.answerAgentPrompt(true)
+            let exprImported = try await exprTask.value.get()
+            XCTAssertEqual(exprImported["applied"], true, "\(exprImported)")
+            let stateAfterExpr = await rig.pedal.state
+            XCTAssertEqual(stateAfterExpr.expression[stateAfterExpr.presetIndex]?.ranges[.gain], .init(inverted: false, min: 20, max: 220))
+        }
+    }
+
+    func testImportPresetRefusesIfPresetSwitchesWhileDialogIsOpen() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 10
+            await rig.pedal.rememberPresets()
+            let hand = try formatExampleJSON("hand-written.nano-preset.json")
+
+            let task = Task {
+                await rig.bridge.call("import_preset", args: ["preset": hand], client: "claude-code")
+            }
+            try await rig.until("import_preset dialog opens") { rig.store.agentPrompt != nil }
+
+            // User steps on footswitch to preset 5 while confirmation dialog is open!
+            await rig.pedal.pressFootswitch(to: 5)
+            try await rig.until("store switched to preset 5") { rig.store.presetIndex == 5 }
+            let writesAtConfirm = await rig.sent()
+            let gainBefore = await rig.pedal.state.amp[.gain]
+
+            rig.store.answerAgentPrompt(true)
+            let outcome = await task.value
+            if case .failure(let err) = outcome {
+                XCTAssertTrue(err.message.contains("switched to another preset"), err.message)
+            } else {
+                XCTFail("import_preset must refuse when preset switched while dialog was open")
+            }
+            let writesAfter = await rig.types(since: writesAtConfirm)
+            XCTAssertFalse(writesAfter.contains(26), "Must send ZERO amp writes to the new preset")
+            let gainAfter = await rig.pedal.state.amp[.gain]
+            XCTAssertEqual(gainAfter, gainBefore)
+        }
+    }
+
+    func testImportPresetNeverReportsAppliedOnTotalWriteFailureOrAbsentVerification() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 10
+            let hand = try formatExampleJSON("hand-written.nano-preset.json")
+
+            // 1. Total write failure -> must refuse and never mark preset dirty
+            await rig.pedal.mutate { $0.dirty = false; $0.tempo = 120 }
+            _ = await rig.store.refreshState()
+            try await rig.settled()
+
+            let failTask = Task {
+                await rig.bridge.call("import_preset", args: ["preset": hand], client: "claude-code")
+            }
+            try await rig.until("dialog opens for total write failure") { rig.store.agentPrompt != nil }
+            // Fail all edit write frame types during execution
+            for t: UInt32 in [26, 28, 31, 93, 99, 102, 130, 146] { rig.gate.fail(t, 50) }
+            rig.store.answerAgentPrompt(true)
+
+            let failOutcome = await failTask.value
+            rig.gate.open()
+            if case .failure(let err) = failOutcome {
+                XCTAssertTrue(err.message.lowercased().contains("failed"), err.message)
+            } else {
+                XCTFail("import_preset must refuse on total write failure: \(failOutcome)")
+            }
+            XCTAssertFalse(rig.store.dirty, "Total write failure must not mark preset dirty")
+
+            // 2. Absent read-back verification -> must refuse and never claim applied:true
+            let noVerifyTask = Task {
+                await rig.bridge.call("import_preset", args: ["preset": hand], client: "claude-code")
+            }
+            try await rig.until("dialog opens for absent read-back") { rig.store.agentPrompt != nil }
+            // Fail type-1 state read-back after writes
+            rig.gate.fail(1, 10)
+            rig.store.answerAgentPrompt(true)
+
+            let noVerifyOutcome = await noVerifyTask.value
+            rig.gate.open()
+            if case .failure(let err) = noVerifyOutcome {
+                XCTAssertTrue(err.message.lowercased().contains("verify") || err.message.lowercased().contains("read-back"), err.message)
+            } else {
+                XCTFail("import_preset must refuse when read-back verification is absent: \(noVerifyOutcome)")
+            }
+        }
+    }
+}

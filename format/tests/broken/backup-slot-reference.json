@@ -7,7 +7,7 @@
     "firmware": "2.3.0",
     "exportedAt": "2026-12-18T12:00:00Z"
   },
-  "complete": false,
+  "complete": true,
   "pedal": {
     "footswitches": {
       "IA": 1,
@@ -261,7 +261,7 @@
     },
     {
       "number": 2,
-      "status": "partial",
+      "status": "ok",
       "preset": {
         "name": "Off Delay",
         "tempo": {

@@ -654,7 +654,7 @@ public final class NanoPresetChecker: Sendable {
         let parts = file.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty else { return false }
         for name in parts {
-            if name.isEmpty { return false }
+            if name.isEmpty || name == "." || name == ".." { return false }
             if name.hasPrefix(" ") || name.hasSuffix(" ") || name.hasSuffix(".") { return false }
             for scalar in name.unicodeScalars {
                 let v = scalar.value
@@ -750,6 +750,8 @@ public final class NanoPresetChecker: Sendable {
         var missing: [String] = []
         for slot in Self.slots {
             guard let fx = p["effects"]?[slot], fx != .null else { continue }
+            // Switched-off effects marked unread:true count as ok (querying off effects via type-137 can crash a real pedal).
+            if fx["on"]?.boolValue != true, fx["unread"]?.boolValue == true { continue }
             let eff = fx["model"]?.stringValue.flatMap { effects.byName[$0] } ?? fx["id"]?.intValue.flatMap { effects.byId[$0] }
             let params = fx["params"]?.objectValue ?? [:]
             let incomplete: Bool

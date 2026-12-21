@@ -7,7 +7,7 @@ Change it here first, copy it, then implement the change in both editors (featur
 
 | File | What |
 | --- | --- |
-| `tools.json` | Server name, instructions, the `build_tone` prompt, error texts, loudness limits, and all 30 tools (name, kind, title, description, input schema). |
+| `tools.json` | Server name, instructions, the `build_tone` prompt, error texts, loudness limits, and all 37 tools (name, kind, title, description, input schema), `contractVersion: 2`. |
 | `helper.js`, `endpoint.js` | The Electron edition's MCP helper (stdio), and the socket/token rules it shares with `src/mcp-server.js`. Also the body of the Claude Desktop `.mcpb` bundle, which works with either edition. |
 | `build-mcpb.js` | Builds the Claude Desktop bundle: `node mcp/build-mcpb.js <version> <out dir> [icon.png]`. |
 | `conformance.js` | The helper test. `node mcp/conformance.js` (this helper) or `node mcp/conformance.js -- <native helper binary>`. Both must pass it. |
@@ -41,9 +41,9 @@ assistant app ──stdio (MCP)──▶ helper ──private local socket + tok
 
 One JSON object per line (UTF-8, `\n`), at most 1 MiB per line; a longer or malformed line closes the connection.
 
-1. helper → editor, first line: `{"type":"hello","token":"<64 hex>","contract":1,"client":{"name":"claude-code","version":"2.1.0"}}`
+1. helper → editor, first line: `{"type":"hello","token":"<64 hex>","contract":2,"client":{"name":"claude-code","version":"2.1.0"}}`
    (`client` is the assistant's `clientInfo` from MCP `initialize`).
-2. editor → helper: `{"type":"hello","ok":true,"editor":{"name":"Nano Cortex Editor","edition":"electron"|"native","version":"1.3.0","contract":1}}`,
+2. editor → helper: `{"type":"hello","ok":true,"editor":{"name":"Nano Cortex Editor","edition":"electron"|"native","version":"1.3.1","contract":2}}`,
    or `{"type":"hello","ok":false,"error":"<why>"}` and the editor closes the connection. Refuse when the token is
    wrong (compare in constant time) or `contract` differs from `tools.json`'s `contractVersion` (error:
    `messages.contractMismatch`). Nothing but a hello is accepted before a successful hello.
@@ -81,9 +81,12 @@ stdio, JSON-RPC 2.0, one message per line; never writes anything but protocol me
   sentence naming the field ("slot must be one of pre1, pre2, post1, post2, post3."). Effect model and parameter
   names match case-insensitively; a switch parameter takes its option text (case-insensitive) or its index.
 - Calls run **one at a time**, across all connections, in arrival order (a confirmation dialog holds the queue).
-- Every tool except `get_status`, `cloud_search` and `cloud_open` needs a connected pedal: else `errors.notConnected`.
+- Every tool except `get_status`, `cloud_search`, `cloud_open`, `inspect_preset`, `list_library_presets`,
+  `get_library_preset`, `search_library_presets`, and `save_preset_to_library` (when given inline `preset` JSON
+  rather than `from_current: true`) needs a connected pedal: else `errors.notConnected`.
   While a capture transfer, an IR transfer, a slot scan or a modal dialog of the user's own is running, live and
-  confirm tools answer `errors.busy` (an open Settings window does not count; a confirmation closes it first).
+  confirm tools that touch the pedal answer `errors.busy` (an open Settings window does not count; a confirmation
+  closes it first).
 - Slot numbers above what the pedal has (list_library reports the slots) are refused with `messages.captureSlotRange`
   / `messages.cabSlotRange`; `use_*_slot` with `slot` and `on: false` together with `messages.slotOrOff`;
   `save` without unsaved edits with `messages.nothingToSave`; a tempo outside the pedal's range (40–240 on NanOS
@@ -128,6 +131,7 @@ footswitch assignment, …).
 | `set_cab_mic` | "Change the mic of cab slot N?" with old → new mic and position · Cancel / **Change** | `{ mic, position }` |
 | `assign_footswitch` | "Assign preset N “Name” to footswitch IA?" · Cancel / **Assign** (then the editor's own unsaved-edits prompt if needed) | `{ assigned: true, footswitch, preset }` |
 | `cloud_send` | the editor's existing Send confirmation for that capture | `{ sent: true, name }` |
+| `import_preset` | "Apply “Name” to preset N as unsaved edits?" showing format warnings, loudness jump notices, missing capture/cab handling, unknown effects, shared-slot notices, and "Nothing is saved on the pedal until you click Save." · Cancel / **Apply as live edits** | `{ applied: true, number, name, unsaved: true, skipped_slots, missing: { capture, cab }, preset: <get_current_preset> }` |
 
 ### Results (field names shared by both editions)
 - `get_status`: `{ editor: { edition, version }, connected, pedal: { name, firmware } | null, preset: { number, name, unsaved } | null, audition: { kind: "capture"|"cab", name } | null, cloud: { signedIn: true|false|null }, assistants: { clients: [names] } }`
@@ -143,6 +147,11 @@ footswitch assignment, …).
 - `get_slot_usage`: `{ scanned: bool, capture: { "<slot>": [preset numbers] }, cab: { "<slot>": [preset numbers] } }` (key `"0"`: presets that play straight from the library).
 - Single live tools: `{ summary: "<the Activity line without the prefix>", ... the new values }`.
 - `cloud_search`: `{ query, page, pages, total, results: [ { product_id, name, author, tags, instrument, device, gain, downloads, likes, description (≤ 300 chars), onPedal } ] }`.
+- `export_current_preset`: `{ summary, preset: <nano-preset>, warnings: [strings], unread_slots: [slot keys], incomplete: ["irPhase", "usbMidiOut"] }` (never issues type-137 reads for switched-off effects; never emits `wav` or serial numbers).
+- `inspect_preset`: `{ ok, format_version, summary: { name, tempo_bpm, amp, capture, cab, gate, effects, expression_count, incomplete } | null, errors, warnings, pedal_check: null | { connected: true, capture, cab, unknown_effects, shared_slot_impact } }` (works offline; enriches `pedal_check` when connected).
+- `list_library_presets` / `search_library_presets`: `{ total, offset, limit, library_ready: true, presets: [ { id, name, tags, folder, favorite, tempo_bpm, capture_name, cab_name, effects, format_version, updated_at } ] }` (works offline).
+- `get_library_preset`: `{ id, name, tags, folder, favorite, notes, added_at, updated_at, has_local_ir, preset: <nano-preset>, warnings }` (works offline).
+- `save_preset_to_library`: `{ saved: true, id, name, tags, folder, warnings }` (always creates a new opaque ID `p_<8hex>`, never overwrites, strips `cab.wav`, rejects capture payloads; works offline for inline `preset`, requires pedal when `from_current: true`).
 
 ### What the user sees
 - **One switch, Settings → General → `messages.aiSwitch`**, with `messages.aiExplain` under it. **Off by default.**
@@ -191,6 +200,8 @@ footswitch assignment, …).
   `%APPDATA%\Claude\claude_desktop_config.json` (no Linux build of Claude Desktop: hide the row there).
 
 ### Never
-- No tool that runs code, sends raw packets, reads or writes files, or reaches the dev remote.
+- No tool that runs code, sends raw packets, or reaches the dev remote.
+- No tool reads or writes arbitrary paths on disk. Library tools operate solely inside the editor's configured
+  `Nano Cortex Library` folder using opaque preset IDs (`p_<8hex>`), and never store capture files or serial numbers.
 - No tool stores anything on the pedal without the dialog. No `confirm` argument in the chat.
 - No secrets in the assistants' config files (the token lives only in the private folder).

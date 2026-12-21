@@ -265,7 +265,7 @@
     },
     {
       "number": 2,
-      "status": "partial",
+      "status": "ok",
       "preset": {
         "name": "Off Delay",
         "tempo": {

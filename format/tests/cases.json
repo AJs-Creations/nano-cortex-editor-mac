@@ -106,5 +106,9 @@
   {"file":"broken/backup-no-mic.json","errors":[{"code":"backup.status","path":"presets[0]"}],"warnings":[]},
   {"file":"broken/backup-not-complete.json","errors":[{"code":"backup.complete","path":"complete"}],"warnings":[{"code":"effect.defaults","path":"presets[1].preset.effects.post2"}]},
   {"file":"broken/backup-complete.json","errors":[{"code":"backup.complete","path":"complete"}],"warnings":[]},
-  {"file":"broken/backup-preset-error.json","errors":[{"code":"param.range","path":"presets[0].preset.effects.pre1.params.Level.value"}],"warnings":[{"code":"effect.defaults","path":"presets[1].preset.effects.post2"}]}
+  {"file":"broken/backup-preset-error.json","errors":[{"code":"param.range","path":"presets[0].preset.effects.pre1.params.Level.value"}],"warnings":[{"code":"effect.defaults","path":"presets[1].preset.effects.post2"}]},
+  {"file":"broken/wav-dot-segment.json","errors":[{"code":"wav.path","path":"preset.cab.wav.file"}],"warnings":[]},
+  {"file":"broken/wav-dotdot-segment.json","errors":[{"code":"wav.path","path":"preset.cab.wav.file"}],"warnings":[]},
+  {"file":"valid/backup-off-unread-ok.json","errors":[],"warnings":[{"code":"effect.defaults","path":"presets[0].preset.effects.post2"}]},
+  {"file":"broken/backup-on-unread-ok.json","errors":[{"code":"backup.status","path":"presets[0]"}],"warnings":[{"code":"effect.defaults","path":"presets[0].preset.effects.post2"}]}
 ]

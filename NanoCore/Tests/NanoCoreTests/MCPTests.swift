@@ -25,11 +25,14 @@ enum MCPFixture {
 final class MCPContractTests: XCTestCase {
     func testLoadsTheSharedContract() {
         let c = MCPFixture.contract
-        XCTAssertEqual(c.contractVersion, 1)
+        XCTAssertEqual(c.contractVersion, 2)
         XCTAssertEqual(c.serverName, "nano-cortex")
-        XCTAssertEqual(c.tools.count, 30)
-        XCTAssertEqual(c.tools.filter { $0.kind == .confirm }.map(\.name), ["save", "save_as", "rename", "load_capture_into_slot", "load_cab_into_slot", "set_cab_mic", "assign_footswitch", "cloud_send"])
+        XCTAssertEqual(c.tools.count, 37)
+        XCTAssertEqual(c.tools.filter { $0.kind == .confirm }.map(\.name), ["save", "save_as", "rename", "load_capture_into_slot", "load_cab_into_slot", "set_cab_mic", "assign_footswitch", "cloud_send", "import_preset"])
         XCTAssertEqual(c.tool("discard_edits")?.destructive, true)
+        XCTAssertEqual(c.tool("import_preset")?.kind, .confirm)
+        XCTAssertEqual(c.tool("save_preset_to_library")?.kind, .live)
+        XCTAssertEqual(c.tool("save_preset_to_library")?.destructive, false)
         XCTAssertTrue(c.errors.notConnected.hasPrefix("The editor is not connected"))
         XCTAssertEqual(c.safety.ampLevelStep, 2)
         XCTAssertEqual(c.safety.effectLevelStepShare, 0.25)
@@ -104,6 +107,11 @@ final class MCPValidatorTests: XCTestCase {
         XCTAssertEqual(v("cloud_search", ["query": "x"]), "query must be 2 to 100 characters long.")
         XCTAssertNil(v("cloud_open", ["product_id": "3F2B9C1E-0000-4000-8000-000000000001"]))
         XCTAssertEqual(v("cloud_open", ["product_id": "nope"]), "product_id must be a Cortex Cloud product id (a UUID such as 3f2b9c1e-…), as cloud_search returns it.")
+        // Strict untrimmed library_id (^p_[0-9a-f]{8}$, exact length 10, rejects trailing/leading newline & uppercase)
+        XCTAssertNil(v("get_library_preset", ["library_id": "p_0123abcd"]))
+        for bad in ["p_0123abcd\n", "\np_0123abcd", "p_0123abc\r\n", " p_0123abcd", "p_0123ABCD", "p_0123abc", "p_0123abcde", "../evil123"] {
+            XCTAssertNotNil(v("get_library_preset", ["library_id": .string(bad)]), "Should reject library_id: \(bad.debugDescription)")
+        }
     }
     func testNestedPaths() {
         XCTAssertEqual(v("apply_tone", ["amp": ["level": 12]]), "amp.level must be between 0 and 10.")
@@ -128,6 +136,13 @@ final class MCPValidatorTests: XCTestCase {
             "load_cab_into_slot": ["source": "factory", "name": "X", "slot": 2], "set_cab_mic": ["mic": "Dynamic 57", "position": 2],
             "assign_footswitch": ["footswitch": "IIA", "preset": 7], "cloud_search": ["query": "plexi crunch", "page": 2], "cloud_open": ["product_id": id],
             "cloud_preview": ["product_id": id], "cloud_send": ["product_id": id],
+            "export_current_preset": ["include_raw": true, "include_expression": true, "meta": ["author": "Test", "description": "Warm crunch"]],
+            "inspect_preset": ["library_id": "p_0123abcd"],
+            "import_preset": ["library_id": "p_0123abcd", "missing_capture": "keep", "missing_cab": "off", "apply_expression": false],
+            "list_library_presets": ["limit": 20, "offset": 0, "sort": "updated"],
+            "get_library_preset": ["library_id": "p_0123abcd", "include_raw": false],
+            "search_library_presets": ["query": "blues", "tag": "live", "folder": "Gigs", "source": "factory", "favorite": true, "limit": 25, "offset": 0],
+            "save_preset_to_library": ["from_current": true, "name": "My Tone", "tags": ["rock"], "folder": "Studio", "notes": "Bridge", "favorite": true],
         ]
         XCTAssertEqual(Set(calls.keys), Set(MCPFixture.contract.tools.map(\.name)))
         for (tool, args) in calls { XCTAssertNil(v(tool, args), tool) }
@@ -495,7 +510,15 @@ final class MCPRulesTests: XCTestCase {
     let m = MCPFixture.messages
     func testWhichToolsNeedAPedal() {
         let without = MCPFixture.contract.tools.map(\.name).filter { !MCPRules.needsPedal($0) }
-        XCTAssertEqual(without, ["get_status", "cloud_search", "cloud_open"])   // cloud_preview and cloud_send need one
+        XCTAssertEqual(without, [
+            "get_status", "cloud_search", "cloud_open",
+            "inspect_preset", "list_library_presets", "get_library_preset", "search_library_presets", "save_preset_to_library",
+        ])   // cloud_preview, cloud_send, export_current_preset, import_preset need one
+        XCTAssertFalse(MCPRules.needsPedal("save_preset_to_library", args: ["preset": .object([:])]))
+        XCTAssertFalse(MCPRules.needsPedal("save_preset_to_library", args: ["from_current": false, "preset": .object([:])]))
+        XCTAssertTrue(MCPRules.needsPedal("save_preset_to_library", args: ["from_current": true]))
+        XCTAssertTrue(MCPRules.needsPedal("export_current_preset"))
+        XCTAssertTrue(MCPRules.needsPedal("import_preset"))
     }
     func testSlotRange() {
         XCTAssertNil(MCPRules.slotRange(25, field: "slot", count: 25, cab: false, messages: m))

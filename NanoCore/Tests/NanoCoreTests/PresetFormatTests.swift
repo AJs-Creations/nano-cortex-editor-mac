@@ -237,6 +237,33 @@ final class PresetFormatTests: XCTestCase {
             expression: nil
         )
         XCTAssertEqual(PresetExporter.export(unreportedGateSnap), .failure(.unreportedGate))
+
+        // 3. Active effect whose parameters were not read live -> refused
+        dump = StateDump.parse(StateEncoder.dump(demo, withLists: false))
+        let green808 = Models.pre1.first { $0.name == "Green 808" }!
+        let unreadActive = FXSlotState(model: green808, on: true, preset: dump.presetIndex)
+        XCTAssertFalse(unreadActive.valuesKnown(preset: dump.presetIndex))
+        let unreadActiveSnap = PresetExportSnapshot(
+            presetName: "Unread Active FX",
+            state: dump,
+            blocks: [.pre1: unreadActive],
+            cab: .init(on: true, slot: 1, fromLibrary: false, name: "412 V30", mic: "Dynamic 57", position: 3, levelDb: 0, highPassHz: 20, lowPassHz: 20000, toneKnown: true),
+            tempo: 120,
+            expression: nil
+        )
+        XCTAssertEqual(PresetExporter.export(unreadActiveSnap), .failure(.unreadActiveEffect(slot: .pre1, name: "Green 808")))
+
+        // 4. Undecodable unknown effect ID -> refused instead of silently turning into null
+        let undecodableFX = FXSlotState(model: nil, on: true, unknownId: "ZZZZ")
+        let undecodableSnap = PresetExportSnapshot(
+            presetName: "Bad Unknown FX",
+            state: dump,
+            blocks: [.post1: undecodableFX],
+            cab: .init(on: true, slot: 1, fromLibrary: false, name: "412 V30", mic: "Dynamic 57", position: 3, levelDb: 0, highPassHz: 20, lowPassHz: 20000, toneKnown: true),
+            tempo: 120,
+            expression: nil
+        )
+        XCTAssertEqual(PresetExporter.export(undecodableSnap), .failure(.undecodableEffect(slot: .post1, rawId: "ZZZZ")))
     }
 
     func testSessionPresetGenerationDropsWritesEvenAfterNewPresetStateArrives() async throws {

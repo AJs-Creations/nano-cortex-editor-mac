@@ -6,8 +6,24 @@
 import Foundation
 
 public enum MCPRules {
-    /// Every tool except get_status, cloud_search and cloud_open needs a connected pedal (errors.notConnected).
-    public static func needsPedal(_ tool: String) -> Bool { !["get_status", "cloud_search", "cloud_open"].contains(tool) }
+    /// Tools that work offline without a connected pedal (mcp/PROTOCOL.md §4, contract v2).
+    public static let offlineTools: Set<String> = [
+        "get_status",
+        "cloud_search",
+        "cloud_open",
+        "inspect_preset",
+        "list_library_presets",
+        "get_library_preset",
+        "search_library_presets",
+    ]
+
+    /// Every tool except the offline allowlist (and `save_preset_to_library` when given inline `preset` JSON
+    /// rather than `from_current: true`) needs a connected pedal (errors.notConnected).
+    public static func needsPedal(_ tool: String, args: [String: JSONValue] = [:]) -> Bool {
+        if offlineTools.contains(tool) { return false }
+        if tool == "save_preset_to_library" { return args["from_current"]?.boolValue == true }
+        return true
+    }
 
     /// A slot number above what the pedal has (`count`, as list_library reports the slots): `messages.captureSlotRange`
     /// / `cabSlotRange` with `field` filled in. nil when it is in range.

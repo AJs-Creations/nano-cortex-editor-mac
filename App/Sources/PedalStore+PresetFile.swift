@@ -36,8 +36,58 @@ struct PresetImportReport: Identifiable, Equatable {
     let warnings: [String]
     let unapplied: [String]
     let mismatches: [PresetImportMismatch]
+    let readBackOk: Bool
+    let appliedSteps: Int
+    let failedSteps: [String]
+    let unverifiedReadbacks: [String]
+    let skippedSlots: [Slot]
+    let missingCapture: String?
+    let missingCab: String?
+
+    init(
+        status: Status,
+        presetName: String,
+        fileName: String?,
+        summary: String,
+        errors: [PresetFormatFinding],
+        warnings: [String],
+        unapplied: [String],
+        mismatches: [PresetImportMismatch],
+        readBackOk: Bool = false,
+        appliedSteps: Int = 0,
+        failedSteps: [String] = [],
+        unverifiedReadbacks: [String] = [],
+        skippedSlots: [Slot] = [],
+        missingCapture: String? = nil,
+        missingCab: String? = nil
+    ) {
+        self.status = status
+        self.presetName = presetName
+        self.fileName = fileName
+        self.summary = summary
+        self.errors = errors
+        self.warnings = warnings
+        self.unapplied = unapplied
+        self.mismatches = mismatches
+        self.readBackOk = readBackOk
+        self.appliedSteps = appliedSteps
+        self.failedSteps = failedSteps
+        self.unverifiedReadbacks = unverifiedReadbacks
+        self.skippedSlots = skippedSlots
+        self.missingCapture = missingCapture
+        self.missingCab = missingCab
+    }
 
     var hasDetails: Bool { !errors.isEmpty || !warnings.isEmpty || !unapplied.isEmpty || !mismatches.isEmpty }
+}
+
+struct PresetExportPayload: Equatable {
+    let data: Data
+    let suggestedName: String
+    let presetName: String
+    let presetNumber: Int
+    let warnings: [String]
+    let unreadSlots: [Slot]
 }
 
 /// Pinned target identity captured BEFORE opening the file picker or starting file I/O,
@@ -85,13 +135,25 @@ extension PedalStore {
 
     /// Builds canonical `nano-preset` JSON data for the currently loaded preset.
     /// Never queries bypassed effect values (crash risk on real hardware) and never writes to the pedal.
-    func buildCurrentPresetExportData(exportedAt: Date = Date()) async -> Result<(data: Data, suggestedName: String, warnings: [String]), PresetExportError> {
+    func buildCurrentPresetExportData(
+        exportedAt: Date = Date(),
+        includeRaw: Bool = true,
+        includeExpression: Bool = true,
+        metaAuthor: String? = nil,
+        metaDescription: String? = nil,
+        pinnedSound: PedalStore.Sound? = nil,
+        pinnedConnection: Int?? = nil
+    ) async -> Result<PresetExportPayload, PresetExportError> {
         if let refusal = presetFileRefusal {
             return .failure(PresetExportError(message: refusal))
         }
-        let sound = currentSound, conn = firstRead.number
+        let sound = pinnedSound ?? currentSound
+        let conn = pinnedConnection ?? firstRead.number
         guard let activeSession = session, state != nil else {
             return .failure(PresetExportError(message: "Connect your Nano Cortex to export a preset."))
+        }
+        guard firstRead.number == conn, stillOn(sound) else {
+            return .failure(PresetExportError(message: "The preset changed or the pedal disconnected before export started."))
         }
 
         // Wait briefly for cab tone if cab is on from a slot and still loading.
@@ -137,15 +199,19 @@ extension PedalStore {
             toneKnown: cab.loaded
         )
         let exp: ExpressionAssignments?
-        if let freshExp = try? await activeSession.readExpression(index: currentState.presetIndex) {
-            guard session === activeSession, firstRead.number == conn, stillOn(sound) else {
-                return .failure(PresetExportError(message: "The preset changed or the pedal disconnected before export completed."))
+        if includeExpression {
+            if let freshExp = try? await activeSession.readExpression(index: currentState.presetIndex) {
+                guard session === activeSession, firstRead.number == conn, stillOn(sound) else {
+                    return .failure(PresetExportError(message: "The preset changed or the pedal disconnected before export completed."))
+                }
+                expression = freshExp
+                expressionPreset = currentState.presetIndex
+                exp = freshExp
+            } else {
+                exp = (expressionPreset == currentState.presetIndex) ? expression : nil
             }
-            expression = freshExp
-            expressionPreset = currentState.presetIndex
-            exp = freshExp
         } else {
-            exp = (expressionPreset == currentState.presetIndex) ? expression : nil
+            exp = nil
         }
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
 
@@ -160,13 +226,23 @@ extension PedalStore {
             captureCloudId: capCloudId,
             captureAuthor: capAuthor,
             appVersion: appVersion,
-            exportedAt: exportedAt
+            exportedAt: exportedAt,
+            includeRaw: includeRaw,
+            metaAuthor: metaAuthor,
+            metaDescription: metaDescription
         )
         switch PresetExporter.export(snapshot) {
         case .failure(let reason):
             return .failure(PresetExportError(message: reason.message))
         case .success(let output):
-            return .success((data: output.data, suggestedName: PresetFileName.suggested(for: name), warnings: output.warnings))
+            return .success(PresetExportPayload(
+                data: output.data,
+                suggestedName: PresetFileName.suggested(for: name),
+                presetName: name,
+                presetNumber: currentState.presetIndex + 1,
+                warnings: output.warnings,
+                unreadSlots: output.unreadSlots
+            ))
         }
     }
 
@@ -304,7 +380,7 @@ extension PedalStore {
             return reportFailure(reason, status: .aborted)
         }
 
-        return await runOwnedImport(data: data, fileName: fileName, target: target, showReportSheet: showReportSheet)
+        return await runOwnedImport(data: data, fileName: fileName, target: target, options: .init(), showReportSheet: showReportSheet)
     }
 
     /// Imports a `nano-preset` JSON file as unsaved live edits onto the currently loaded preset.
@@ -316,6 +392,7 @@ extension PedalStore {
         data: Data,
         fileName: String? = nil,
         target pinnedTarget: PresetImportTarget? = nil,
+        options: PresetImportOptions = .init(),
         showReportSheet: Bool = true
     ) async -> PresetImportReport {
         func finishRefusal(_ summary: String, status: PresetImportReport.Status = .failed, recordReport: Bool = true) -> PresetImportReport {
@@ -375,7 +452,7 @@ extension PedalStore {
             target = PresetImportTarget(sound: initialSound, connection: initialConn, session: activeSession, generation: gen)
         }
 
-        return await runOwnedImport(data: data, fileName: fileName, target: target, showReportSheet: showReportSheet)
+        return await runOwnedImport(data: data, fileName: fileName, target: target, options: options, showReportSheet: showReportSheet)
     }
 
     /// Executes the import while the caller holds exclusive `importingPreset` ownership (with `defer` cleanup).
@@ -383,6 +460,7 @@ extension PedalStore {
         data: Data,
         fileName: String?,
         target: PresetImportTarget,
+        options: PresetImportOptions,
         showReportSheet: Bool
     ) async -> PresetImportReport {
         func finish(_ report: PresetImportReport) -> PresetImportReport {
@@ -425,6 +503,7 @@ extension PedalStore {
         // Step 1: Strict file/schema/meaning validation OFF the main actor BEFORE sending a single byte to the pedal
         // (not even a library query or audition stop). The parsed `precheck` result is reused directly by the planner
         // below so valid JSON is never parsed a second time on the main actor.
+        guard await stillLocked() else { return makeAbort("starting import", plan: nil) }
         let precheck = await Task.detached(priority: .userInitiated) {
             NanoPresetChecker.shared.check(data)
         }.value
@@ -499,7 +578,7 @@ extension PedalStore {
         )
 
         let plan: PresetImportPlan
-        switch PresetImportPlanner.plan(checked: precheck, environment: env) {
+        switch PresetImportPlanner.plan(checked: precheck, environment: env, options: options) {
         case .invalid(let summary, let errors):
             append("Import rejected (\(fileName ?? "file")): \(summary)")
             toast("Could not import preset: \(summary)")
@@ -524,11 +603,13 @@ extension PedalStore {
         var warnings = plan.warnings
         var unapplied = plan.unapplied
         var writeFailures: [String] = []
+        var appliedSteps = 0
         let settle = Duration.milliseconds(importSettleMs)
 
         func sendStep(_ label: String, _ op: () async -> Bool) async -> Bool {
             let ok = await op()
-            if !ok { writeFailures.append(label) }
+            if ok { appliedSteps += 1 }
+            else { writeFailures.append(label) }
             return ok
         }
 
@@ -557,7 +638,10 @@ extension PedalStore {
             captureOn = true; captureSlot = slot; captureFromLibrary = false; captureName = name
             _ = await sendStep("Capture slot \(slot)") { await activeSession.selectCapture(slot: slot, expectedGeneration: generation) }
         case .missing:
-            break
+            if plan.missingCapturePolicy == .bypass {
+                captureOn = false
+                _ = await sendStep("Capture off (missing)") { await activeSession.bypassCapture(expectedGeneration: generation) }
+            }
         }
 
         // Step 4: Gate on/off + reduction raw (supports values outside 108–208 too)
@@ -602,7 +686,13 @@ extension PedalStore {
                 _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
             }
         case .missing:
-            break
+            if plan.missingCabPolicy == .bypass {
+                let cabOff = await sendStep("Cab off (missing)") { await activeSession.selectCab(slot: 0, expectedGeneration: generation) }
+                guard await stillLocked() else { return makeAbort("cab tone", plan: plan) }
+                if cabOff {
+                    cab.on = false; cab.slot = 0; cab.fromLibrary = false; cab.known = []
+                }
+            }
         }
 
         // Step 6: Effects (all 5 slots, INCLUDING switched-off effects; NEVER query bypassed effects!)
@@ -664,9 +754,17 @@ extension PedalStore {
         if plan.applyTempo {
             guard await stillLocked() else { return makeAbort("tempo", plan: plan) }
             if tempo23 {
-                setTempo(plan.tempoBpm, live: false)
-                await flushTempo()
-                guard await stillLocked() else { return makeAbort("tempo", plan: plan) }
+                if !hasTempo(plan.tempoBpm) {
+                    let hadFailed = live.edits.failed.contains("tempo")
+                    setTempo(plan.tempoBpm, live: false)
+                    await flushTempo()
+                    guard await stillLocked() else { return makeAbort("tempo", plan: plan) }
+                    if (live.edits.failed.contains("tempo") && !hadFailed) || live.edits.open("tempo") {
+                        writeFailures.append("Tempo")
+                    } else {
+                        appliedSteps += 1
+                    }
+                }
             } else {
                 presetTempo = plan.tempoBpm
                 pedalPlays(plan.tempoBpm)
@@ -674,16 +772,18 @@ extension PedalStore {
             }
         }
 
-        // Step 8: Expression assignments (only when present in JSON)
+        // Step 8: Expression assignments (only when present in JSON and enabled in options)
         if let exp = plan.expression {
             guard await stillLocked() else { return makeAbort("expression assignments", plan: plan) }
             do {
                 let ok = try await activeSession.saveExpression(index: sound.preset, exp, expectedGeneration: generation)
                 guard await stillLocked() else { return makeAbort("expression assignments", plan: plan) }
                 if ok {
+                    appliedSteps += 1
                     expression = exp
                     expressionPreset = sound.preset
                 } else {
+                    writeFailures.append("Expression assignments")
                     let msg = "The pedal refused the expression pedal assignments."
                     warnings.append(msg)
                     unapplied.append(msg)
@@ -692,6 +792,7 @@ extension PedalStore {
                 return makeAbort("expression assignments", plan: plan)
             } catch {
                 guard await stillLocked() else { return makeAbort("expression assignments", plan: plan) }
+                writeFailures.append("Expression assignments")
                 let msg = "Expression pedal assignments could not be written."
                 warnings.append(msg)
                 unapplied.append(msg)
@@ -716,6 +817,8 @@ extension PedalStore {
         importCabCapture = { settings in freshCabReply = settings }
 
         var mismatches: [PresetImportMismatch] = []
+        var unverifiedReadbacks: [String] = []
+        var readBackOk = false
         do {
             let readState = try await activeSession.stateFromNow()
             guard await stillLocked(), readState.presetIndex == sound.preset else {
@@ -794,7 +897,9 @@ extension PedalStore {
                 expression: readExpr
             )
             let verification = PresetImportVerification.verify(plan: plan, actual: readback, verifyCabMic: false)
+            readBackOk = true
             mismatches = verification.mismatches
+            unverifiedReadbacks = verification.unverifiedReadbacks
             for item in verification.unverified {
                 warnings.append(item)
                 unapplied.append(item)
@@ -807,14 +912,55 @@ extension PedalStore {
             let msg = "Changes were sent, but the pedal could not be read back to confirm every setting."
             warnings.append(msg)
             unapplied.append(msg)
+            unverifiedReadbacks.append(msg)
         }
 
         guard await stillLocked() else { return makeAbort("final verification", plan: plan) }
 
-        // Keep preset marked unsaved so the user explicitly chooses Save / Save as / Discard.
-        dirty = true
+        let skippedSlots: [Slot] = Slot.allCases.filter { slot in
+            switch plan.effects[slot] {
+            case .skipNewer?: return true
+            case .apply(_, _, let unread, _, _)?: return unread
+            default: return false
+            }
+        }
+        let missingCaptureResult: String? = {
+            if case .missing = plan.capture { return plan.missingCapturePolicy == .bypass ? "off" : "kept" }
+            return nil
+        }()
+        let missingCabResult: String? = {
+            if case .missing = plan.cab { return plan.missingCabPolicy == .bypass ? "off" : "kept" }
+            return nil
+        }()
 
-        let hasIssues = !warnings.isEmpty || !unapplied.isEmpty || !mismatches.isEmpty
+        // Total write failure: never report applied or mark the preset dirty when zero writes succeeded!
+        if appliedSteps == 0 && !writeFailures.isEmpty {
+            let summary = "Every preset write failed on the pedal (\(writeFailures.count) failed), so “\(plan.presetName)” was not applied."
+            append("Import failed: \(summary)")
+            toast(summary)
+            return finish(PresetImportReport(
+                status: .failed,
+                presetName: plan.presetName,
+                fileName: fileName,
+                summary: summary,
+                errors: [],
+                warnings: warnings,
+                unapplied: unapplied,
+                mismatches: mismatches,
+                readBackOk: readBackOk,
+                appliedSteps: 0,
+                failedSteps: writeFailures,
+                unverifiedReadbacks: unverifiedReadbacks,
+                skippedSlots: skippedSlots,
+                missingCapture: missingCaptureResult,
+                missingCab: missingCabResult
+            ))
+        }
+
+        // Keep preset marked unsaved so the user explicitly chooses Save / Save as / Discard.
+        if appliedSteps > 0 { dirty = true }
+
+        let hasIssues = !warnings.isEmpty || !unapplied.isEmpty || !mismatches.isEmpty || !writeFailures.isEmpty || !readBackOk
         let status: PresetImportReport.Status = hasIssues ? .appliedWithWarnings : .applied
         let summary: String
         if !mismatches.isEmpty {
@@ -835,7 +981,14 @@ extension PedalStore {
             errors: [],
             warnings: warnings,
             unapplied: unapplied,
-            mismatches: mismatches
+            mismatches: mismatches,
+            readBackOk: readBackOk,
+            appliedSteps: appliedSteps,
+            failedSteps: writeFailures,
+            unverifiedReadbacks: unverifiedReadbacks,
+            skippedSlots: skippedSlots,
+            missingCapture: missingCaptureResult,
+            missingCab: missingCabResult
         ))
     }
 }

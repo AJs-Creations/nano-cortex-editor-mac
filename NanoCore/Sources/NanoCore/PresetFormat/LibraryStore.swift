@@ -454,12 +454,16 @@ public final class LibraryStore: @unchecked Sendable {
         "cns", "nam", "bin", "aidata"
     ]
     private static let forbiddenCaptureKeys: Set<String> = [
-        "weights", "modeldata", "neuralweights", "capturedata",
-        "aidata", "namdata", "rawweights", "tensordata"
+        "cns", "weights", "modeldata", "neuralweights", "capturedata", "capturefile",
+        "aidata", "namdata", "rawweights", "tensordata",
+        "audiodata", "pcm", "wavdata", "rawaudio", "samples"
     ]
     private static let forbiddenPrivacyKeys: Set<String> = [
-        "serial", "serialnumber", "serial_number", "pedalserial",
-        "deviceserial", "hardwareserial", "pedalname", "pedal_name"
+        "serial", "serialnumber", "pedalserial",
+        "deviceserial", "hardwareserial", "pedalname", "devicename"
+    ]
+    private static let forbiddenSidecarKeys: Set<String> = [
+        "tags", "folder", "favorite", "notes"
     ]
     private static let serialPattern: NSRegularExpression = {
         try! NSRegularExpression(pattern: "\\bNP[0-9]{2}[A-Z]{2}[0-9]{3,}\\b")
@@ -595,7 +599,7 @@ public final class LibraryStore: @unchecked Sendable {
                 throw LibraryStoreError.notAPreset(checked.kind)
             }
 
-            try Self.validatePresetContentSafety(rootJSON)
+            try Self.validatePresetContentSafety(rootJSON, warnings: checked.warnings)
 
             let presetName = rootJSON["preset"]?["name"]?.stringValue ?? "Preset"
             let sidecarName = try Self.validatedName(metadata.name ?? presetName)
@@ -728,7 +732,7 @@ public final class LibraryStore: @unchecked Sendable {
                 }
                 throw LibraryStoreError.invalidPreset(checked.errors)
             }
-            try Self.validatePresetContentSafety(json)
+            try Self.validatePresetContentSafety(json, warnings: checked.warnings)
             return LibraryPresetRecord(
                 id: id,
                 entry: entry,
@@ -1203,7 +1207,7 @@ public final class LibraryStore: @unchecked Sendable {
                 continue
             }
             do {
-                try Self.validatePresetContentSafety(json)
+                try Self.validatePresetContentSafety(json, warnings: checked.warnings)
             } catch {
                 skipped.append(name)
                 continue
@@ -1561,7 +1565,96 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    private static func validatePresetContentSafety(_ root: JSONValue) throws {
+    /// Returns true if a valid local RIFF/WAVE IR cache file exists for `md5` inside `irs/`.
+    public func hasLocalIR(md5: String?) -> Bool {
+        guard let raw = md5?.lowercased(), raw.count == 32,
+              raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else {
+            return false
+        }
+        return (try? withLock { () -> Bool in
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            let irsFD = openat(rootFD, Self.irsDirectoryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard irsFD >= 0 else { return false }
+            defer { close(irsFD) }
+            let (data, _) = try readConfinedRegularFile(
+                dirFD: irsFD,
+                name: "\(raw).wav",
+                maxBytes: 16 * 1024 * 1024,
+                displayPath: "\(Self.irsDirectoryName)/\(raw).wav"
+            )
+            guard data.count >= 12 else { return false }
+            return Array(data[0..<4]) == Array("RIFF".utf8) && Array(data[8..<12]) == Array("WAVE".utf8)
+        }) ?? false
+    }
+
+    /// Removes `preset.cab.wav` from a preset document when saving into the managed library.
+    public static func stripWav(from root: JSONValue) -> (json: JSONValue, stripped: Bool) {
+        guard case .object(var r) = root,
+              case .object(var p) = r["preset"],
+              case .object(var c) = p["cab"],
+              c["wav"] != nil else {
+            return (root, false)
+        }
+        c.removeValue(forKey: "wav")
+        p["cab"] = .object(c)
+        r["preset"] = .object(p)
+        return (.object(r), true)
+    }
+
+    /// Strips `raw` from controls that carry a non-null `value` (preserving raw-only gate values and expression sweep bounds).
+    public static func stripRaw(from root: JSONValue) -> JSONValue {
+        func dropRaw(_ v: JSONValue?) -> JSONValue? {
+            guard case .object(var o) = v else { return v }
+            if let val = o["value"], val != .null {
+                o.removeValue(forKey: "raw")
+            }
+            return .object(o)
+        }
+        guard case .object(var r) = root, case .object(var p) = r["preset"] else { return root }
+        if case .object(var g) = p["gate"], let red = dropRaw(g["reduction"]) {
+            g["reduction"] = red
+            p["gate"] = .object(g)
+        }
+        if case .object(var amp) = p["amp"] {
+            for k in ["gain", "bass", "mid", "treble", "level"] {
+                if let v = dropRaw(amp[k]) { amp[k] = v }
+            }
+            p["amp"] = .object(amp)
+        }
+        if case .object(var cap) = p["capture"], let vol = dropRaw(cap["volume"]) {
+            cap["volume"] = vol
+            p["capture"] = .object(cap)
+        }
+        if case .object(var cab) = p["cab"] {
+            for k in ["level", "highPass", "lowPass"] {
+                if let v = dropRaw(cab[k]) { cab[k] = v }
+            }
+            p["cab"] = .object(cab)
+        }
+        if case .object(var effects) = p["effects"] {
+            for slot in NanoPresetChecker.slots {
+                guard case .object(var fx) = effects[slot],
+                      case .object(var params) = fx["params"] else { continue }
+                for (k, v) in params {
+                    if let stripped = dropRaw(v) { params[k] = stripped }
+                }
+                fx["params"] = .object(params)
+                effects[slot] = .object(fx)
+            }
+            p["effects"] = .object(effects)
+        }
+        r["preset"] = .object(p)
+        return .object(r)
+    }
+
+    private static func normalizeGuardKey(_ key: String) -> String {
+        var s = key.lowercased()
+        if s.hasPrefix("x-") || s.hasPrefix("x_") { s = String(s.dropFirst(2)) }
+        return String(s.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    private static func validatePresetContentSafety(_ root: JSONValue, warnings: [PresetFormatFinding] = []) throws {
         // Explicit dot-segment check for cab.wav.file (in addition to NanoPresetChecker.isSafeWavPath).
         if let wavFile = root["preset"]?["cab"]?["wav"]?["file"]?.stringValue {
             let parts = wavFile.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
@@ -1570,19 +1663,29 @@ public final class LibraryStore: @unchecked Sendable {
             }
         }
         try inspectValueForForbiddenContent(root, path: "")
+        let unknownFields = warnings.filter { $0.code == "field.unknown" }
+        if !unknownFields.isEmpty {
+            let paths = unknownFields.map(\.path).joined(separator: ", ")
+            throw LibraryStoreError.invalidMetadata("Preset JSON contains unknown extra field(s) (\(paths)). Remove non-standard fields before saving or reading in the local library.")
+        }
     }
 
     private static func inspectValueForForbiddenContent(_ value: JSONValue, path: String) throws {
         switch value {
         case .object(let dict):
             for (k, v) in dict {
-                let lower = k.lowercased()
+                let norm = normalizeGuardKey(k)
                 let nextPath = path.isEmpty ? k : "\(path).\(k)"
-                if forbiddenCaptureKeys.contains(lower) {
+                if forbiddenCaptureKeys.contains(norm) {
                     throw LibraryStoreError.captureFileRejected("Field “\(nextPath)” is not allowed in a preset file.")
                 }
-                if forbiddenPrivacyKeys.contains(lower) {
-                    throw LibraryStoreError.privacyViolation("Field “\(nextPath)” (serial number or pedal name) is not allowed in a preset file.")
+                if forbiddenPrivacyKeys.contains(norm) {
+                    if v != .null, (v.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true) {
+                        throw LibraryStoreError.privacyViolation("Field “\(nextPath)” (serial number or pedal name) is not allowed in a preset file.")
+                    }
+                }
+                if forbiddenSidecarKeys.contains(norm) {
+                    throw LibraryStoreError.invalidMetadata("Local sidecar field “\(nextPath)” belongs in index.json only, never inside a .nano-preset.json file.")
                 }
                 try inspectValueForForbiddenContent(v, path: nextPath)
             }
@@ -1600,6 +1703,9 @@ public final class LibraryStore: @unchecked Sendable {
                 try inspectValueForForbiddenContent(item, path: "\(path)[\(idx)]")
             }
         case .string(let s):
+            if isForbiddenCaptureExtension(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                throw LibraryStoreError.captureFileRejected("Capture file reference at “\(path)” is not allowed in the preset library.")
+            }
             let range = NSRange(s.startIndex..<s.endIndex, in: s)
             if serialPattern.firstMatch(in: s, range: range) != nil {
                 throw LibraryStoreError.privacyViolation("Value at “\(path)” appears to contain a Nano Cortex serial number.")

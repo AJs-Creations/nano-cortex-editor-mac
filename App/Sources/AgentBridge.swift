@@ -96,11 +96,13 @@ final class AgentBridge {
     let store: PedalStore
     let cloud: CloudController
     let contract: MCPContract?
+    let library: LibraryStore
     weak var server: AgentServer?
 
-    init(store: PedalStore, cloud: CloudController, contract: MCPContract? = AgentBridge.bundledContract) {
+    init(store: PedalStore, cloud: CloudController, contract: MCPContract? = AgentBridge.bundledContract, library: LibraryStore = LibraryStore()) {
         self.store = store; self.cloud = cloud
         self.contract = contract
+        self.library = library
     }
 
     /// How long an assistant's dialog waits for the user (PROTOCOL.md §4: 9 minutes; the helper gives up at 10). Debug
@@ -137,18 +139,18 @@ final class AgentBridge {
             guard let tool = contract.tool(name) else { throw MCPRefusal("Unknown tool: \(name).") }
             if let why = MCPValidator.validate(args, schema: tool.schema) { throw MCPRefusal(why) }
             let a = args.objectValue ?? [:]
-            let load = store.loads.load, pedal = MCPRules.needsPedal(name)
+            let load = store.loads.load, pedal = MCPRules.needsPedal(name, args: a)
             // Nothing is told or done before this connection's first read is complete: what is still shown is the last one's.
             if pedal { try await firstRead() }
             if Self.byPosition.contains(name) { try await positionsRead() }
             let list = store.firstRead.number
-            let acts = tool.kind == .live || tool.kind == .confirm || (name == "get_slot_usage" && a["scan"]?.boolValue == true)
-            let needsPreset = acts || name == "get_current_preset" || name == "cloud_preview"
+            let acts = pedal && (tool.kind == .live || tool.kind == .confirm || (name == "get_slot_usage" && a["scan"]?.boolValue == true))
+            let needsPreset = pedal && (acts || name == "get_current_preset" || name == "export_current_preset" || name == "cloud_preview")
             if pedal, !store.connected || (store.state == nil && !needsPreset) { throw MCPRefusal(contract.errors.notConnected) }
             if acts, await userBusy() { throw MCPRefusal(contract.errors.busy) }
             let picks = { name == "select_preset" && self.store.reorder.knowledge.unknown }   // like the user's click, it settles that
             if needsPreset, !picks() { try await presetRead(acts ? load : nil) }
-            if acts || name == "get_current_preset" { try await editsRead() }
+            if pedal, acts || name == "get_current_preset" || name == "export_current_preset" { try await editsRead() }
             let edits = Self.presetEdits.contains(name), before = edits ? await losses() : .init()
             #if DEBUG
             if let callPause { try? await Task.sleep(for: callPause) }
@@ -241,7 +243,7 @@ final class AgentBridge {
         try stillOn(load)
     }
     private func losses() async -> Session.EditLosses { await store.session?.editLosses ?? .init() }
-    private func stillOn(_ load: Int) throws {
+    func stillOn(_ load: Int) throws {
         if Task.isCancelled { throw MCPRefusal(Self.tooLate) }   // the tool's time is up: it has been answered, so it changes nothing more
         guard store.loads.load == load, !store.loads.loading else { throw MCPRefusal(errors.busy) }
     }
@@ -288,9 +290,9 @@ final class AgentBridge {
     var callPause: Duration?
     #endif
 
-    private var errors: MCPContract.Errors { contract!.errors }
-    private var safety: MCPContract.Safety { contract!.safety }
-    private var messages: MCPContract.Messages { contract!.messages }
+    var errors: MCPContract.Errors { contract!.errors }
+    var safety: MCPContract.Safety { contract!.safety }
+    var messages: MCPContract.Messages { contract!.messages }
 
     // swiftlint:disable:next cyclomatic_complexity
     private func run(_ name: String, _ a: [String: JSONValue], client: String, tool: MCPContract.Tool, load: Int) async throws -> (JSONValue, String) {
@@ -450,6 +452,15 @@ final class AgentBridge {
             let summary = "Live Preview of \(name)"
             return (["summary": .string(summary), "previewing": true, "name": .string(name), "product_id": .string(id)], summary)
         case "cloud_send": return try await cloudSend(a, client)
+
+        // MARK: Presets & local library (contract v2)
+        case "export_current_preset": return try await exportCurrentPresetTool(a, load: load)
+        case "inspect_preset": return try await inspectPresetTool(a)
+        case "import_preset": return try await importPresetTool(a, client: client, load: load)
+        case "list_library_presets": return try await listLibraryPresetsTool(a)
+        case "get_library_preset": return try await getLibraryPresetTool(a)
+        case "search_library_presets": return try await searchLibraryPresetsTool(a)
+        case "save_preset_to_library": return try await savePresetToLibraryTool(a, load: load)
         default: throw MCPRefusal("Unknown tool: \(name).")
         }
     }
@@ -633,7 +644,7 @@ final class AgentBridge {
     // MARK: - confirmations
 
     /// Shows the editor's confirmation for an assistant's call and waits for the answer.
-    private func confirm(_ tool: String, askedBy: String, title: String, lines: [String], button: String) async throws -> Bool {
+    func confirm(_ tool: String, askedBy: String, title: String, lines: [String], button: String) async throws -> Bool {
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
         store.agentPrompt = AgentPrompt(tool: tool, askedBy: askedBy, title: title, lines: lines, confirm: button)
