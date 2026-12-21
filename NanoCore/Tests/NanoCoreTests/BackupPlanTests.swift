@@ -385,8 +385,10 @@ final class BackupPlanTests: XCTestCase {
         func isStillConnected() async -> Bool { connected }
         func isListStillValid(token: Int) async -> Bool { connected && token == 1 }
         func isMuteConfirmedOn() async -> Bool { connected && (muteOutput || (freshMuteResult?.reportedRaw == 1)) }
+        var dirty = false
+        func isDirty() async -> Bool { dirty }
         func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
-            BackupPreSwitchCheckResult(ok: connected && currentPreset == expectedOrigin)
+            BackupPreSwitchCheckResult(ok: connected && !dirty && currentPreset == expectedOrigin)
         }
         func currentPresetNumber() async -> Int { currentPreset }
         func appVersion() async -> String? { "1.3.1" }
@@ -779,5 +781,228 @@ final class BackupPlanTests: XCTestCase {
         let rec = try store.getBackup(backupId: created.backupId)
         XCTAssertEqual(rec.manifest.backupSha256, shaV1)
         XCTAssertEqual(rec.rawData, v1Data)
+    }
+
+    // MARK: - 5. Astra Round-2 Regression Tests (P1 #3, #4, #5)
+
+    /// Round-2 P1 (3): Stale cached OFF MUST NOT be persisted into manifest.json before fresh ON readback completes!
+    func testR2_P1_3_StaleCachedOffIsNotPersistedBeforeFreshMuteRead() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+
+        // Capture the initial manifest written by createBackupStorage (before readFreshMuteOutput completes!)
+        // AND the manifest persisted when readFreshMuteOutput fails!
+        final class CapturingEnv: BackupEnvironment, @unchecked Sendable {
+            let inner: MockEnv
+            var createdManifests: [BackupManifest] = []
+            var savedManifests: [BackupManifest] = []
+            init(inner: MockEnv) { self.inner = inner }
+            func preflightInput() async -> BackupPreflightInput { await inner.preflightInput() }
+            func isStillConnected() async -> Bool { await inner.isStillConnected() }
+            func isListStillValid(token: Int) async -> Bool { await inner.isListStillValid(token: token) }
+            func isMuteConfirmedOn() async -> Bool { await inner.isMuteConfirmedOn() }
+            func isDirty() async -> Bool { await inner.isDirty() }
+            func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
+                await inner.preSwitchSafetyCheck(expectedOrigin: expectedOrigin, timeout: timeout)
+            }
+            func currentPresetNumber() async -> Int { await inner.currentPresetNumber() }
+            func appVersion() async -> String? { await inner.appVersion() }
+            func stopAudition() async -> Bool { await inner.stopAudition() }
+            func readFreshListAndLibrary(timeout: TimeInterval) async -> BackupListAndLibraryResult {
+                await inner.readFreshListAndLibrary(timeout: timeout)
+            }
+            func readFreshMuteOutput(timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.readFreshMuteOutput(timeout: timeout, retries: retries)
+            }
+            func setAndConfirmMuteOutput(_ on: Bool, timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.setAndConfirmMuteOutput(on, timeout: timeout, retries: retries)
+            }
+            func loadAndSettlePreset(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult {
+                await inner.loadAndSettlePreset(number, timeout: timeout, retries: retries, originRestore: originRestore)
+            }
+            func settleCurrentPreset(_ number: Int, timeout: TimeInterval, retries: Int) async -> BackupPresetReadResult {
+                await inner.settleCurrentPreset(number, timeout: timeout, retries: retries)
+            }
+            func serializeCurrentPreset(_ number: Int) async -> BackupSerializedPreset {
+                await inner.serializeCurrentPreset(number)
+            }
+            func createBackupStorage(startedAt: Date, manifest: BackupManifest) async throws -> BackupStorageCreateResult {
+                createdManifests.append(manifest)
+                return try await inner.createBackupStorage(startedAt: startedAt, manifest: manifest)
+            }
+            func saveBackupStorage(backupId: String, backupData: Data?, manifest: BackupManifest?, marker: BackupMarkerUpdate) async throws -> BackupStorageSaveResult {
+                if let manifest { savedManifests.append(manifest) }
+                return try await inner.saveBackupStorage(backupId: backupId, backupData: backupData, manifest: manifest, marker: marker)
+            }
+        }
+
+        // Case A: Cached mute is stale OFF (`initialMute: false`), while fresh read fails (timeout / crash window).
+        let baseA = MockEnv(store: store, usedPresets: [1, 2], originPreset: 2, initialMute: false) { _, name in
+            try self.samplePresetJSON(name: name)
+        }
+        baseA.freshMuteResult = BackupMuteReadResult(ok: false, fresh: false, confirmed: false, error: "Timed out")
+        let envA = CapturingEnv(inner: baseA)
+
+        let resA = await BackupRunner.run(env: envA)
+        XCTAssertFalse(resA.ok)
+        XCTAssertEqual(resA.code, "mute_unconfirmed")
+        // Neither the pre-read initial manifest nor the failed manifest may persist stale cached `false`!
+        let createdA = try XCTUnwrap(envA.createdManifests.first)
+        XCTAssertNil(createdA.originalMuteOutput, "Initial manifest before fresh mute read MUST persist originalMuteOutput: nil, never stale cached OFF!")
+        for m in envA.savedManifests {
+            XCTAssertNil(m.originalMuteOutput, "Failed manifest when fresh mute read failed MUST persist originalMuteOutput: nil!")
+        }
+
+        // Case B: Cached mute is stale OFF (`initialMute: false`), while fresh read discovers pedal is actually muted ON (`raw == 1`).
+        let baseB = MockEnv(store: store, usedPresets: [1, 2], originPreset: 2, initialMute: false) { _, name in
+            try self.samplePresetJSON(name: name)
+        }
+        baseB.freshMuteResult = BackupMuteReadResult(ok: true, fresh: true, confirmed: true, reportedRaw: 1, reportedBool: true)
+        let envB = CapturingEnv(inner: baseB)
+
+        let resB = await BackupRunner.run(env: envB)
+        XCTAssertTrue(resB.ok)
+        XCTAssertEqual(resB.originalMuteOutput, true)
+        XCTAssertFalse(resB.muteWasForcedOn)
+        let createdB = try XCTUnwrap(envB.createdManifests.first)
+        XCTAssertNil(createdB.originalMuteOutput, "Pre-read manifest MUST have originalMuteOutput: nil even when fresh read later returns ON!")
+        XCTAssertFalse(envB.savedManifests.contains { $0.originalMuteOutput == false }, "Stale cached OFF must NEVER be persisted in any manifest!")
+        XCTAssertTrue(envB.savedManifests.contains { $0.originalMuteOutput == true }, "Freshly confirmed ON must be persisted in manifest!")
+    }
+
+    /// Round-2 P1 (4): Stale banner A calling clearInterruptedBackup(backupId: A) MUST NOT delete newer marker B!
+    func testR2_P1_4_StaleBannerAClearDoesNotDeleteNewerMarkerB() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+
+        let bA = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_100))
+        let bB = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_200))
+        let markerB = BackupInterruptedMarker(
+            backupId: bB.backupId,
+            state: .muteUnrestored,
+            startedAt: "2026-12-21T10:16:40Z",
+            updatedAt: "2026-12-21T10:16:45Z",
+            originPreset: 3,
+            originalMuteOutput: false,
+            muteConfirmed: true,
+            muteWasForcedOn: true,
+            muteRestored: false,
+            reason: "Newer interrupted run B"
+        )
+        _ = try store.saveBackup(backupId: bB.backupId, manifest: bB.manifest, interruptedMarker: .set(markerB))
+
+        // Stale banner A tries to dismiss/clear with backupId A -> MUST be a safe no-op for marker B!
+        try store.clearInterruptedBackup(backupId: bA.backupId, dismissed: true)
+
+        let active = try store.interruptedBackup()
+        XCTAssertEqual(active?.backupId, bB.backupId, "Clearing stale banner A MUST NOT delete newer marker B!")
+        XCTAssertEqual(active?.state, .muteUnrestored)
+
+        // Verify backups/interrupted-backup.json itself still exists on disk and points to B!
+        let markerFile = dir.appendingPathComponent("backups/interrupted-backup.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerFile.path), "interrupted-backup.json for B must NOT be unlinked by stale banner A!")
+    }
+
+    /// Round-2 P1 (5): If manifest rename fails AND rollback rename ALSO fails, the rollback hard link holding the
+    /// only remaining reference to the old valid backup v1 MUST NOT be unlinked/deleted!
+    func testR2_P1_5_FailedRollbackPreservesOldBackupLink() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let v1Data = try sampleValidBackupData(usedPresets: [1])
+        let v2Data = try sampleValidBackupData(usedPresets: [1, 2])
+
+        let created = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1_766_312_130))
+        _ = try store.saveBackup(backupId: created.backupId, backupData: v1Data)
+
+        // Inject BOTH manifest rename failure AND rollback rename failure!
+        store.onBeforeBackupManifestRename = {
+            throw LibraryStoreError.ioError("Simulated manifest rename failure")
+        }
+        store.onBeforeBackupRollbackRename = {
+            throw LibraryStoreError.ioError("Simulated rollback rename failure")
+        }
+        XCTAssertThrowsError(try store.saveBackup(backupId: created.backupId, backupData: v2Data))
+        store.onBeforeBackupManifestRename = nil
+        store.onBeforeBackupRollbackRename = nil
+
+        // The rollback hard link holding v1Data MUST still exist in backups/<id>/ (NOT deleted by defer!)
+        let backupDir = dir.appendingPathComponent("backups/\(created.backupId)")
+        let entries = try FileManager.default.contentsOfDirectory(atPath: backupDir.path)
+        let rollbackFiles = entries.filter { $0.hasPrefix(".backup-rollback.") }
+        XCTAssertEqual(rollbackFiles.count, 1, "Failed rollback MUST preserve the rollback link holding the old valid backup instead of deleting it!")
+        if let rbName = rollbackFiles.first {
+            let preserved = try Data(contentsOf: backupDir.appendingPathComponent(rbName))
+            XCTAssertEqual(preserved, v1Data, "Preserved rollback link must contain exact intact v1 backup bytes!")
+        }
+    }
+
+    /// Round-2 P0 (2): Cleanup MUST ONLY send a preset switch when `switchedAny == true && muteConfirmedOn && !dirty`.
+    func testR2_P0_2_CleanupGuardsMuteDirtyAndSwitchedAny() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+
+        final class MutatingSettleEnv: BackupEnvironment, @unchecked Sendable {
+            let inner: MockEnv
+            var onSettle: (() -> Void)?
+            init(inner: MockEnv) { self.inner = inner }
+            func preflightInput() async -> BackupPreflightInput { await inner.preflightInput() }
+            func isStillConnected() async -> Bool { await inner.isStillConnected() }
+            func isListStillValid(token: Int) async -> Bool { await inner.isListStillValid(token: token) }
+            func isMuteConfirmedOn() async -> Bool { await inner.isMuteConfirmedOn() }
+            func isDirty() async -> Bool { await inner.isDirty() }
+            func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
+                await inner.preSwitchSafetyCheck(expectedOrigin: expectedOrigin, timeout: timeout)
+            }
+            func currentPresetNumber() async -> Int { await inner.currentPresetNumber() }
+            func appVersion() async -> String? { await inner.appVersion() }
+            func stopAudition() async -> Bool { await inner.stopAudition() }
+            func readFreshListAndLibrary(timeout: TimeInterval) async -> BackupListAndLibraryResult {
+                await inner.readFreshListAndLibrary(timeout: timeout)
+            }
+            func readFreshMuteOutput(timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.readFreshMuteOutput(timeout: timeout, retries: retries)
+            }
+            func setAndConfirmMuteOutput(_ on: Bool, timeout: TimeInterval, retries: Int) async -> BackupMuteReadResult {
+                await inner.setAndConfirmMuteOutput(on, timeout: timeout, retries: retries)
+            }
+            func loadAndSettlePreset(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult {
+                await inner.loadAndSettlePreset(number, timeout: timeout, retries: retries, originRestore: originRestore)
+            }
+            func settleCurrentPreset(_ number: Int, timeout: TimeInterval, retries: Int) async -> BackupPresetReadResult {
+                let res = await inner.settleCurrentPreset(number, timeout: timeout, retries: retries)
+                onSettle?()
+                return res
+            }
+            func serializeCurrentPreset(_ number: Int) async -> BackupSerializedPreset {
+                await inner.serializeCurrentPreset(number)
+            }
+            func createBackupStorage(startedAt: Date, manifest: BackupManifest) async throws -> BackupStorageCreateResult {
+                try await inner.createBackupStorage(startedAt: startedAt, manifest: manifest)
+            }
+            func saveBackupStorage(backupId: String, backupData: Data?, manifest: BackupManifest?, marker: BackupMarkerUpdate) async throws -> BackupStorageSaveResult {
+                try await inner.saveBackupStorage(backupId: backupId, backupData: backupData, manifest: manifest, marker: marker)
+            }
+        }
+
+        // Subcase 1: Cancel + hardware preset change while switchedAny == false -> ZERO switches, no blind unmute, marker kept!
+        let base1 = MockEnv(store: store, usedPresets: [1, 2], originPreset: 2, initialMute: false) { _, name in
+            try self.samplePresetJSON(name: name)
+        }
+        let env1 = MutatingSettleEnv(inner: base1)
+        env1.onSettle = {
+            base1.currentPreset = 1 // Hardware footswitch moved to preset 1
+            base1.cancelFlag = true
+        }
+        let res1 = await BackupRunner.run(env: env1, isCancelRequested: { base1.cancelFlag })
+        XCTAssertFalse(res1.ok)
+        XCTAssertFalse(res1.switchedAny)
+        XCTAssertTrue(base1.switchedPresets.isEmpty, "Cleanup MUST send ZERO preset switches when switchedAny == false! Got: \(base1.switchedPresets)")
+        XCTAssertFalse(res1.muteRestored, "Must NOT unmute blindly after hardware preset change!")
+        XCTAssertTrue(base1.muteOutput, "Pedal must stay muted ON when hardware changed preset!")
+        XCTAssertNotNil(try store.interruptedBackup(), "Recovery marker must stay active!")
     }
 }

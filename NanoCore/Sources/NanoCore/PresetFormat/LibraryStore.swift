@@ -540,6 +540,8 @@ public final class LibraryStore: @unchecked Sendable {
     private let idHexGenerator: @Sendable () -> String
     /// Test hook invoked immediately before `renameat` commits `manifest.json` during `saveBackup`.
     var onBeforeBackupManifestRename: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately before rollback `renameat` restores `backup.nano-backup.json` after a failed manifest rename.
+    var onBeforeBackupRollbackRename: (@Sendable () throws -> Void)? = nil
 
     /// Default shared library folder:
     /// - macOS: `~/Documents/Nano Cortex Library/` (shared with Electron)
@@ -1424,11 +1426,27 @@ public final class LibraryStore: @unchecked Sendable {
                 let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
                 defer { close(backupsFD) }
 
-                try unlinkConfinedRegularFileIfPresent(
-                    dirFD: backupsFD,
-                    name: Self.interruptedBackupFileName,
-                    displayPath: "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
-                )
+                // Round-2 P1 (4): Compare marker identity inside `.index.lock` BEFORE unlinking so a stale banner
+                // from an older run A can NEVER delete a newer recovery marker created by run B!
+                let existingMarker = try readExistingInterruptedMarkerIfPresent(backupsFD: backupsFD)
+                let shouldUnlinkMarker: Bool
+                if let existingMarker {
+                    if let targetId = backupId, existingMarker.backupId == targetId {
+                        shouldUnlinkMarker = true
+                    } else {
+                        shouldUnlinkMarker = false
+                    }
+                } else {
+                    // Missing or corrupt marker file; safe to clean up if present.
+                    shouldUnlinkMarker = true
+                }
+                if shouldUnlinkMarker {
+                    try unlinkConfinedRegularFileIfPresent(
+                        dirFD: backupsFD,
+                        name: Self.interruptedBackupFileName,
+                        displayPath: "\(Self.backupsDirectoryName)/\(Self.interruptedBackupFileName)"
+                    )
+                }
 
                 guard let backupId, BackupManifestValidator.isValidBackupID(backupId) else { return }
                 var st = stat()
@@ -2197,8 +2215,14 @@ public final class LibraryStore: @unchecked Sendable {
             }
             rollbackName = candidate
         }
+        var backupReplaced = false
         defer {
-            if let rb = rollbackName { unlinkat(dirFD, rb, 0) }
+            // Round-2 P1 (5): ONLY unlink the rollback hard link if Step 3 never replaced `backup.nano-backup.json`!
+            // If Step 3 replaced `backup.nano-backup.json` and Step 4 + rollback BOTH failed, `rollbackName` is the
+            // ONLY surviving directory entry pointing to the old valid backup inode — NEVER delete it!
+            if !backupReplaced, let rb = rollbackName {
+                unlinkat(dirFD, rb, 0)
+            }
         }
 
         // 3. First rename: commit backup.nano-backup.json
@@ -2206,6 +2230,7 @@ public final class LibraryStore: @unchecked Sendable {
             throw LibraryStoreError.ioError("Failed to replace \(Self.backupFileName): \(Self.errnoMessage(errno))")
         }
         tmpBackupAlive = false
+        backupReplaced = true
 
         // 4. Second rename: commit manifest.json (roll back backup.nano-backup.json on ANY failure!)
         do {
@@ -2214,12 +2239,24 @@ public final class LibraryStore: @unchecked Sendable {
                 throw LibraryStoreError.ioError("Failed to replace \(Self.manifestFileName): \(Self.errnoMessage(errno))")
             }
             tmpManifestAlive = false
+            // Both renames succeeded — now safe to unlink the rollback link.
+            if let rb = rollbackName {
+                _ = unlinkat(dirFD, rb, 0)
+                rollbackName = nil
+            }
         } catch {
             // Roll back backup.nano-backup.json so on-disk bytes and manifest.backupSha256 NEVER diverge!
             if let rb = rollbackName {
-                if renameat(dirFD, rb, dirFD, Self.backupFileName) == 0 {
+                let hookOk: Bool
+                if let hook = onBeforeBackupRollbackRename {
+                    hookOk = (try? hook()) != nil
+                } else {
+                    hookOk = true
+                }
+                if hookOk && renameat(dirFD, rb, dirFD, Self.backupFileName) == 0 {
                     rollbackName = nil
                 }
+                // On failed rollback, deliberately leave `rb` intact on disk so the old valid backup is preserved!
             } else {
                 _ = unlinkat(dirFD, Self.backupFileName, 0)
             }

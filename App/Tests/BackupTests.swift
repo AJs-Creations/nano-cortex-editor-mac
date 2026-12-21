@@ -574,4 +574,126 @@ final class BackupTests: XCTestCase {
             XCTAssertEqual(stillThere?.backupId, earlier.backupId, "Unresolved earlier recovery marker MUST remain intact!")
         }
     }
+
+    // MARK: - Astra Round-2 Regression Tests (P0 #1, P0 #2)
+
+    /// Round-2 P0 (1): If an external Mute OFF report OR a new dirty edit arrives during a lost type-30 reply,
+    /// `loadAndSettlePreset` MUST NOT send a second retry type-29 switch!
+    func testR2_P0_1_LostType30WithExternalUnmuteOrDirtyDoesNotRetryType29() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+            s.backup.timing = BackupTiming(muteTimeoutSeconds: 1.0, presetTimeoutSeconds: 0.4, listTimeoutSeconds: 5)
+
+            // Case A: Drop type-30 reply on preset 1 (index 0); inject unsolicited Mute OFF report before retry!
+            var hooks = FakePedal.Hooks()
+            hooks.failPresetLoads = [0]
+            await rig.pedal.setHooks(hooks)
+
+            let taskA = Task { await s.runMutedBackup() }
+            try await rig.until("first type 29 sent (Case A)") { await rig.pedal.loadedPresets.count >= 1 }
+            await rig.pedal.mutate { $0.muteOutputs = false }
+            let unmutedSettings = await StateEncoder.settings(rig.pedal.state)
+            await rig.pedal.notify(type: 66, body: unmutedSettings)
+            try await rig.until("store saw external unmute") { s.monitor.reportedOutputsRaw == 0 }
+
+            let resA = await taskA.value
+            XCTAssertFalse(resA.ok)
+            let loadedA = await rig.pedal.loadedPresets
+            XCTAssertEqual(loadedA, [0], "Must NOT send a retry type-29 switch after Mute Output turned OFF during lost type-30 reply! Got: \(loadedA)")
+
+            // Clear recovery marker and reset pedal to clean origin preset 2 (index 1) for Case B.
+            if let id = resA.backupId { try rig.library.clearInterruptedBackup(backupId: id, dismissed: true) }
+            s.refreshBackupRecoveryBanner()
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = false; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+
+            // Case B: Drop type-30 reply on preset 1 (index 0); inject hardware knob turn (dirty!) before retry!
+            await rig.pedal.setHooks(hooks)
+            let taskB = Task { await s.runMutedBackup() }
+            try await rig.until("first type 29 sent (Case B)") { await rig.pedal.loadedPresets.count >= 1 }
+            await rig.pedal.turnOnPedal(.amp(.gain), raw: 200)
+            try await rig.until("store saw dirty edit") { s.dirty }
+
+            let resB = await taskB.value
+            XCTAssertFalse(resB.ok)
+            let loadedB = await rig.pedal.loadedPresets
+            XCTAssertEqual(loadedB, [0], "Must NOT send a retry type-29 switch after pedal became dirty during lost type-30 reply! Got: \(loadedB)")
+        }
+    }
+
+    /// Round-2 P0 (2): Cleanup MUST ONLY switch back to origin when `switchedAny == true` AND Mute is confirmed ON AND `!dirty`!
+    /// Case A: Cancel + hardware preset change while `switchedAny == false` MUST send ZERO type-29 switches!
+    /// Case B: New dirty edit after `switchedAny == true` MUST block cleanup origin switch AND keep Mute ON + recovery marker!
+    func testR2_P0_2_CancelWithHardwarePresetChangeAndSwitchedAnyFalseSendsZeroSwitches() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Case A: Force expression read (type 60) while settling origin preset 2 (index 1), hold type 60,
+            // then cancel AND simulate hardware footswitch change to preset 1 (index 0) while switchedAny == false!
+            s.expression = nil
+            s.expressionPreset = nil
+            rig.gate.forget()
+            rig.gate.hold(60)
+            let taskA = Task { await s.runMutedBackup() }
+            try await rig.until("type 60 reached gate during origin settle") { rig.gate.arrived(60) >= 1 }
+            let loadedBeforeCancel = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedBeforeCancel.isEmpty, "Origin settle must not have switched presets yet")
+            s.cancelBackup()
+            await rig.pedal.pressFootswitch(to: 0, report: true)
+            try await rig.until("store received pedal footswitch change") { s.loads.loading }
+            rig.gate.open(60)
+
+            let resA = await taskA.value
+            XCTAssertFalse(resA.ok)
+            XCTAssertFalse(resA.switchedAny)
+            let loadedA = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedA.isEmpty, "Cleanup MUST NOT send a type-29 switch when switchedAny == false and user changed preset on hardware! Got: \(loadedA)")
+            XCTAssertFalse(resA.muteRestored, "Must NOT unmute blindly when hardware switched presets away from origin!")
+            let pedalMuteA = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(pedalMuteA, "Pedal MUST remain safely muted ON when hardware changed preset!")
+
+            // Reset clean pedal at origin preset 2 (index 1) for Case B
+            if let id = resA.backupId { try rig.library.clearInterruptedBackup(backupId: id, dismissed: true) }
+            s.refreshBackupRecoveryBanner()
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = false; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+            await rig.pedal.clearLoadedPresets()
+
+            // Case B: After switching to preset 1 (index 0) (`switchedAny == true`), hold type 60, inject dirty edit,
+            // and cancel. Cleanup MUST NOT send an origin-restore type-29 switch over unsaved edits and MUST NOT unmute blindly!
+            // Keep origin preset 2's expression populated so origin settles immediately and type-60 fires on preset 0!
+            s.expression = ExpressionAssignments()
+            s.expressionPreset = 1
+            rig.gate.forget()
+            rig.gate.hold(60)
+            let taskB = Task { await s.runMutedBackup() }
+            try await rig.until("switched to preset 0 and settling expression") {
+                (await rig.pedal.loadedPresets) == [0] && rig.gate.arrived(60) >= 1
+            }
+            await rig.pedal.turnOnPedal(.amp(.gain), raw: 210)
+            try await rig.until("store saw dirty edit during scan") { s.dirty }
+            s.cancelBackup()
+            rig.gate.open(60)
+
+            let resB = await taskB.value
+            XCTAssertFalse(resB.ok)
+            XCTAssertTrue(resB.switchedAny)
+            let loadedB = await rig.pedal.loadedPresets
+            XCTAssertEqual(loadedB, [0], "Cleanup MUST NOT send origin-restore type-29 switch when pedal is dirty! Got: \(loadedB)")
+            XCTAssertFalse(resB.originRestored)
+            XCTAssertFalse(resB.muteRestored, "Must NOT unmute blindly when origin could not be safely restored due to dirty edits!")
+            let pedalMuteB = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(pedalMuteB, "Pedal MUST remain safely muted ON when dirty edits prevented origin restore!")
+            let markerB = try rig.library.interruptedBackup()
+            XCTAssertNotNil(markerB, "Recovery marker MUST remain active when dirty edits prevented origin restore and unmute!")
+        }
+    }
 }

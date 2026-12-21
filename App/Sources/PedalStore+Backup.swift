@@ -86,7 +86,7 @@ extension PedalStore {
             return false
         }
         try? backup.libraryStore.clearInterruptedBackup(backupId: marker.backupId, muteRestored: true)
-        backup.interruptedMarker = nil
+        refreshBackupRecoveryBanner()
         toast("Mute Guitar Output restored to \(wantMute ? "ON" : "OFF").")
         return true
     }
@@ -95,7 +95,7 @@ extension PedalStore {
         if let marker = backup.interruptedMarker {
             try? backup.libraryStore.clearInterruptedBackup(backupId: marker.backupId, dismissed: true)
         }
-        backup.interruptedMarker = nil
+        refreshBackupRecoveryBanner()
     }
 
     // MARK: - Pre-flight & UI entry point
@@ -663,6 +663,13 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
         }
     }
 
+    func isDirty() async -> Bool {
+        await MainActor.run {
+            guard let store else { return false }
+            return store.dirtyForPrompt || store.state?.dirty == true
+        }
+    }
+
     func preSwitchSafetyCheck(expectedOrigin: Int, timeout: TimeInterval) async -> BackupPreSwitchCheckResult {
         await preSwitchCheckOnMain(expectedOrigin: expectedOrigin, timeout: timeout)
     }
@@ -719,7 +726,7 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
 
     func currentPresetNumber() async -> Int {
         await MainActor.run {
-            guard let store, let st = store.state else { return 0 }
+            guard let store, !store.loads.loading, let st = store.state else { return 0 }
             return st.presetIndex + 1
         }
     }
@@ -861,9 +868,25 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
     private func loadAndSettleOnMain(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult {
         guard let store else { return BackupPresetReadResult(ok: false, error: "Pedal disconnected.") }
         let index = number - 1
-        for _ in 0...max(0, retries) {
+        for attempt in 0...max(0, retries) {
             guard store.connected, store.session === session else {
                 return BackupPresetReadResult(ok: false, error: "Pedal disconnected.")
+            }
+            // Round-2 P0 (1): Re-verify confirmed Mute ON AND !dirty immediately before EVERY type-29 switch (including retries!).
+            guard !store.monitor.pending.contains(.outputs), store.monitor.reportedOutputsRaw == 1 else {
+                return BackupPresetReadResult(
+                    ok: false,
+                    error: "Mute Guitar Output left confirmed ON before switching to Preset \(number); aborted switch."
+                )
+            }
+            guard !store.dirtyForPrompt, store.state?.dirty != true else {
+                return BackupPresetReadResult(
+                    ok: false,
+                    error: "Unsaved edits appeared on the pedal before switching to Preset \(number); aborted switch."
+                )
+            }
+            if !originRestore && attempt > 0 && store.backup.cancelFlag.isCancelled {
+                return BackupPresetReadResult(ok: false, error: "Backup cancelled.")
             }
             let load = store.loads.began(expecting: index)
             do {
@@ -880,6 +903,12 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                 store.finishLoad(load)
                 guard applied, store.connected, store.session === session, store.state?.presetIndex == index else {
                     continue
+                }
+                guard !store.monitor.pending.contains(.outputs), store.monitor.reportedOutputsRaw == 1 else {
+                    return BackupPresetReadResult(
+                        ok: false,
+                        error: "Mute Guitar Output left confirmed ON while loading Preset \(number); stopped."
+                    )
                 }
                 if originRestore {
                     return BackupPresetReadResult(ok: true)
