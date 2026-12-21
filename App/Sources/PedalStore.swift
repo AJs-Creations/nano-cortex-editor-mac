@@ -128,6 +128,9 @@ final class PedalStore {
     var presetImportReport: PresetImportReport? = nil
     @ObservationIgnored var lastImportReport: PresetImportReport? = nil
     @ObservationIgnored var importSettleMs: Int = 120
+    /// Captures fresh 138 / 96 replies during preset-import read-back verification (never optimistic local state).
+    @ObservationIgnored var importFXCapture: ((Slot, [Float]) -> Void)? = nil
+    @ObservationIgnored var importCabCapture: ((CabSettings) -> Void)? = nil
     var slotChooser: SlotChoice?           // library item waiting for a slot
     enum Tab { case editor, cloud }
     var tab: Tab = .editor
@@ -536,6 +539,7 @@ final class PedalStore {
             saveValues(floats, slot)
             restoreHeld(held)
             live.edits.seen(asked) { $0.hasPrefix("param:\(slot.rawValue):") }
+            importFXCapture?(slot, floats)
         case .cab(let c, let asked): applyCab(c, asked: asked)
         case .tempo(let bpm):
             if tempo23 {   // the open's answer, or the pedal's own change
@@ -1228,6 +1232,7 @@ final class PedalStore {
         take("cab:lowPass") { cab.lowPassHz = c.lowPassHz }
         cab.known = Set(CabValue.allCases)
         live.edits.seen(ask.asked) { $0.hasPrefix("cab:") }
+        importCabCapture?(c)
     }
     func setCabLevel(_ db: Double, commit: Bool) { setCab(.level, { $0.levelDb = db }) { await $0.setCabLevel(db: db) } }
     func setCabHighPass(_ hz: Double, commit: Bool) { setCab(.highPass, { $0.highPassHz = hz }) { await $0.setCabHighPass(hz: hz) } }

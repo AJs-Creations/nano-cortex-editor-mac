@@ -5,6 +5,50 @@ import AppKit
 import UniformTypeIdentifiers
 import NanoCore
 
+enum PresetFileReadError: Error, Equatable {
+    case tooLarge(maxBytes: Int)
+    case unreadable(String)
+
+    var message: String {
+        switch self {
+        case .tooLarge(let maxBytes):
+            "The file is larger than \(maxBytes / 1024) KB."
+        case .unreadable(let detail):
+            detail
+        }
+    }
+}
+
+enum PresetFileReader {
+    /// Reads a preset file off the main thread while enforcing a strict byte bound BEFORE loading
+    /// the whole file into memory (prevents main-thread hangs or OOM on huge/untrusted files).
+    static func readBounded(url: URL, maxBytes: Int = NanoPresetChecker.maxBytesBackup) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+               let size = values.fileSize, size > maxBytes {
+                throw PresetFileReadError.tooLarge(maxBytes: maxBytes)
+            }
+            let handle: FileHandle
+            do {
+                handle = try FileHandle(forReadingFrom: url)
+            } catch {
+                throw PresetFileReadError.unreadable("Could not open \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+            defer { try? handle.close() }
+            let data: Data
+            do {
+                data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            } catch {
+                throw PresetFileReadError.unreadable("Could not read \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+            if data.count > maxBytes {
+                throw PresetFileReadError.tooLarge(maxBytes: maxBytes)
+            }
+            return data
+        }.value
+    }
+}
+
 @MainActor
 enum PresetFilePanels {
     /// Opens a native macOS save panel defaulting to `<sanitized-preset-name>.nano-preset.json`
@@ -39,23 +83,44 @@ enum PresetFilePanels {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let data = try Data(contentsOf: url)
-            Task { _ = await store.importPreset(data: data, fileName: url.lastPathComponent) }
-        } catch {
-            let msg = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
-            store.append("Import failed: \(msg)")
-            store.toast(msg)
-            store.presetImportReport = PresetImportReport(
-                status: .failed,
-                presetName: url.lastPathComponent,
-                fileName: url.lastPathComponent,
-                summary: msg,
-                errors: [],
-                warnings: [],
-                unapplied: [],
-                mismatches: []
-            )
+        let fileName = url.lastPathComponent
+        Task {
+            do {
+                let data = try await PresetFileReader.readBounded(url: url)
+                _ = await store.importPreset(data: data, fileName: fileName)
+            } catch let err as PresetFileReadError {
+                let msg = err.message
+                store.append("Import failed: \(msg)")
+                store.toast(msg)
+                let findings: [PresetFormatFinding] = {
+                    if case .tooLarge = err { return [PresetFormatFinding(code: "file.tooLarge", path: "", message: msg)] }
+                    return []
+                }()
+                store.presetImportReport = PresetImportReport(
+                    status: .failed,
+                    presetName: fileName,
+                    fileName: fileName,
+                    summary: msg,
+                    errors: findings,
+                    warnings: [],
+                    unapplied: [],
+                    mismatches: []
+                )
+            } catch {
+                let msg = "Could not read \(fileName): \(error.localizedDescription)"
+                store.append("Import failed: \(msg)")
+                store.toast(msg)
+                store.presetImportReport = PresetImportReport(
+                    status: .failed,
+                    presetName: fileName,
+                    fileName: fileName,
+                    summary: msg,
+                    errors: [],
+                    warnings: [],
+                    unapplied: [],
+                    mismatches: []
+                )
+            }
         }
     }
 }

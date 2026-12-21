@@ -113,6 +113,69 @@ final class PresetFormatTests: XCTestCase {
         XCTAssertFalse(NanoPresetChecker.isSafeWavPath("/abs/path.wav"))
     }
 
+    func testHostileFlatArrayIsNonQuadratic() {
+        // 40,000 elements (~80 KB, well under the 256 KB preset limit).
+        // Quadratic CoW array copying stalls for many seconds; O(N) completes in milliseconds.
+        let body = "[" + Array(repeating: "0", count: 40_000).joined(separator: ",") + "]"
+        let data = Data(body.utf8)
+        let start = Date()
+        let r = NanoPresetChecker.shared.check(data)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertFalse(r.ok)
+        XCTAssertEqual(r.errors.first?.code, "format.unknown")
+        XCTAssertLessThan(elapsed, 0.5, "Flat array parsing took \(elapsed)s — appears quadratic")
+    }
+
+    func testExportReportsFractionalGateRoundingAndUnknownCabTone() throws {
+        var demo = DemoState.demo()
+        demo.gateFraction = 0.3 // raw = 76.5 (fractional, outside 108..208)
+        let dump = StateDump.parse(StateEncoder.dump(demo, withLists: false))
+        let snap = PresetExportSnapshot(
+            presetName: "Fractional Gate",
+            state: dump,
+            blocks: [:],
+            cab: .init(on: false, slot: 0, fromLibrary: false, name: "", mic: nil, position: nil, levelDb: -12, highPassHz: 120, lowPassHz: 5000, toneKnown: false),
+            tempo: 120,
+            expression: nil
+        )
+        let output = PresetExporter.export(snap)
+        XCTAssertTrue(output.warnings.contains { $0.contains("76.5") && $0.contains("77") }, "Expected fractional gate rounding warning: \(output.warnings)")
+        XCTAssertTrue(output.warnings.contains { $0.lowercased().contains("cab level and filters were not reported") }, "Expected unknown cab tone warning: \(output.warnings)")
+
+        let checked = NanoPresetChecker.shared.check(output.data)
+        XCTAssertTrue(checked.ok, "Exported JSON must still be valid: \(checked.errors)")
+        XCTAssertEqual(checked.data?["preset"]?["gate"]?["reduction"]?["raw"]?.intValue, 77)
+        // Unknown cab tone must NOT fabricate raw device values.
+        XCTAssertNil(checked.data?["preset"]?["cab"]?["level"]?["raw"])
+        XCTAssertNil(checked.data?["preset"]?["cab"]?["highPass"]?["raw"])
+        XCTAssertNil(checked.data?["preset"]?["cab"]?["lowPass"]?["raw"])
+    }
+
+    func testSessionPresetGenerationDropsWritesEvenAfterNewPresetStateArrives() async throws {
+        let pedal = FakePedal(state: .demo(), remembersPresets: true)
+        let session = Session(transport: pedal)
+        _ = try await session.connect()
+        let genBefore = await session.currentPresetGeneration
+
+        // Footswitch switches to preset 5 and its new state is read (clearing presetUnread).
+        await pedal.pressFootswitch(to: 5)
+        try await Task.sleep(for: .milliseconds(30))
+        _ = try await session.requestState()
+        let genAfter = await session.currentPresetGeneration
+        XCTAssertNotEqual(genBefore, genAfter)
+
+        let beforeWrites = await pedal.writes.count
+        let sent = await session.setAmp(.gain, 200, expectedGeneration: genBefore)
+        XCTAssertFalse(sent, "Write carrying stale presetGeneration must be dropped even after new state arrives")
+        let afterWrites = await pedal.writes.count
+        XCTAssertEqual(afterWrites, beforeWrites, "Stale generation write must never reach transport.write")
+        let st = await pedal.state
+        XCTAssertEqual(st.presetIndex, 5)
+        XCTAssertFalse(st.dirty)
+        XCTAssertEqual(st.amp[.gain], 65)
+        await session.disconnect()
+    }
+
     // MARK: - Filename sanitization
 
     func testSuggestedFileNameSanitization() {

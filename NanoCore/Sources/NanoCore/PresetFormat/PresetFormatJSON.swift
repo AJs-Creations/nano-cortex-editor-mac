@@ -117,16 +117,23 @@ enum PresetJSONScanner {
         var findings: [PresetFormatFinding] = []
         var stopLexicalScan = false
 
-        private enum Container {
-            case object(path: String, dict: [String: JSONValue], keys: Set<String>, pendingKey: String?)
-            case array(path: String, items: [JSONValue])
+        private final class ObjectFrame {
+            let path: String
+            var dict: [String: JSONValue] = [:]
+            var keys: Set<String> = []
+            var pendingKey: String?
+            init(path: String) { self.path = path }
+        }
 
-            var path: String {
-                switch self {
-                case .object(let p, _, _, _): p
-                case .array(let p, _): p
-                }
-            }
+        private final class ArrayFrame {
+            let path: String
+            var items: [JSONValue] = []
+            init(path: String) { self.path = path }
+        }
+
+        private enum Container {
+            case object(ObjectFrame)
+            case array(ArrayFrame)
         }
 
         mutating func parse() throws -> (value: JSONValue, findings: [PresetFormatFinding]) {
@@ -136,25 +143,23 @@ enum PresetJSONScanner {
             func currentValuePath() -> String {
                 guard let top = stack.last else { return "" }
                 switch top {
-                case .object(let p, _, _, let k): return PresetJSONScanner.join(p, k ?? "")
-                case .array(let p, let items): return "\(p)[\(items.count)]"
+                case .object(let f): return PresetJSONScanner.join(f.path, f.pendingKey ?? "")
+                case .array(let f): return "\(f.path)[\(f.items.count)]"
                 }
             }
 
             func attach(_ value: JSONValue) throws {
-                if stack.isEmpty {
+                guard let top = stack.last else {
                     root = value
                     return
                 }
-                let last = stack.count - 1
-                switch stack[last] {
-                case .object(let p, var dict, let keys, let pendingKey):
-                    guard let key = pendingKey else { throw SyntaxError(message: "Unexpected value in object.") }
-                    dict[key] = value
-                    stack[last] = .object(path: p, dict: dict, keys: keys, pendingKey: nil)
-                case .array(let p, var items):
-                    items.append(value)
-                    stack[last] = .array(path: p, items: items)
+                switch top {
+                case .object(let f):
+                    guard let key = f.pendingKey else { throw SyntaxError(message: "Unexpected value in object.") }
+                    f.dict[key] = value
+                    f.pendingKey = nil
+                case .array(let f):
+                    f.items.append(value)
                 }
             }
 
@@ -175,8 +180,8 @@ enum PresetJSONScanner {
                             try attach(.object([:]))
                             expectingValue = false
                         } else {
-                            stack.append(.object(path: p, dict: [:], keys: [], pendingKey: nil))
-                            try readObjectKey(stack: &stack)
+                            stack.append(.object(ObjectFrame(path: p)))
+                            try readObjectKey(stack: stack)
                             expectingValue = true
                         }
                     case 0x5B: // '['
@@ -188,7 +193,7 @@ enum PresetJSONScanner {
                             try attach(.array([]))
                             expectingValue = false
                         } else {
-                            stack.append(.array(path: p, items: []))
+                            stack.append(.array(ArrayFrame(path: p)))
                             expectingValue = true
                         }
                     case 0x22: // '"'
@@ -231,35 +236,35 @@ enum PresetJSONScanner {
                         throw SyntaxError(message: "Unexpected character at byte \(i).")
                     }
                 } else {
-                    if stack.isEmpty {
+                    guard let top = stack.last else {
                         guard i == bytes.count else { throw SyntaxError(message: "Unexpected trailing characters at byte \(i).") }
                         guard let root else { throw SyntaxError(message: "Empty JSON input.") }
                         return (root, findings)
                     }
                     guard i < bytes.count else { throw SyntaxError(message: "Unexpected end of JSON input.") }
                     let b = bytes[i]
-                    switch stack[stack.count - 1] {
-                    case .object(_, let dict, _, _):
+                    switch top {
+                    case .object(let f):
                         if b == 0x2C { // ','
                             i += 1
-                            try readObjectKey(stack: &stack)
+                            try readObjectKey(stack: stack)
                             expectingValue = true
                         } else if b == 0x7D { // '}'
                             i += 1
                             stack.removeLast()
-                            try attach(.object(dict))
+                            try attach(.object(f.dict))
                             expectingValue = false
                         } else {
                             throw SyntaxError(message: "Expected ',' or '}' in object at byte \(i).")
                         }
-                    case .array(_, let items):
+                    case .array(let f):
                         if b == 0x2C { // ','
                             i += 1
                             expectingValue = true
                         } else if b == 0x5D { // ']'
                             i += 1
                             stack.removeLast()
-                            try attach(.array(items))
+                            try attach(.array(f.items))
                             expectingValue = false
                         } else {
                             throw SyntaxError(message: "Expected ',' or ']' in array at byte \(i).")
@@ -269,7 +274,7 @@ enum PresetJSONScanner {
             }
         }
 
-        private mutating func readObjectKey(stack: inout [Container]) throws {
+        private mutating func readObjectKey(stack: [Container]) throws {
             skipWhitespace()
             guard i < bytes.count, bytes[i] == 0x22 else {
                 throw SyntaxError(message: "Expected object property name at byte \(i).")
@@ -281,38 +286,37 @@ enum PresetJSONScanner {
             }
             i += 1
 
-            let last = stack.count - 1
-            guard case .object(let p, let dict, var keys, _) = stack[last] else {
+            guard case .object(let f)? = stack.last else {
                 throw SyntaxError(message: "Internal parser error.")
             }
             if !stopLexicalScan {
                 if hasLoneSurrogate {
                     findings.append(PresetFormatFinding(
                         code: "file.text",
-                        path: p,
+                        path: f.path,
                         message: "A text holds half of a surrogate pair (\\ud800–\\udfff on its own), which is no character."
                     ))
                 }
                 if key.unicodeScalars.count > PresetJSONScanner.maxKeyLength {
                     findings.append(PresetFormatFinding(
                         code: "file.longKey",
-                        path: p,
+                        path: f.path,
                         message: "A field name is longer than \(PresetJSONScanner.maxKeyLength) characters."
                     ))
                     stopLexicalScan = true
                 } else {
-                    if keys.contains(key) {
-                        let at = PresetJSONScanner.join(p, key)
+                    if f.keys.contains(key) {
+                        let at = PresetJSONScanner.join(f.path, key)
                         findings.append(PresetFormatFinding(
                             code: "file.duplicateKey",
                             path: at,
                             message: "\(at) is there twice."
                         ))
                     }
-                    keys.insert(key)
+                    f.keys.insert(key)
                 }
             }
-            stack[last] = .object(path: p, dict: dict, keys: keys, pendingKey: key)
+            f.pendingKey = key
         }
 
         private mutating func skipWhitespace() {

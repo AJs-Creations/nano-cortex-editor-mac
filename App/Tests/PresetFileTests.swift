@@ -82,14 +82,13 @@ final class PresetFileTests: XCTestCase {
             let readsAfterExport = await rig.pedal.bypassedReads
             XCTAssertEqual(readsAfterExport, 0)
 
-            // Now scramble the pedal's current sound completely so import must rebuild everything!
+            // Now scramble the pedal's current preset-scoped sound completely so import must rebuild everything!
+            // Keep shared cab slot mic/position at Ribbon 160 pos 5 (live-edit import never silently mutates shared cab slots).
             await rig.pedal.mutate { s in
                 s.amp = [.gain: 20, .bass: 20, .mid: 20, .treble: 20, .level: 20]
                 s.captureSlot = 1
                 s.captureVolumeRaw = 200
                 s.cabSlot = 1
-                s.cabMic = "Dynamic 57"
-                s.cabPosition = 1
                 s.cabLevelDb = -12.0
                 s.cabHighPassHz = 20
                 s.cabLowPassHz = 20000
@@ -232,31 +231,37 @@ final class PresetFileTests: XCTestCase {
 
     func testMidImportPresetChangeAbortsCleanly() async throws {
         try await StoreRig.with { rig in
-            rig.store.importSettleMs = 5
+            // Pause briefly after model select (type 136) so we can trigger a real mid-import footswitch switch
+            // between writes (without artificially releasing a stale already-transmitted packet after the switch).
+            rig.store.importSettleMs = 250
+            await rig.pedal.rememberPresets()
             let bluesData = try formatExample("blues-club.nano-preset.json")
 
-            // Hold FX param writes (type 99) so we can trigger a footswitch preset change mid-import.
-            rig.gate.hold(99)
             let importTask = Task {
                 await rig.store.importPreset(data: bluesData, fileName: "blues-club.nano-preset.json", showReportSheet: false)
             }
 
-            // Wait until the first FX param write reaches the gate.
-            try await rig.until("FX param write reaches gate") { rig.gate.arrived(99) >= 1 }
+            // Wait until the first FX model select (136) has completed on preset 2 and import is settling before type 99.
+            try await rig.until("FX model select sent on preset 2") { rig.gate.arrived(136) >= 1 }
+            let fxWritesBeforeSwitch = rig.gate.arrived(99)
 
-            // User steps on a footswitch on the pedal -> switches to preset 5!
-            await rig.footswitch(5)
-            try await Task.sleep(for: .milliseconds(30))
-            rig.gate.open()
+            // User steps on a footswitch on the pedal -> switches to preset 5 (reloading preset 5's clean sound)!
+            await rig.pedal.pressFootswitch(to: 5)
 
             let report = await importTask.value
+            try await rig.settled()
             XCTAssertEqual(report.status, .aborted, "Import must abort when pedal switches presets mid-import")
             XCTAssertTrue(report.summary.lowercased().contains("switched presets"))
             let bypassedAfterAbort = await rig.pedal.bypassedReads
             XCTAssertEqual(bypassedAfterAbort, 0)
-            // Never sent Save or expression assignments to the new preset!
+
+            // Zero FX param writes leaked onto preset 6, and preset 6 stays 100% clean and untouched!
+            XCTAssertEqual(rig.gate.arrived(99), fxWritesBeforeSwitch, "No queued FX param writes may leak after preset switch")
             let finalState = await rig.pedal.state
             XCTAssertEqual(finalState.presetIndex, 5)
+            XCTAssertFalse(finalState.dirty, "Preset 6 must remain clean after mid-import preset switch")
+            XCTAssertEqual(finalState.amp[.gain], 65, "Preset 6 amp gain must stay untouched")
+            XCTAssertNil(finalState.fxParams[.pre1], "Preset 6 FX params must stay untouched")
             XCTAssertNil(finalState.expression[5], "Expression assignments from aborted import must not land on preset 6")
         }
     }
@@ -282,6 +287,228 @@ final class PresetFileTests: XCTestCase {
             let report = await importTask.value
             XCTAssertEqual(report.status, .aborted, "Import must abort on mid-import disconnect")
             XCTAssertTrue(report.summary.lowercased().contains("connection"))
+        }
+    }
+
+    // MARK: - Review findings regression tests (P0-1, P0-2, P1-3, P1-4, P1-5)
+
+    /// P0-1: Import must NEVER silently send a persistent shared cab-slot mic/position write (type 94 field 3),
+    /// and must report the unapplied mic/position clearly.
+    func testImportNeverMutatesSharedCabSlotMicAndReportsUnapplied() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 10
+            // Slot 2 ("412 Greenback") starts with Dynamic 57 pos 1.
+            await rig.pedal.mutate { s in
+                s.cabSlot = 2
+                s.cabMic = "Dynamic 57"
+                s.cabPosition = 1
+            }
+            _ = await rig.store.refreshState()
+            try await rig.settled()
+
+            let handData = try formatExample("hand-written.nano-preset.json")
+            // hand-written asks for "412 V30" (slot 1) with mic "Dynamic 57", position 2 (slot currently has pos 1).
+            let before = await rig.sent()
+            let report = await rig.store.importPreset(data: handData, fileName: "hand-written.nano-preset.json", showReportSheet: false)
+
+            // Assert ZERO type-94 writes carried field 3 (cabMicPosition)!
+            let writes = await rig.pedal.writes.dropFirst(before)
+            let micWrites = writes.filter { bytes in
+                Frame.type(of: bytes) == 94 && (Frame.body(of: bytes).map { ProtoFields.parse($0).message(3) != nil } ?? false)
+            }
+            XCTAssertEqual(micWrites.count, 0, "Live-edit import must NEVER silently mutate shared cab slot mic/position")
+            let pedalPos = await rig.pedal.state.cabPosition
+            XCTAssertEqual(pedalPos, 1, "Shared cab slot position must remain untouched")
+            XCTAssertEqual(report.status, .appliedWithWarnings)
+            XCTAssertTrue(report.unapplied.contains { $0.lowercased().contains("mic") || $0.lowercased().contains("position") },
+                          "Report must explain that shared cab mic/position was not changed automatically: \(report.unapplied)")
+        }
+    }
+
+    /// P0-1b: If cab slot select (type 28) fails, import must NOT send cab tone writes (type 94) to the old cab slot.
+    func testFailedCabSelectSkipsCabToneWrites() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            let handData = try formatExample("hand-written.nano-preset.json")
+            // Fail the first type-28 (cabSelect) write.
+            rig.gate.fail(28, 1)
+            let before = await rig.sent()
+            let report = await rig.store.importPreset(data: handData, fileName: "hand-written.nano-preset.json", showReportSheet: false)
+            let types = await rig.types(since: before)
+            XCTAssertFalse(types.contains(94), "Failed cabSelect must not send type-94 cab writes to the old slot")
+            XCTAssertEqual(report.status, .appliedWithWarnings)
+            XCTAssertTrue(report.unapplied.contains { $0.contains("Cab slot") })
+        }
+    }
+
+    /// P0-2: Mid-import preset switch must leave the newly loaded preset completely untouched (zero leaked writes, clean dirty flag).
+    func testMidImportPresetChangeLeavesNewPresetCompletelyClean() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            await rig.pedal.rememberPresets()
+            let bluesData = try formatExample("blues-club.nano-preset.json")
+            let targetPreset = 5
+
+            // Hold library read (type 76, non-mutating) so we trigger a real footswitch switch to preset 5
+            // before any preset edit goes out, and ensure zero writes leak onto preset 5 even after its state loads.
+            rig.gate.hold(76)
+            let importTask = Task {
+                await rig.store.importPreset(data: bluesData, fileName: "blues-club.nano-preset.json", showReportSheet: false)
+            }
+            try await rig.until("Library request reaches gate") { rig.gate.arrived(76) >= 1 }
+            await rig.pedal.pressFootswitch(to: targetPreset)
+            try await Task.sleep(for: .milliseconds(30))
+            rig.gate.open()
+
+            let report = await importTask.value
+            try await rig.settled()
+            XCTAssertEqual(report.status, .aborted)
+            let st = await rig.pedal.state
+            XCTAssertEqual(st.presetIndex, targetPreset)
+            XCTAssertFalse(st.dirty, "Preset 6 must NOT be dirtied by any leaked write from the aborted import")
+            XCTAssertEqual(st.amp[.gain], 60 + targetPreset, "Preset 6 amp gain must stay untouched")
+            XCTAssertNil(st.expression[targetPreset], "Preset 6 expression must stay untouched")
+        }
+    }
+
+    /// P1-3a: Switching presets while stopping an audition must abort import instead of retargeting onto the new preset.
+    func testPresetSwitchDuringAuditionStopAbortsImport() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            await rig.pedal.rememberPresets()
+            _ = await rig.store.ensureLibrary()
+            let started = await rig.store.startIRPreview(IRRef(factory: true, index: 0, name: "412 V30"))
+            XCTAssertTrue(started)
+
+            let handData = try formatExample("hand-written.nano-preset.json")
+            // Hold type 148 (stop audition) so we can switch presets during the stop!
+            rig.gate.hold(148)
+            let importTask = Task {
+                await rig.store.importPreset(data: handData, fileName: "hand-written.nano-preset.json", showReportSheet: false)
+            }
+            try await rig.until("Stop audition reaches gate") { rig.gate.arrived(148) >= 1 }
+            await rig.pedal.pressFootswitch(to: 4)
+            try await Task.sleep(for: .milliseconds(30))
+            rig.gate.open()
+
+            let report = await importTask.value
+            try await rig.settled()
+            XCTAssertEqual(report.status, .aborted, "Preset switch during audition stop must abort, never retarget")
+            let st = await rig.pedal.state
+            XCTAssertEqual(st.presetIndex, 4)
+            XCTAssertFalse(st.dirty, "New preset must not receive any edits from the retargeted import")
+            XCTAssertEqual(st.amp[.gain], 64, "New preset amp gain must remain untouched")
+        }
+    }
+
+    /// P1-3b: Disconnecting during the final expression read-back must abort, never report success.
+    func testDisconnectDuringFinalExpressionReadAbortsImport() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            let bluesData = try formatExample("blues-club.nano-preset.json")
+
+            // Hold type 60 (expression read-back after type 62 write).
+            rig.gate.hold(60)
+            let importTask = Task {
+                await rig.store.importPreset(data: bluesData, fileName: "blues-club.nano-preset.json", showReportSheet: false)
+            }
+            try await rig.until("Final expression read reaches gate") { rig.gate.arrived(60) >= 1 }
+            let disc = Task { await rig.store.disconnect() }
+            try await Task.sleep(for: .milliseconds(20))
+            rig.gate.open()
+            await disc.value
+
+            let report = await importTask.value
+            XCTAssertEqual(report.status, .aborted, "Disconnect during final expression read must abort, never report success")
+            XCTAssertFalse(rig.store.dirty)
+        }
+    }
+
+    /// P1-4: Dropped FX read-back (type 137 unanswered) must NOT compare optimistic local writes against themselves;
+    /// it must report the active effects as unverified.
+    func testDroppedFXReadbackReportsUnverifiedInsteadOfPassingSilently() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            var hooks = await rig.pedal.hooks
+            hooks.dropFXReads = true
+            await rig.pedal.setHooks(hooks)
+
+            let handData = try formatExample("hand-written.nano-preset.json")
+            let report = await rig.store.importPreset(data: handData, fileName: "hand-written.nano-preset.json", showReportSheet: false)
+            XCTAssertEqual(report.status, .appliedWithWarnings)
+            XCTAssertTrue(report.unapplied.contains { $0.contains("Pre FX 1") && $0.lowercased().contains("could not be read back") },
+                          "Dropped FX read-back must be reported as unverified, not silently passed: \(report)")
+        }
+    }
+
+    /// P1-4b: Missing cab (96) and expression (61) read-back replies must report unverified instead of passing silently.
+    func testLostCabAndExpressionReadbackReportsUnverified() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            // Lose type 96 (cab settings reply) and type 61 (expression read reply).
+            await rig.pedal.setLostReplies([96, 61])
+
+            // Use blues-club (which has expression) but match its cab to slot 1 ("412 V30") so cab read-back runs too.
+            let raw = try String(contentsOf: Self.repoRoot.appending(path: "format/examples/blues-club.nano-preset.json"), encoding: .utf8)
+                .replacingOccurrences(of: "412 Brit TV GB75Hz '69", with: "412 V30")
+            let report = await rig.store.importPreset(data: Data(raw.utf8), fileName: "blues-club-v30.json", showReportSheet: false)
+            XCTAssertEqual(report.status, .appliedWithWarnings)
+            XCTAssertTrue(report.unapplied.contains { $0.lowercased().contains("cab/ir tone") && $0.lowercased().contains("could not be read back") },
+                          "Missing cab read-back must be reported as unverified: \(report.unapplied)")
+            XCTAssertTrue(report.unapplied.contains { $0.lowercased().contains("expression") && $0.lowercased().contains("could not be read back") },
+                          "Missing expression read-back must be reported as unverified: \(report.unapplied)")
+        }
+    }
+
+    /// P1-6: Bounded file reader rejects oversized files off the main thread without reading them fully into RAM.
+    func testBoundedFileReaderRejectsOversizedFile() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "nano-bounded-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let bigURL = dir.appending(path: "huge.json")
+        FileManager.default.createFile(atPath: bigURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: bigURL)
+        try handle.truncate(atOffset: UInt64(NanoPresetChecker.maxBytesBackup + 1024))
+        try handle.close()
+
+        do {
+            _ = try await PresetFileReader.readBounded(url: bigURL)
+            XCTFail("Expected PresetFileReadError.tooLarge")
+        } catch let err as PresetFileReadError {
+            XCTAssertEqual(err, .tooLarge(maxBytes: NanoPresetChecker.maxBytesBackup))
+        }
+    }
+
+    /// P1-5: Bypassed cab must still apply cab tone (level/HPF/LPF), and null FX slots with an installed model on the pedal
+    /// must clearly report the firmware limitation while turning the slot off.
+    func testBypassedCabAppliesToneAndNullFXReportsHardwareLimitation() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            // Start with cab ON at -12 dB / 20 Hz / 20 kHz, and post2 ON with Analog Delay.
+            await rig.pedal.mutate { s in
+                s.cabSlot = 1
+                s.cabLevelDb = -12.0
+                s.cabHighPassHz = 20
+                s.cabLowPassHz = 20000
+                s.fxOn[.post2] = true
+            }
+            _ = await rig.store.refreshState()
+            try await rig.settled()
+
+            // everything-off.json has cab.on = false, level = 0 dB, highPass = 80 Hz, lowPass = 9000 Hz, and all 5 FX = null.
+            let offData = try Data(contentsOf: Self.repoRoot.appending(path: "format/tests/valid/everything-off.json"))
+            let report = await rig.store.importPreset(data: offData, fileName: "everything-off.json", showReportSheet: false)
+
+            let st = await rig.pedal.state
+            XCTAssertEqual(st.cabSlot, 0, "Cab must be bypassed")
+            XCTAssertEqual(st.cabLevelDb, 0.0, accuracy: 0.2, "Bypassed cab level must still be applied")
+            XCTAssertEqual(st.cabHighPassHz, 80.0, accuracy: 2.0, "Bypassed cab high pass must still be applied")
+            XCTAssertEqual(st.cabLowPassHz, 9000.0, accuracy: 25.0, "Bypassed cab low pass must still be applied")
+            XCTAssertEqual(st.fxOn[.post2], false, "Null FX slot must be switched off")
+            XCTAssertEqual(report.status, .appliedWithWarnings)
+            XCTAssertTrue(report.warnings.contains { $0.contains("Post FX 2") } || report.unapplied.contains { $0.contains("Post FX 2") },
+                          "Report must note that firmware keeps the previous model installed in bypassed null FX slot: \(report)")
         }
     }
 }

@@ -2,13 +2,18 @@
 //
 // Export builds a NanoCore `PresetExportSnapshot` (referencing captures only,
 // keeping factory cab mic+position, never querying bypassed effects, never
-// including serial/pedal name) and writes canonical JSON.
+// including serial/pedal name, reporting fractional gate raw rounding or unknown
+// cab tone rather than inventing raw values) and writes canonical JSON.
 //
 // Import validates strictly via `NanoPresetChecker` before touching the pedal,
-// applies every part of the sound — including switched-off effects — under the
-// preset-change lock, never queries bypassed effect values (crash risk on real
-// hardware), never auto-saves, reads back to verify against the imported file,
-// and keeps the preset marked unsaved for the user to Save / Save as / Discard.
+// locks onto the target preset + Session presetGeneration BEFORE the first await
+// (including audition stop) through final read-back, applies every preset-scoped
+// part of the sound — including switched-off effects and bypassed cab tone —
+// NEVER silently mutates shared persistent cab-slot mic/position (DECISIONS #11),
+// NEVER queries bypassed effect values (crash risk on real hardware), NEVER
+// auto-saves, requires fresh read-back replies (never comparing optimistic local
+// writes against themselves), and keeps the preset marked unsaved for the user
+// to choose Save / Save as / Discard.
 
 import Foundation
 import NanoCore
@@ -71,12 +76,12 @@ extension PedalStore {
 
     /// Builds canonical `nano-preset` JSON data for the currently loaded preset.
     /// Never queries bypassed effect values (crash risk on real hardware) and never writes to the pedal.
-    func buildCurrentPresetExportData(exportedAt: Date = Date()) async -> Result<(data: Data, suggestedName: String), PresetExportError> {
+    func buildCurrentPresetExportData(exportedAt: Date = Date()) async -> Result<(data: Data, suggestedName: String, warnings: [String]), PresetExportError> {
         if let refusal = presetFileRefusal {
             return .failure(PresetExportError(message: refusal))
         }
         let sound = currentSound, conn = firstRead.number
-        guard let activeSession = session, let st = state else {
+        guard let activeSession = session, state != nil else {
             return .failure(PresetExportError(message: "Connect your Nano Cortex to export a preset."))
         }
 
@@ -148,8 +153,8 @@ extension PedalStore {
             appVersion: appVersion,
             exportedAt: exportedAt
         )
-        let data = PresetExporter.exportData(snapshot)
-        return .success((data: data, suggestedName: PresetFileName.suggested(for: name)))
+        let output = PresetExporter.export(snapshot)
+        return .success((data: output.data, suggestedName: PresetFileName.suggested(for: name), warnings: output.warnings))
     }
 
     /// Writes the current preset export JSON to `url` atomically.
@@ -164,8 +169,10 @@ extension PedalStore {
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try payload.data.write(to: url, options: .atomic)
+                for w in payload.warnings { append("Export note: \(w)") }
+                let note = payload.warnings.isEmpty ? "" : " (\(payload.warnings.count) note\(payload.warnings.count == 1 ? "" : "s") in Activity log)"
                 append("Exported preset \(presetIndex + 1) to \(url.lastPathComponent)")
-                toast("Exported \(url.lastPathComponent)")
+                toast("Exported \(url.lastPathComponent)\(note)")
                 return nil
             } catch {
                 let msg = "Could not write \(url.lastPathComponent): \(error.localizedDescription)"
@@ -176,10 +183,11 @@ extension PedalStore {
         }
     }
 
-    // MARK: - Import (unsaved live edits only — NEVER auto-saves!)
+    // MARK: - Import (unsaved live edits only — NEVER auto-saves, NEVER mutates shared cab slots!)
 
     /// Imports a `nano-preset` JSON file as unsaved live edits onto the currently loaded preset.
-    /// Never calls Save, Save as, or Rename. Aborts immediately if the preset changes or link drops.
+    /// Never calls Save, Save as, or Rename, and never sends persistent shared cab-slot mic/position writes.
+    /// Aborts immediately if the preset changes or link drops at ANY point (including audition stop and final read-back).
     @discardableResult
     func importPreset(data: Data, fileName: String? = nil, showReportSheet: Bool = true) async -> PresetImportReport {
         func finish(_ report: PresetImportReport) -> PresetImportReport {
@@ -243,35 +251,8 @@ extension PedalStore {
             ))
         }
 
-        // Stop any running audition first, then re-check guards and capture preset-change lock.
-        if let auditionStop = await auditionRefusal("Preset import") {
-            append("Import refused: \(auditionStop)")
-            toast(auditionStop)
-            return finish(PresetImportReport(
-                status: .failed,
-                presetName: fileName ?? "Preset",
-                fileName: fileName,
-                summary: auditionStop,
-                errors: [],
-                warnings: [],
-                unapplied: [],
-                mismatches: []
-            ))
-        }
-        if let refusal = presetFileRefusal {
-            toast(refusal)
-            return finish(PresetImportReport(
-                status: .failed,
-                presetName: fileName ?? "Preset",
-                fileName: fileName,
-                summary: refusal,
-                errors: [],
-                warnings: [],
-                unapplied: [],
-                mismatches: []
-            ))
-        }
-
+        // Capture target preset identity & Session preset-generation lock BEFORE the very first await
+        // (including audition stop), so a preset change or disconnect at ANY point aborts cleanly.
         let sound = currentSound
         let conn = firstRead.number
         guard let activeSession = session else {
@@ -279,9 +260,11 @@ extension PedalStore {
             toast(msg)
             return finish(PresetImportReport(status: .failed, presetName: fileName ?? "Preset", fileName: fileName, summary: msg, errors: [], warnings: [], unapplied: [], mismatches: []))
         }
+        let generation = await activeSession.currentPresetGeneration
 
-        func stillLocked() -> Bool {
-            session === activeSession && connected && firstRead.number == conn && stillOn(sound)
+        func stillLocked() async -> Bool {
+            guard session === activeSession, connected, firstRead.number == conn, stillOn(sound) else { return false }
+            return await activeSession.currentPresetGeneration == generation
         }
 
         func makeAbort(_ stage: String, plan: PresetImportPlan?) -> PresetImportReport {
@@ -303,9 +286,34 @@ extension PedalStore {
             ))
         }
 
+        importingPreset = true
+        defer {
+            importingPreset = false
+            importFXCapture = nil
+            importCabCapture = nil
+        }
+
+        // Stop any running audition first, then verify the preset-change lock immediately.
+        if let auditionStop = await auditionRefusal("Preset import") {
+            guard await stillLocked() else { return makeAbort("stopping preview", plan: nil) }
+            append("Import refused: \(auditionStop)")
+            toast(auditionStop)
+            return finish(PresetImportReport(
+                status: .failed,
+                presetName: fileName ?? "Preset",
+                fileName: fileName,
+                summary: auditionStop,
+                errors: [],
+                warnings: [],
+                unapplied: [],
+                mismatches: []
+            ))
+        }
+        guard await stillLocked() else { return makeAbort("stopping preview", plan: nil) }
+
         // Fetch library before planning so capture hashes/names and factory cabs resolve accurately.
         let lib = await ensureLibrary()
-        guard stillLocked() else { return makeAbort("reading library", plan: nil) }
+        guard await stillLocked() else { return makeAbort("reading library", plan: nil) }
 
         let env = PresetImportEnvironment(
             captureSlotNames: metadata?.captureNames ?? [],
@@ -337,9 +345,6 @@ extension PedalStore {
             plan = p
         }
 
-        importingPreset = true
-        defer { importingPreset = false }
-
         // Cancel any delayed post-enable FX reads so nothing fires behind our back.
         enableReads.values.forEach { $0.cancel() }
         enableReads = [:]
@@ -359,75 +364,68 @@ extension PedalStore {
 
         // Step 2: Amp knobs (all 5)
         for knob in AmpKnob.allCases {
-            guard stillLocked() else { return makeAbort("amp \(knob.rawValue)", plan: plan) }
+            guard await stillLocked() else { return makeAbort("amp \(knob.rawValue)", plan: plan) }
             if let raw = plan.ampRaw[knob] {
                 amp[knob] = raw
-                _ = await sendStep("Amp \(knob.rawValue)") { await activeSession.setAmp(knob, raw) }
+                _ = await sendStep("Amp \(knob.rawValue)") { await activeSession.setAmp(knob, raw, expectedGeneration: generation) }
             }
         }
 
         // Step 3: Capture volume + slot/bypass
-        guard stillLocked() else { return makeAbort("capture volume", plan: plan) }
+        guard await stillLocked() else { return makeAbort("capture volume", plan: plan) }
         captureVolumeDb = Capture.rawToDb(plan.captureVolumeRaw)
-        _ = await sendStep("Capture volume") { await activeSession.setCaptureVolume(raw: plan.captureVolumeRaw) }
+        _ = await sendStep("Capture volume") { await activeSession.setCaptureVolume(raw: plan.captureVolumeRaw, expectedGeneration: generation) }
 
-        guard stillLocked() else { return makeAbort("capture", plan: plan) }
+        guard await stillLocked() else { return makeAbort("capture", plan: plan) }
         switch plan.capture {
         case .bypass:
             captureOn = false
-            _ = await sendStep("Capture bypass") { await activeSession.bypassCapture() }
+            _ = await sendStep("Capture bypass") { await activeSession.bypassCapture(expectedGeneration: generation) }
         case .selectSlot(let slot, let name):
             captureOn = true; captureSlot = slot; captureFromLibrary = false; captureName = name
-            _ = await sendStep("Capture slot \(slot)") { await activeSession.selectCapture(slot: slot) }
+            _ = await sendStep("Capture slot \(slot)") { await activeSession.selectCapture(slot: slot, expectedGeneration: generation) }
         case .missing:
             break
         }
 
         // Step 4: Gate on/off + reduction raw (supports values outside 108–208 too)
-        guard stillLocked() else { return makeAbort("gate", plan: plan) }
+        guard await stillLocked() else { return makeAbort("gate", plan: plan) }
         gateOn = plan.gateOn
-        _ = await sendStep("Gate on/off") { await activeSession.setGate(on: plan.gateOn) }
-        guard stillLocked() else { return makeAbort("gate reduction", plan: plan) }
+        _ = await sendStep("Gate on/off") { await activeSession.setGate(on: plan.gateOn, expectedGeneration: generation) }
+        guard await stillLocked() else { return makeAbort("gate reduction", plan: plan) }
         gate = GateReduction(raw: plan.gateReductionRaw)
-        _ = await sendStep("Gate reduction") { await activeSession.setGateReduction(raw: plan.gateReductionRaw) }
+        _ = await sendStep("Gate reduction") { await activeSession.setGateReduction(raw: plan.gateReductionRaw, expectedGeneration: generation) }
 
-        // Step 5: Cab slot/bypass + mic/position + tone
-        guard stillLocked() else { return makeAbort("cab", plan: plan) }
+        // Step 5: Cab slot/bypass + preset-scoped tone (level/HPF/LPF).
+        // NEVER send persistent shared cab-slot mic/position writes (type 94 field 3) silently during
+        // live-edit import (DECISIONS #11): read-back verification reports any mic/position difference clearly.
+        guard await stillLocked() else { return makeAbort("cab", plan: plan) }
         switch plan.cab {
         case .bypass:
-            cab.on = false; cab.slot = 0; cab.fromLibrary = false; cab.known = []
-            _ = await sendStep("Cab bypass") { await activeSession.selectCab(slot: 0) }
-        case .selectSlot(let slot, let name, let mic, let position, let isFactory):
-            cab.on = true; cab.slot = slot; cab.fromLibrary = false; cab.name = name; cab.known = []
-            _ = await sendStep("Cab slot \(slot)") { await activeSession.selectCab(slot: slot) }
-            try? await Task.sleep(for: settle)
-            guard stillLocked() else { return makeAbort("cab settings", plan: plan) }
-
-            if isFactory, (mic != nil || position != nil) {
-                let targetMic = mic ?? cab.mic
-                let targetPos = position ?? cab.position
-                let libIndex = lib?.factoryIRs.first(where: { $0.name == name })?.index ?? cab.libraryIndex
-                if let libIndex {
-                    cab.mic = targetMic; cab.position = targetPos; cab.libraryIndex = libIndex
-                    _ = await sendStep("Cab mic/position") {
-                        await activeSession.setCabMic(libraryIndex: libIndex, cabName: name, mic: targetMic, position: targetPos)
-                    }
-                } else {
-                    let msg = "Could not apply cab microphone/position for “\(name)” because its factory library index is unknown."
-                    warnings.append(msg)
-                    unapplied.append(msg)
-                }
+            let cabSelected = await sendStep("Cab bypass") { await activeSession.selectCab(slot: 0, expectedGeneration: generation) }
+            guard await stillLocked() else { return makeAbort("cab tone", plan: plan) }
+            if cabSelected {
+                cab.on = false; cab.slot = 0; cab.fromLibrary = false; cab.known = []
+                // Cab level, high pass, and low pass are preset-scoped and still applied when cab is bypassed.
+                _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
+                guard await stillLocked() else { return makeAbort("cab high pass", plan: plan) }
+                _ = await sendStep("Cab high pass") { await activeSession.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
+                guard await stillLocked() else { return makeAbort("cab low pass", plan: plan) }
+                _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
             }
-
-            guard stillLocked() else { return makeAbort("cab tone", plan: plan) }
-            cab.levelDb = Cab.levelNormalizedToDb(Double(plan.cabLevelNorm)); cab.known.insert(.level)
-            _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm) }
-            guard stillLocked() else { return makeAbort("cab high pass", plan: plan) }
-            cab.highPassHz = Cab.normalizedToHighPass(Double(plan.cabHighPassNorm)); cab.known.insert(.highPass)
-            _ = await sendStep("Cab high pass") { await activeSession.setCabHighPass(normalized: plan.cabHighPassNorm) }
-            guard stillLocked() else { return makeAbort("cab low pass", plan: plan) }
-            cab.lowPassHz = Cab.normalizedToLowPass(Double(plan.cabLowPassNorm)); cab.known.insert(.lowPass)
-            _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm) }
+        case .selectSlot(let slot, let name, _, _, _):
+            let cabSelected = await sendStep("Cab slot \(slot)") { await activeSession.selectCab(slot: slot, expectedGeneration: generation) }
+            guard await stillLocked() else { return makeAbort("cab settings", plan: plan) }
+            if cabSelected {
+                cab.on = true; cab.slot = slot; cab.fromLibrary = false; cab.name = name; cab.known = []
+                try? await Task.sleep(for: settle)
+                guard await stillLocked() else { return makeAbort("cab tone", plan: plan) }
+                _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
+                guard await stillLocked() else { return makeAbort("cab high pass", plan: plan) }
+                _ = await sendStep("Cab high pass") { await activeSession.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
+                guard await stillLocked() else { return makeAbort("cab low pass", plan: plan) }
+                _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
+            }
         case .missing:
             break
         }
@@ -435,49 +433,51 @@ extension PedalStore {
         // Step 6: Effects (all 5 slots, INCLUDING switched-off effects; NEVER query bypassed effects!)
         var appliedBypassedBlocks: [Slot: Block] = [:]
         for slot in Slot.allCases {
-            guard stillLocked() else { return makeAbort(slot.title, plan: plan) }
+            guard await stillLocked() else { return makeAbort(slot.title, plan: plan) }
             guard let action = plan.effects[slot] else { continue }
             switch action {
             case .empty:
                 var b = blocks[slot] ?? Block(model: nil, on: false)
-                b.model = nil; b.unknownId = nil; b.on = false; b.reset(preset: nil)
+                b.on = false
                 blocks[slot] = b
-                _ = await sendStep("\(slot.title) off") { await activeSession.setFX(slot, on: false) }
+                _ = await sendStep("\(slot.title) off") { await activeSession.setFX(slot, on: false, expectedGeneration: generation) }
             case .skipNewer:
                 break
             case .apply(let model, let on, let unread, let wireFloats, let uiValues):
                 // If target is OFF and currently ON, switch OFF first so no 137 read can ever fire for it.
                 if !on, blocks[slot]?.on == true {
-                    _ = await sendStep("\(slot.title) off") { await activeSession.setFX(slot, on: false) }
-                    guard stillLocked() else { return makeAbort(slot.title, plan: plan) }
+                    _ = await sendStep("\(slot.title) off") { await activeSession.setFX(slot, on: false, expectedGeneration: generation) }
+                    guard await stillLocked() else { return makeAbort(slot.title, plan: plan) }
                 }
 
-                // Always select model so we never assume an "Empty" or existing preset has the same model/defaults.
+                // Always select model when differing so we never assume an "Empty" or existing preset has the same model/defaults.
                 let modelChanged = blocks[slot]?.model?.id != model.id || blocks[slot]?.unknownId != nil
                 if modelChanged {
-                    _ = await sendStep("\(slot.title) model \(model.name)") { await activeSession.setFXModel(slot, model) }
+                    _ = await sendStep("\(slot.title) model \(model.name)") { await activeSession.setFXModel(slot, model, expectedGeneration: generation) }
                     try? await Task.sleep(for: settle)
-                    guard stillLocked() else { return makeAbort("\(slot.title) parameters", plan: plan) }
+                    guard await stillLocked() else { return makeAbort("\(slot.title) parameters", plan: plan) }
                 }
 
                 // Write every parameter in wire order (even when `on == false`!).
                 let sortedParams = model.params.sorted { $0.wireIndex < $1.wireIndex }
                 for p in sortedParams {
-                    guard stillLocked() else { return makeAbort("\(slot.title) \(p.name)", plan: plan) }
+                    guard await stillLocked() else { return makeAbort("\(slot.title) \(p.name)", plan: plan) }
                     let norm: Float = p.wireIndex < wireFloats.count
                         ? wireFloats[p.wireIndex]
                         : FXParams.normalized(p.defaultValue, meta: p.meta)
                     _ = await sendStep("\(slot.title) \(p.name)") {
-                        await activeSession.setFXParam(slot, index: p.wireIndex, normalized: norm)
+                        await activeSession.setFXParam(slot, index: p.wireIndex, normalized: norm, expectedGeneration: generation)
                     }
                 }
 
                 // Apply final on/off state.
-                guard stillLocked() else { return makeAbort("\(slot.title) on/off", plan: plan) }
-                _ = await sendStep("\(slot.title) \(on ? "on" : "off")") { await activeSession.setFX(slot, on: on) }
+                guard await stillLocked() else { return makeAbort("\(slot.title) on/off", plan: plan) }
+                _ = await sendStep("\(slot.title) \(on ? "on" : "off")") { await activeSession.setFX(slot, on: on, expectedGeneration: generation) }
 
                 var b = Block(model: model, on: on, values: uiValues, unknownId: nil, preset: sound.preset)
-                b.loaded = !unread
+                // Only bypassed effects keep local written values as display/re-export memory (they cannot be read back);
+                // active effects stay unloaded until a fresh read-back reply confirms them in Step 9.
+                b.loaded = !on && !unread
                 b.fromSaved = false
                 b.preset = sound.preset
                 blocks[slot] = b
@@ -487,22 +487,24 @@ extension PedalStore {
 
         // Step 7: Tempo
         if plan.applyTempo {
-            guard stillLocked() else { return makeAbort("tempo", plan: plan) }
+            guard await stillLocked() else { return makeAbort("tempo", plan: plan) }
             if tempo23 {
                 setTempo(plan.tempoBpm, live: false)
                 await flushTempo()
+                guard await stillLocked() else { return makeAbort("tempo", plan: plan) }
             } else {
                 presetTempo = plan.tempoBpm
                 pedalPlays(plan.tempoBpm)
-                _ = await sendStep("Tempo") { await activeSession.setTempo(bpm: plan.tempoBpm, live: false) }
+                _ = await sendStep("Tempo") { await activeSession.setTempo(bpm: plan.tempoBpm, live: false, expectedGeneration: generation) }
             }
         }
 
         // Step 8: Expression assignments (only when present in JSON)
         if let exp = plan.expression {
-            guard stillLocked() else { return makeAbort("expression assignments", plan: plan) }
+            guard await stillLocked() else { return makeAbort("expression assignments", plan: plan) }
             do {
-                let ok = try await activeSession.saveExpression(index: sound.preset, exp)
+                let ok = try await activeSession.saveExpression(index: sound.preset, exp, expectedGeneration: generation)
+                guard await stillLocked() else { return makeAbort("expression assignments", plan: plan) }
                 if ok {
                     expression = exp
                     expressionPreset = sound.preset
@@ -511,17 +513,21 @@ extension PedalStore {
                     warnings.append(msg)
                     unapplied.append(msg)
                 }
+            } catch TransportError.presetChanged {
+                return makeAbort("expression assignments", plan: plan)
             } catch {
+                guard await stillLocked() else { return makeAbort("expression assignments", plan: plan) }
                 let msg = "Expression pedal assignments could not be written."
                 warnings.append(msg)
                 unapplied.append(msg)
             }
         }
 
-        // Step 9: Read back & confirm against the imported preset (NEVER querying bypassed effects!).
-        guard stillLocked() else { return makeAbort("read-back", plan: plan) }
+        // Step 9: Fresh read-back & confirm against the imported preset
+        // (NEVER querying bypassed effects; NEVER comparing optimistic local writes against themselves!).
+        guard await stillLocked() else { return makeAbort("read-back", plan: plan) }
         try? await Task.sleep(for: settle)
-        guard stillLocked() else { return makeAbort("read-back", plan: plan) }
+        guard await stillLocked() else { return makeAbort("read-back", plan: plan) }
 
         if !writeFailures.isEmpty {
             let msg = "Some changes could not be sent to the pedal: \(writeFailures.joined(separator: ", "))."
@@ -529,13 +535,19 @@ extension PedalStore {
             unapplied.append(msg)
         }
 
+        var freshFXReplies: [Slot: [Float]] = [:]
+        var freshCabReply: CabSettings? = nil
+        importFXCapture = { slot, floats in freshFXReplies[slot] = floats }
+        importCabCapture = { settings in freshCabReply = settings }
+
         var mismatches: [PresetImportMismatch] = []
         do {
             let readState = try await activeSession.stateFromNow()
-            guard stillLocked(), readState.presetIndex == sound.preset else {
+            guard await stillLocked(), readState.presetIndex == sound.preset else {
                 return makeAbort("read-back verification", plan: plan)
             }
             _ = await applyState(readState, presetLoad: false)
+            guard await stillLocked() else { return makeAbort("read-back verification", plan: plan) }
 
             // Restore our live-written bypassed blocks so they stay marked loaded/known for re-export
             // without ever querying them on the pedal.
@@ -547,7 +559,7 @@ extension PedalStore {
                 }
             }
 
-            // Explicitly read ONLY active (on == true) known effects that have parameters.
+            // Explicitly request FRESH read-back ONLY for active (on == true) known effects with parameters.
             // NEVER query an effect that is switched off!
             let activeSlots: [Slot] = Slot.allCases.filter { slot in
                 guard readState.fx[slot.rawValue]?.on == true,
@@ -557,69 +569,72 @@ extension PedalStore {
                 return true
             }
             if !activeSlots.isEmpty {
+                freshFXReplies = [:]
                 await activeSession.readFXParams(activeSlots, replacing: true, asked: live.edits.asked())
                 let fxDeadline = Date().addingTimeInterval(3.0)
-                while Date() < fxDeadline && stillLocked() {
+                while Date() < fxDeadline {
+                    guard await stillLocked() else { break }
                     let reads = await activeSession.fxReads
                     if reads.pending == nil && reads.queued.isEmpty && !reads.draining { break }
                     try? await Task.sleep(for: .milliseconds(15))
                 }
             }
+            guard await stillLocked() else { return makeAbort("FX read-back", plan: plan) }
 
-            // Refresh cab tone if cab is on from a slot.
+            // Request a FRESH cab tone reply (type 95 -> 96) if cab is on from a slot.
             if readState.cabOn && !readState.cabFromLibrary && readState.cabSlot > 0 {
+                freshCabReply = nil
                 cab.known = []
-                askForCab()
-                let cabDeadline = Date().addingTimeInterval(1.5)
-                while !cab.loaded && Date() < cabDeadline && stillLocked() {
+                askForCab(again: 0)
+                let cabDeadline = Date().addingTimeInterval(1.6)
+                while freshCabReply == nil && Date() < cabDeadline {
+                    guard await stillLocked() else { break }
                     try? await Task.sleep(for: .milliseconds(15))
                 }
             }
+            guard await stillLocked() else { return makeAbort("cab read-back", plan: plan) }
 
-            guard stillLocked() else { return makeAbort("read-back verification", plan: plan) }
-
+            // Request a FRESH expression reply (type 60 -> 61) if expression was imported.
             var readExpr: ExpressionAssignments? = nil
             if plan.expression != nil {
-                readExpr = try? await activeSession.readExpression(index: sound.preset)
-                if let readExpr, stillLocked() {
-                    expression = readExpr
+                do {
+                    let fresh = try await activeSession.readExpression(index: sound.preset)
+                    guard await stillLocked() else { return makeAbort("expression read-back", plan: plan) }
+                    expression = fresh
                     expressionPreset = sound.preset
+                    readExpr = fresh
+                } catch {
+                    guard await stillLocked() else { return makeAbort("expression read-back", plan: plan) }
+                    // Left nil so verification reports expression as unverified rather than passing silently.
                 }
             }
 
-            var activeWire: [Slot: [Float]] = [:]
-            for slot in activeSlots {
-                if let b = blocks[slot], b.valuesKnown(preset: sound.preset), let floats = b.model?.wireFloats(b.values) {
-                    activeWire[slot] = floats
-                }
-            }
-
-            let readCab: CabSettings? = (cab.on && !cab.fromLibrary && cab.slot > 0 && cab.loaded)
-                ? CabSettings(
-                    libraryIndex: cab.libraryIndex,
-                    name: cab.name,
-                    mic: cab.mic,
-                    position: cab.position,
-                    positionFromRecord: cabPositionFromRecord,
-                    levelDb: cab.levelDb,
-                    highPassHz: cab.highPassHz,
-                    lowPassHz: cab.lowPassHz
-                )
-                : nil
+            guard await stillLocked() else { return makeAbort("final verification", plan: plan) }
 
             let readback = PresetImportReadback(
                 state: readState,
-                cab: readCab,
-                activeFXWireFloats: activeWire,
+                cab: freshCabReply,
+                activeFXWireFloats: freshFXReplies,
                 tempo: presetTempo ?? readState.tempo,
                 expression: readExpr
             )
-            mismatches = PresetImportVerification.compare(plan: plan, actual: readback)
+            let verification = PresetImportVerification.verify(plan: plan, actual: readback, verifyCabMic: false)
+            mismatches = verification.mismatches
+            for item in verification.unverified {
+                warnings.append(item)
+                unapplied.append(item)
+            }
+            for note in verification.notes {
+                warnings.append(note)
+            }
         } catch {
-            guard stillLocked() else { return makeAbort("read-back", plan: plan) }
+            guard await stillLocked() else { return makeAbort("read-back", plan: plan) }
             let msg = "Changes were sent, but the pedal could not be read back to confirm every setting."
             warnings.append(msg)
+            unapplied.append(msg)
         }
+
+        guard await stillLocked() else { return makeAbort("final verification", plan: plan) }
 
         // Keep preset marked unsaved so the user explicitly chooses Save / Save as / Discard.
         dirty = true
