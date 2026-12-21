@@ -677,7 +677,16 @@ public enum PresetImportPlanner {
         environment env: PresetImportEnvironment,
         checker: NanoPresetChecker = .shared
     ) -> PresetImportPlanResult {
-        let checked = checker.check(data)
+        plan(checked: checker.check(data), environment: env, effects: checker.effects)
+    }
+
+    /// Builds an import plan from an already-validated `PresetFormatCheckResult`
+    /// without re-parsing or re-validating raw JSON (keeps main-actor planning free of JSON parsing).
+    public static func plan(
+        checked: PresetFormatCheckResult,
+        environment env: PresetImportEnvironment,
+        effects effectRegistry: PresetEffectTable = NanoPresetChecker.shared.effects
+    ) -> PresetImportPlanResult {
         guard checked.ok else {
             let first = checked.errors.first?.message ?? "The file is not a valid preset."
             let extra = checked.errors.count > 1 ? " (\(checked.errors.count) problems in total.)" : ""
@@ -776,8 +785,8 @@ public enum PresetImportPlanner {
                 effects[slot] = .empty
                 continue
             }
-            let effEntry = fx["model"]?.stringValue.flatMap { checker.effects.byName[$0] }
-                ?? fx["id"]?.intValue.flatMap { checker.effects.byId[$0] }
+            let effEntry = fx["model"]?.stringValue.flatMap { effectRegistry.byName[$0] }
+                ?? fx["id"]?.intValue.flatMap { effectRegistry.byId[$0] }
             guard let effEntry else {
                 let idInt = fx["id"]?.intValue ?? 0
                 effects[slot] = .skipNewer(id: idInt)

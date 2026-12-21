@@ -209,6 +209,7 @@ extension PedalStore {
     }
 
     /// Reads a preset file off the main thread while enforcing the pinned target lock captured BEFORE file I/O.
+    /// Claims `importingPreset` ownership synchronously before the first await so concurrent imports cannot race.
     /// If the pedal switches presets or disconnects/reconnects while the file is loading, aborts cleanly with 0 bytes sent.
     @discardableResult
     func importPreset(
@@ -218,25 +219,61 @@ extension PedalStore {
         showReportSheet: Bool = true
     ) async -> PresetImportReport {
         let fileName = url.lastPathComponent
-        func reportFailure(_ msg: String, errors: [PresetFormatFinding] = [], status: PresetImportReport.Status = .failed) -> PresetImportReport {
+        func reportFailure(_ msg: String, errors: [PresetFormatFinding] = [], status: PresetImportReport.Status = .failed, recordReport: Bool = true) -> PresetImportReport {
             append("Import \(status == .aborted ? "aborted" : "failed"): \(msg)")
             toast(msg)
             let rep = PresetImportReport(
                 status: status, presetName: fileName, fileName: fileName,
                 summary: msg, errors: errors, warnings: [], unapplied: [], mismatches: []
             )
-            lastImportReport = rep
-            if showReportSheet { presetImportReport = rep }
+            if recordReport {
+                lastImportReport = rep
+                if showReportSheet { presetImportReport = rep }
+            }
             return rep
+        }
+
+        // Refuse immediately BEFORE claiming ownership if another import is already running or pedal isn't ready.
+        if let refusal = presetFileRefusal {
+            return reportFailure(refusal, recordReport: !importingPreset)
+        }
+        guard let initialSession = pinnedTarget?.session ?? session else {
+            return reportFailure("Connect your Nano Cortex to import a preset.")
+        }
+        let initialSound = pinnedTarget?.sound ?? currentSound
+        let initialConn = pinnedTarget?.connection ?? firstRead.number
+
+        // Claim exclusive import ownership synchronously BEFORE the first await.
+        importingPreset = true
+        defer {
+            importingPreset = false
+            importFXCapture = nil
+            importCabCapture = nil
         }
 
         let target: PresetImportTarget
         if let pinnedTarget {
             target = pinnedTarget
-        } else if let captured = await captureImportTarget() {
-            target = captured
         } else {
-            return reportFailure(presetFileRefusal ?? "Connect your Nano Cortex to import a preset.")
+            let gen = await initialSession.currentPresetGeneration
+            guard session === initialSession, connected, firstRead.number == initialConn, stillOn(initialSound) else {
+                let disconnected = !connected || session !== initialSession || firstRead.number != initialConn
+                let reason = disconnected
+                    ? "The connection to the pedal changed before reading \(fileName). Import was cancelled."
+                    : "The pedal switched presets before reading \(fileName). Import was cancelled so edits do not land on the wrong preset."
+                return reportFailure(reason, status: .aborted)
+            }
+            target = PresetImportTarget(sound: initialSound, connection: initialConn, session: initialSession, generation: gen)
+        }
+
+        // Verify pinned target BEFORE disk I/O too (e.g. if preset switched while the Open panel was up).
+        let genBeforeRead = await target.session.currentPresetGeneration
+        guard session === target.session, connected, firstRead.number == target.connection, stillOn(target.sound), genBeforeRead == target.generation else {
+            let disconnected = !connected || session !== target.session || firstRead.number != target.connection
+            let reason = disconnected
+                ? "The connection to the pedal changed before reading \(fileName). Import was cancelled."
+                : "The pedal switched presets before reading \(fileName). Import was cancelled so edits do not land on the wrong preset."
+            return reportFailure(reason, status: .aborted)
         }
 
         let data: Data
@@ -267,11 +304,12 @@ extension PedalStore {
             return reportFailure(reason, status: .aborted)
         }
 
-        return await importPreset(data: data, fileName: fileName, target: target, showReportSheet: showReportSheet)
+        return await runOwnedImport(data: data, fileName: fileName, target: target, showReportSheet: showReportSheet)
     }
 
     /// Imports a `nano-preset` JSON file as unsaved live edits onto the currently loaded preset.
     /// Never calls Save, Save as, or Rename, and never sends persistent shared cab-slot mic/position writes.
+    /// Claims `importingPreset` ownership synchronously before the first await so concurrent imports cannot race.
     /// Aborts immediately if the preset changes or link drops at ANY point (including file load, audition stop, and final read-back).
     @discardableResult
     func importPreset(
@@ -279,6 +317,73 @@ extension PedalStore {
         fileName: String? = nil,
         target pinnedTarget: PresetImportTarget? = nil,
         showReportSheet: Bool = true
+    ) async -> PresetImportReport {
+        func finishRefusal(_ summary: String, status: PresetImportReport.Status = .failed, recordReport: Bool = true) -> PresetImportReport {
+            let report = PresetImportReport(
+                status: status,
+                presetName: fileName ?? "Preset",
+                fileName: fileName,
+                summary: summary,
+                errors: [],
+                warnings: [],
+                unapplied: [],
+                mismatches: []
+            )
+            if recordReport {
+                lastImportReport = report
+                if showReportSheet { presetImportReport = report }
+            }
+            return report
+        }
+
+        if let refusal = presetFileRefusal {
+            append("Import refused: \(refusal)")
+            toast(refusal)
+            return finishRefusal(refusal, recordReport: !importingPreset)
+        }
+
+        let initialSound = pinnedTarget?.sound ?? currentSound
+        let initialConn = pinnedTarget?.connection ?? firstRead.number
+        guard let activeSession = pinnedTarget?.session ?? session else {
+            let msg = "Connect your Nano Cortex to import a preset."
+            toast(msg)
+            return finishRefusal(msg)
+        }
+
+        // Claim exclusive import ownership synchronously BEFORE the first await (generation read / detached parse).
+        importingPreset = true
+        defer {
+            importingPreset = false
+            importFXCapture = nil
+            importCabCapture = nil
+        }
+
+        let target: PresetImportTarget
+        if let pinnedTarget {
+            target = pinnedTarget
+        } else {
+            let gen = await activeSession.currentPresetGeneration
+            guard session === activeSession, connected, firstRead.number == initialConn, stillOn(initialSound) else {
+                let disconnected = !connected || session !== activeSession || firstRead.number != initialConn
+                let reason = disconnected
+                    ? "The connection to the pedal was lost before importing. Remaining changes were cancelled."
+                    : "The pedal switched presets before importing. Remaining changes were cancelled so edits do not land on the wrong preset."
+                append("Import aborted: \(reason)")
+                toast(reason)
+                return finishRefusal(reason, status: .aborted)
+            }
+            target = PresetImportTarget(sound: initialSound, connection: initialConn, session: activeSession, generation: gen)
+        }
+
+        return await runOwnedImport(data: data, fileName: fileName, target: target, showReportSheet: showReportSheet)
+    }
+
+    /// Executes the import while the caller holds exclusive `importingPreset` ownership (with `defer` cleanup).
+    private func runOwnedImport(
+        data: Data,
+        fileName: String?,
+        target: PresetImportTarget,
+        showReportSheet: Bool
     ) async -> PresetImportReport {
         func finish(_ report: PresetImportReport) -> PresetImportReport {
             lastImportReport = report
@@ -288,43 +393,10 @@ extension PedalStore {
             return report
         }
 
-        if let refusal = presetFileRefusal {
-            append("Import refused: \(refusal)")
-            toast(refusal)
-            return finish(PresetImportReport(
-                status: .failed,
-                presetName: fileName ?? "Preset",
-                fileName: fileName,
-                summary: refusal,
-                errors: [],
-                warnings: [],
-                unapplied: [],
-                mismatches: []
-            ))
-        }
-
-        // Capture target preset identity & Session preset-generation lock BEFORE any await
-        // (including off-main-actor JSON parsing and audition stop).
-        let sound: Sound
-        let conn: Int?
-        let activeSession: Session
-        let generation: UInt64
-        if let pinnedTarget {
-            sound = pinnedTarget.sound
-            conn = pinnedTarget.connection
-            activeSession = pinnedTarget.session
-            generation = pinnedTarget.generation
-        } else {
-            sound = currentSound
-            conn = firstRead.number
-            guard let s = session else {
-                let msg = "Connect your Nano Cortex to import a preset."
-                toast(msg)
-                return finish(PresetImportReport(status: .failed, presetName: fileName ?? "Preset", fileName: fileName, summary: msg, errors: [], warnings: [], unapplied: [], mismatches: []))
-            }
-            activeSession = s
-            generation = await activeSession.currentPresetGeneration
-        }
+        let sound = target.sound
+        let conn = target.connection
+        let activeSession = target.session
+        let generation = target.generation
 
         func stillLocked() async -> Bool {
             guard session === activeSession, connected, firstRead.number == conn, stillOn(sound) else { return false }
@@ -351,7 +423,8 @@ extension PedalStore {
         }
 
         // Step 1: Strict file/schema/meaning validation OFF the main actor BEFORE sending a single byte to the pedal
-        // (not even a library query or audition stop).
+        // (not even a library query or audition stop). The parsed `precheck` result is reused directly by the planner
+        // below so valid JSON is never parsed a second time on the main actor.
         let precheck = await Task.detached(priority: .userInitiated) {
             NanoPresetChecker.shared.check(data)
         }.value
@@ -392,13 +465,6 @@ extension PedalStore {
 
         guard await stillLocked() else { return makeAbort("validating file", plan: nil) }
 
-        importingPreset = true
-        defer {
-            importingPreset = false
-            importFXCapture = nil
-            importCabCapture = nil
-        }
-
         // Stop any running audition first, then verify the preset-change lock immediately.
         if let auditionStop = await auditionRefusal("Preset import") {
             guard await stillLocked() else { return makeAbort("stopping preview", plan: nil) }
@@ -433,7 +499,7 @@ extension PedalStore {
         )
 
         let plan: PresetImportPlan
-        switch PresetImportPlanner.plan(data: data, environment: env) {
+        switch PresetImportPlanner.plan(checked: precheck, environment: env) {
         case .invalid(let summary, let errors):
             append("Import rejected (\(fileName ?? "file")): \(summary)")
             toast("Could not import preset: \(summary)")

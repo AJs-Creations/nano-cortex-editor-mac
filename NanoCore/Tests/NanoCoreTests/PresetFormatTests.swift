@@ -264,6 +264,34 @@ final class PresetFormatTests: XCTestCase {
         await session.disconnect()
     }
 
+    /// Round 3 P1-2: Planner reuses an already-checked `PresetFormatCheckResult` directly without re-parsing raw JSON.
+    func testPlannerReusesPrecheckedResultWithoutReparsingRawData() throws {
+        let handData = try loadFormatFile("examples/hand-written.nano-preset.json")
+        let precheck = NanoPresetChecker.shared.check(handData)
+        XCTAssertTrue(precheck.ok)
+
+        var demo = DemoState.demo()
+        demo.captureNames[4] = "Plexi 1959 SLP"
+        let env = PresetImportEnvironment(captureSlotNames: demo.captureNames, cabSlotNames: demo.irNames, firmware: "2.3.0")
+
+        let fromChecked = PresetImportPlanner.plan(checked: precheck, environment: env)
+        let fromData = PresetImportPlanner.plan(data: handData, environment: env)
+        XCTAssertEqual(fromChecked, fromData, "plan(checked:) must produce identical results to plan(data:) without reparsing")
+
+        // Also verifies invalid & backup prechecked results are rejected directly.
+        let invalidResult = PresetFormatCheckResult(
+            ok: false, kind: nil, data: nil,
+            errors: [PresetFormatFinding(code: "file.notJson", path: "", message: "Not JSON")],
+            warnings: []
+        )
+        if case .invalid(let summary, let errors) = PresetImportPlanner.plan(checked: invalidResult, environment: env) {
+            XCTAssertEqual(summary, "Not JSON")
+            XCTAssertEqual(errors.map(\.code), ["file.notJson"])
+        } else {
+            XCTFail("Expected invalid plan result for failed precheck")
+        }
+    }
+
     // MARK: - Filename sanitization
 
     func testSuggestedFileNameSanitization() {

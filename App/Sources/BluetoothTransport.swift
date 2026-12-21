@@ -15,13 +15,84 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
 
     enum Phase: Equatable { case off, scanning, connecting(String), connected(String), reconnecting(String) }
 
+    /// Thread-safe cancellation and completion gate for a single queued BLE write.
+    /// Ensures a cancelled write never invokes CoreBluetooth `writeValue` once cancelled
+    /// before its serial-queue closure dispatches, while keeping FIFO `writeWaiters`
+    /// alignment intact if cancellation arrives after `writeValue` was already handed to CoreBluetooth.
+    final class PendingWrite: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var cancelled = false
+        private var finished: Result<Void, Error>?
+
+        /// Installs the caller's continuation. Returns `true` if still active and should be enqueued,
+        /// or `false` if already cancelled/finished (in which case `c` has already been resumed).
+        func install(_ c: CheckedContinuation<Void, Error>) -> Bool {
+            let early: Result<Void, Error>?
+            lock.lock()
+            if let finished {
+                early = finished
+            } else if cancelled {
+                let err: Result<Void, Error> = .failure(CancellationError())
+                finished = err
+                early = err
+            } else {
+                continuation = c
+                early = nil
+            }
+            lock.unlock()
+            if let early {
+                c.resume(with: early)
+                return false
+            }
+            return true
+        }
+
+        func cancel() {
+            let toResume: CheckedContinuation<Void, Error>?
+            lock.lock()
+            cancelled = true
+            if finished == nil {
+                finished = .failure(CancellationError())
+                toResume = continuation
+                continuation = nil
+            } else {
+                toResume = nil
+            }
+            lock.unlock()
+            toResume?.resume(throwing: CancellationError())
+        }
+
+        /// Checked on `queue` immediately before `writeValue`. Returns `false` if cancelled or already finished.
+        func shouldTransmit() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !cancelled && finished == nil
+        }
+
+        func finish(_ result: Result<Void, Error>) {
+            let toResume: CheckedContinuation<Void, Error>?
+            lock.lock()
+            if finished == nil {
+                finished = result
+                toResume = continuation
+                continuation = nil
+            } else {
+                toResume = nil
+            }
+            lock.unlock()
+            toResume?.resume(with: result)
+        }
+    }
+
     private let hub = NotificationHub()
-    private let queue = DispatchQueue(label: "nano.ble")
-    private var central: CBCentralManager!
+    private let queue: DispatchQueue
+    private var central: CBCentralManager?
+    private let testWriteSink: (@Sendable (Data, PendingWrite) -> Void)?
     private var peripheral: CBPeripheral?
     private var writeChar: CBCharacteristic?
     private var notifyChar: CBCharacteristic?
-    private var writeWaiters: [CheckedContinuation<Void, Error>] = []
+    private var writeWaiters: [PendingWrite] = []
     private var readyWaiters: [CheckedContinuation<Void, Error>] = []
     private var wantConnection = false
     private let lock = NSLock()
@@ -55,9 +126,24 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
 
     /// `only`: connect to this device and no other, even when it doesn't answer (the pedal test kit).
     init(memory: any PedalMemory = DefaultsPedalMemory(), only: String? = nil) {
+        self.queue = DispatchQueue(label: "nano.ble")
+        self.testWriteSink = nil
         policy = LinkPolicy(memory: memory, only: only)
         super.init()
         central = CBCentralManager(delegate: self, queue: queue)
+    }
+
+    /// Test-only initializer using a caller-provided serial queue and write sink (never creates `CBCentralManager`).
+    init(testQueue: DispatchQueue, writeSink: @escaping @Sendable (Data, PendingWrite) -> Void) {
+        self.queue = testQueue
+        self.testWriteSink = writeSink
+        self.policy = LinkPolicy(memory: NullPedalMemory())
+        super.init()
+    }
+
+    /// Test helper to deliver an incoming notification packet through the real `NotificationHub`.
+    func deliverTestNotification(_ bytes: [UInt8]) {
+        hub.yield(bytes)
     }
 
     func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }
@@ -80,12 +166,31 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     }
 
     func write(_ bytes: [UInt8]) async throws {
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            queue.async {
-                guard let p = self.peripheral, let ch = self.writeChar, p.state == .connected else { c.resume(throwing: TransportError.notConnected); return }
-                self.writeWaiters.append(c)
-                p.writeValue(Data(bytes), for: ch, type: .withResponse)
+        try Task.checkCancellation()
+        let pending = PendingWrite()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                guard pending.install(c) else { return }
+                queue.async {
+                    // Check cancellation on the BLE serial queue immediately before transmitting:
+                    // if the enclosing write task was cancelled while queued (e.g. preset change
+                    // or disconnect), never invoke CoreBluetooth writeValue.
+                    guard pending.shouldTransmit() else { return }
+                    if let sink = self.testWriteSink {
+                        sink(Data(bytes), pending)
+                        return
+                    }
+                    guard let p = self.peripheral, let ch = self.writeChar, p.state == .connected else {
+                        pending.finish(.failure(TransportError.notConnected))
+                        return
+                    }
+                    guard pending.shouldTransmit() else { return }
+                    self.writeWaiters.append(pending)
+                    p.writeValue(Data(bytes), for: ch, type: .withResponse)
+                }
             }
+        } onCancel: {
+            pending.cancel()
         }
     }
 
@@ -94,10 +199,12 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
             self.wantConnection = false
             self.life.reset()   // the store has ended its session; the didDisconnect that follows loses nothing
             self.generation += 1; self.setupToken += 1
-            self.central.stopScan()
-            if let p = self.peripheral { self.central.cancelPeripheralConnection(p) }
+            self.central?.stopScan()
+            if let p = self.peripheral { self.central?.cancelPeripheralConnection(p) }
             self.setPhase(.off)
             self.failReady(LinkError.cancelled)   // a connect() still waiting (Cancel, Stop waiting) ends here
+            let w = self.writeWaiters; self.writeWaiters = []
+            w.forEach { $0.finish(.failure(TransportError.notConnected)) }
             self.hub.finishAll()
         }
     }
@@ -105,6 +212,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     // MARK: scanning / reconnect
 
     private func startScanning() {
+        guard let central else { return }
         guard central.state == .poweredOn else {
             log("Bluetooth is \(central.state == .poweredOff ? "off" : "not ready")")
             onProblem?(Self.problem(for: central.state))
@@ -132,6 +240,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     }
 
     private func attach(_ p: CBPeripheral) {
+        guard let central else { return }
         central.stopScan()
         peripheral = p
         setupToken += 1
@@ -191,7 +300,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
         setupToken += 1
         log("Setup failed: \(error.message)")
         switch policy.setupFailed(identifier: p.identifier.uuidString, unattended: life.reconnecting && readyWaiters.isEmpty) {
-        case .retry: central.cancelPeripheralConnection(p)   // didDisconnect arms the pending connect again
+        case .retry: central?.cancelPeripheralConnection(p)   // didDisconnect arms the pending connect again
         case .scan, .giveUp: giveUp(error, cancel: p)
         }
     }
@@ -202,8 +311,8 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
         wantConnection = false
         life.reset()
         generation += 1; setupToken += 1
-        central.stopScan()
-        if let p { central.cancelPeripheralConnection(p) }
+        central?.stopScan()
+        if let p { central?.cancelPeripheralConnection(p) }
         peripheral = nil   // its late callbacks (didDisconnect included) are ignored
         writeChar = nil; notifyChar = nil
         log("Not connected: \(error.message)")
@@ -261,7 +370,7 @@ extension BluetoothTransport: CBCentralManagerDelegate {
             let gen = generation, id = p.identifier
             queue.asyncAfter(deadline: .now() + LinkPolicy.retryDelay) { [weak self] in
                 guard let self, self.generation == gen, self.wantConnection, let p = self.peripheral, p.identifier == id else { return }
-                self.central.connect(p, options: nil)
+                self.central?.connect(p, options: nil)
             }
         case .scan:
             log("The remembered pedal keeps failing; scanning for a Nano Cortex instead…")
@@ -285,7 +394,7 @@ extension BluetoothTransport: CBCentralManagerDelegate {
         writeChar = nil; notifyChar = nil
         setupToken += 1
         let w = writeWaiters; writeWaiters = []
-        w.forEach { $0.resume(throwing: TransportError.notConnected) }
+        w.forEach { $0.finish(.failure(TransportError.notConnected)) }
         let lost = byBluetoothOff ? life.bluetoothOff(wantConnection: wantConnection) : life.ended(wantConnection: wantConnection)
         if lost { onLinkLost?() }   // a dropped setup had no session to end
         setPhase(wantConnection ? .reconnecting(p.name ?? "pedal") : .off)
@@ -327,7 +436,13 @@ extension BluetoothTransport: CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
         guard !writeWaiters.isEmpty else { return }
-        let c = writeWaiters.removeFirst()
-        if let error { c.resume(throwing: error) } else { c.resume() }
+        let pending = writeWaiters.removeFirst()
+        if let error { pending.finish(.failure(error)) } else { pending.finish(.success(())) }
     }
+}
+
+private final class NullPedalMemory: PedalMemory {
+    var identifier: String? { nil }
+    func remember(identifier: String, name: String?) {}
+    func forget() {}
 }

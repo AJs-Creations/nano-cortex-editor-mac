@@ -578,6 +578,178 @@ final class PresetFileTests: XCTestCase {
             XCTAssertEqual(st.cabLowPassHz, 6000.0, accuracy: 10.0)
         }
     }
+
+    /// Round 3 P0-1: A write queued on the real `BluetoothTransport` serial queue that is cancelled
+    /// before transmission MUST NOT invoke CoreBluetooth `writeValue` when the queue unblocks — both
+    /// on direct `transport.write` cancellation and end-to-end via `Session` receiving a type-29 preset switch.
+    func testBluetoothTransportCancelledQueuedWriteNeverTransmits() async throws {
+        let bleQueue = DispatchQueue(label: "test.nano.ble.cancel")
+        let holdQueue = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var packets: [Data] = []
+            func append(_ d: Data) { lock.withLock { packets.append(d) } }
+            func snapshot() -> [Data] { lock.withLock { packets } }
+        }
+        let box = Box()
+
+        let transport = BluetoothTransport(testQueue: bleQueue) { data, pending in
+            box.append(data)
+            pending.finish(.success(()))
+        }
+
+        // Part A: Direct queued write cancelled before bleQueue runs the closure.
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            bleQueue.async {
+                entered.resume()
+                holdQueue.wait()
+            }
+        }
+
+        let green808 = try XCTUnwrap(Models.pre1.first { $0.name == "Green 808" })
+        let type99Frame = Writes.fxModel(.pre1, id: try XCTUnwrap(green808.id))
+
+        let writeTask = Task {
+            try await transport.write(type99Frame)
+        }
+        // Let writeTask submit its closure to bleQueue (behind holdQueue).
+        try await Task.sleep(for: .milliseconds(30))
+        // Cancel BEFORE the serial queue runs the closure (simulating preset switch / disconnect).
+        writeTask.cancel()
+        try await Task.sleep(for: .milliseconds(15))
+        // Unblock the serial queue and wait for it to drain completely.
+        holdQueue.signal()
+        await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+            bleQueue.async { drained.resume() }
+        }
+
+        do {
+            try await writeTask.value
+            XCTFail("Cancelled queued BluetoothTransport write must throw CancellationError, not succeed")
+        } catch is CancellationError {
+            // Expected!
+        }
+
+        XCTAssertTrue(box.snapshot().isEmpty, "Cancelled queued BLE write must NEVER call writeValue after cancellation (sent \(box.snapshot().count) packet(s))")
+
+        // A non-cancelled subsequent write on the same transport must still transmit and succeed cleanly.
+        let normalFrame = Writes.amp(.gain, 120)
+        try await transport.write(normalFrame)
+        XCTAssertEqual(box.snapshot(), [Data(normalFrame)], "Subsequent uncancelled write must transmit cleanly")
+
+        // Part B: End-to-end Session + real BluetoothTransport queue — type-29 preset switch cancels held type-99 write.
+        let sessionQueue = DispatchQueue(label: "test.nano.ble.session")
+        let sessionHold = DispatchSemaphore(value: 0)
+        let sessionBox = Box()
+        let demo = DemoState.demo()
+        final class TransportRef: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value: BluetoothTransport?
+            var value: BluetoothTransport? {
+                get { lock.withLock { _value } }
+                set { lock.withLock { _value = newValue } }
+            }
+        }
+        let sessionTransportRef = TransportRef()
+        let sessionTransport = BluetoothTransport(testQueue: sessionQueue) { data, pending in
+            let bytes = [UInt8](data)
+            sessionBox.append(data)
+            pending.finish(.success(()))
+            if Frame.type(of: bytes) == 1 {
+                // Answer initial connect/metadata request so Session.connect() completes cleanly.
+                let chunks = Frame.chunks(body: StateEncoder.dump(demo, withLists: true), type: 2, pad: false)
+                for chunk in chunks {
+                    sessionTransportRef.value?.deliverTestNotification(chunk)
+                }
+            }
+        }
+        sessionTransportRef.value = sessionTransport
+
+        let session = Session(transport: sessionTransport)
+        _ = try await session.connect()
+        let gen = await session.currentPresetGeneration
+        let beforeType99Count = sessionBox.snapshot().count
+
+        // Hold the real BluetoothTransport serial queue so the upcoming type-99 write sits queued before writeValue.
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            sessionQueue.async {
+                entered.resume()
+                sessionHold.wait()
+            }
+        }
+
+        let modelTask = Task {
+            await session.setFXModel(.pre1, green808, expectedGeneration: gen)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Device switches to preset 5 while type-99 is sitting in BluetoothTransport's serial queue.
+        let switchPacket = Messages.presetChange(index: 5, footswitch: nil)
+        sessionTransport.deliverTestNotification(switchPacket)
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Release the BLE queue and verify the queued closure saw cancellation and skipped writeValue.
+        sessionHold.signal()
+        await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+            sessionQueue.async { drained.resume() }
+        }
+
+        let sent = await modelTask.value
+        XCTAssertFalse(sent, "Session preset-scoped type-99 write must return false when cancelled by preset switch")
+        let newPackets = sessionBox.snapshot().dropFirst(beforeType99Count)
+        let leaked99 = newPackets.filter { Frame.type(of: [UInt8]($0)) == 99 }
+        XCTAssertTrue(leaked99.isEmpty, "Real BluetoothTransport serial queue must NOT transmit cancelled type-99 write: \(leaked99.count) leaked")
+        await session.disconnect()
+    }
+
+    /// Round 3 P1-3: Concurrent import calls (during slow file read OR during detached validation)
+    /// must NOT interleave writes or overwrite verification callbacks; the second call must be rejected cleanly.
+    func testConcurrentImportIsRejectedCleanlyWithoutInterleaving() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            let handData = try formatExample("hand-written.nano-preset.json")
+            let bluesData = try formatExample("blues-club.nano-preset.json")
+            let url = URL(fileURLWithPath: "/tmp/slow-concurrent.nano-preset.json")
+
+            // Case A: Second import arrives while first import is reading a slow file.
+            let gate = AsyncSemaphore()
+            let firstFileImport = Task {
+                await rig.store.importPreset(
+                    from: url,
+                    readFile: { _ in
+                        await gate.wait()
+                        return handData
+                    },
+                    showReportSheet: false
+                )
+            }
+            try await Task.sleep(for: .milliseconds(15))
+            let secondDuringFileRead = await rig.store.importPreset(data: bluesData, fileName: "blues-club.json", showReportSheet: false)
+            XCTAssertEqual(secondDuringFileRead.status, .failed, "Concurrent import during file read must be rejected immediately")
+            XCTAssertTrue(secondDuringFileRead.summary.lowercased().contains("already running"),
+                          "Expected busy refusal, got: \(secondDuringFileRead.summary)")
+            await gate.signal()
+            let firstFileReport = await firstFileImport.value
+            XCTAssertTrue(firstFileReport.status == .applied || firstFileReport.status == .appliedWithWarnings,
+                          "First import should complete cleanly: \(firstFileReport)")
+            XCTAssertFalse(rig.store.importingPreset)
+
+            // Case B: Two `importPreset(data:)` calls started concurrently before detached validation finishes.
+            let firstDataTask = Task {
+                await rig.store.importPreset(data: handData, fileName: "first.json", showReportSheet: false)
+            }
+            let secondDataTask = Task {
+                await rig.store.importPreset(data: bluesData, fileName: "second.json", showReportSheet: false)
+            }
+            let r1 = await firstDataTask.value
+            let r2 = await secondDataTask.value
+            let rejected = [r1, r2].filter { $0.status == .failed && $0.summary.lowercased().contains("already running") }
+            let succeeded = [r1, r2].filter { $0.status == .applied || $0.status == .appliedWithWarnings }
+            XCTAssertEqual(rejected.count, 1, "Exactly one concurrent importPreset(data:) must be rejected as busy; got r1=\(r1.status) (\(r1.summary)), r2=\(r2.status) (\(r2.summary))")
+            XCTAssertEqual(succeeded.count, 1, "The owning import must succeed cleanly without interference; got r1=\(r1.status), r2=\(r2.status)")
+            XCTAssertFalse(rig.store.importingPreset)
+        }
+    }
 }
 
 private actor AsyncSemaphore {
