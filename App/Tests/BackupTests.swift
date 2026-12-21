@@ -1155,4 +1155,183 @@ final class BackupTests: XCTestCase {
             rig.gate.open(67)
         }
     }
+
+    // MARK: - Astra Round-6 Regression Tests (P1 #1, P1 #2)
+
+    /// Round-6 P1 (1): When observed `statesFromNow` replies conflict (`[staleCleanPresetB, freshDirtyOriginA]`),
+    /// neither `preSwitchSafetyCheck` nor `setAndConfirmMuteOutput` may apply the stale clean mismatch and clear
+    /// dirty protection — dirty protection MUST be retained and state must fail closed!
+    func testR6_P1_1_ConflictingCleanMismatchAndDirtyOriginRepliesRetainDirtyProtection() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+
+            // Build stale clean Preset B (index 0, dirty: false) and fresh dirty Origin A (index 1, dirty: true)
+            var stateCleanB = await rig.pedal.state
+            stateCleanB.presetIndex = 0
+            stateCleanB.dirty = false
+            let staleCleanPresetB = StateEncoder.dump(stateCleanB, withLists: false)
+
+            var stateDirtyA = await rig.pedal.state
+            stateDirtyA.presetIndex = 1
+            stateDirtyA.dirty = true
+            let freshDirtyOriginA = StateEncoder.dump(stateDirtyA, withLists: false)
+
+            // Part A: preSwitchSafetyCheck receives [staleCleanPresetB, freshDirtyOriginA]
+            var dropHooks = FakePedal.Hooks()
+            dropHooks.dropStateReads = true
+            await rig.pedal.setHooks(dropHooks)
+            _ = try? await s.session?.requestState(timeout: 0.12)
+            await rig.pedal.setHooks(FakePedal.Hooks())
+
+            s.monitor.written.removeAll()
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let taskA = Task { await s.runMutedBackup() }
+            try await rig.until("mute ON hit gate") { rig.gate.arrived(67) >= 1 }
+            await rig.pedal.setHooks(dropHooks)
+            rig.gate.forget()
+            rig.gate.open(67)
+
+            try await rig.until("preSwitch call 1 sent") { rig.gate.arrived(1) >= 1 }
+            await rig.pedal.notify(type: 2, body: staleCleanPresetB)
+            try await rig.until("preSwitch call 2 sent") { rig.gate.arrived(1) >= 2 }
+            await rig.pedal.notify(type: 2, body: freshDirtyOriginA)
+
+            let resA = await taskA.value
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            XCTAssertFalse(resA.ok, "Conflicting replies MUST fail closed!")
+            XCTAssertFalse(resA.switchedAny)
+            let loadedA = await rig.pedal.loadedPresets
+            XCTAssertTrue(loadedA.isEmpty)
+            let offWritesA = s.monitor.written.filter { $0 == "outputs=0" }
+            XCTAssertTrue(offWritesA.isEmpty, "ZERO Mute OFF writes allowed on conflicting replies! Got: \(s.monitor.written)")
+            XCTAssertTrue(s.dirty, "Dirty protection MUST be retained when conflicting replies include a dirty origin!")
+            XCTAssertTrue(s.dirtyForPrompt, "Subsequent switches MUST still require the unsaved-edits prompt!")
+            XCTAssertEqual(s.presetIndex, 1, "Stale clean preset B MUST NOT overwrite origin A in store!")
+            let markerA = try rig.library.interruptedBackup()
+            XCTAssertNotNil(markerA, "Recovery marker MUST be retained!")
+        }
+
+        // Part B (fresh StoreRig so statesAsked starts at 0): setAndConfirmMuteOutput receives [staleCleanPresetB, freshDirtyOriginA]
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = true; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+
+            var stateCleanB = await rig.pedal.state
+            stateCleanB.presetIndex = 0
+            stateCleanB.dirty = false
+            let staleCleanPresetB = StateEncoder.dump(stateCleanB, withLists: false)
+
+            var stateDirtyA = await rig.pedal.state
+            stateDirtyA.presetIndex = 1
+            stateDirtyA.dirty = true
+            let freshDirtyOriginA = StateEncoder.dump(stateDirtyA, withLists: false)
+
+            var dropHooks = FakePedal.Hooks()
+            dropHooks.dropStateReads = true
+            await rig.pedal.setHooks(dropHooks)
+            _ = try? await s.session?.requestState(timeout: 0.12)
+            let writesBeforeB = await rig.sent()
+            rig.gate.forget()
+            let offTaskB = Task {
+                await s.setAndConfirmMuteOutput(false, timeout: 2.0, retries: 1, expectedPresetForUnmute: 2, allowDirtyForUnmute: false)
+            }
+            try await rig.until("Mute OFF reval call 1 sent") { rig.gate.arrived(1) >= 1 }
+            await rig.pedal.notify(type: 2, body: staleCleanPresetB)
+            try await rig.until("Mute OFF reval call 2 sent") { rig.gate.arrived(1) >= 2 }
+            await rig.pedal.notify(type: 2, body: freshDirtyOriginA)
+
+            let resB = await offTaskB.value
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            XCTAssertFalse(resB.confirmed)
+            let deliveredB = await rig.types(since: writesBeforeB)
+            XCTAssertFalse(deliveredB.contains(67), "ZERO type-67 OFF write allowed on conflicting replies! Got: \(deliveredB)")
+            XCTAssertTrue(s.dirty, "Dirty protection MUST be retained after conflicting replies in Mute OFF revalidation!")
+            XCTAssertTrue(s.dirtyForPrompt)
+            XCTAssertEqual(s.presetIndex, 1, "Stale clean preset B MUST NOT overwrite origin A in store!")
+        }
+    }
+
+    /// Round-6 P1 (2): Mixed clean/dirty replies on the origin preset MUST be rejected BEFORE checking `allowDirtyForUnmute`
+    /// (zero OFF write, dirty protection retained), while unanimous dirty replies with `allowDirtyForUnmute == true` still succeed!
+    func testR6_P1_2_MixedCleanAndDirtyOriginRepliesRejectedEvenWithAllowDirtyForUnmute() async throws {
+        // Part A: Mixed clean + dirty replies with allowDirtyForUnmute == true -> MUST reject with ZERO OFF write!
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = true; $0.dirty = false }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+
+            var stateClean = await rig.pedal.state
+            stateClean.presetIndex = 1
+            stateClean.dirty = false
+            let cleanOriginBody = StateEncoder.dump(stateClean, withLists: false)
+
+            var stateDirty = await rig.pedal.state
+            stateDirty.presetIndex = 1
+            stateDirty.dirty = true
+            let dirtyOriginBody = StateEncoder.dump(stateDirty, withLists: false)
+
+            var dropHooks = FakePedal.Hooks()
+            dropHooks.dropStateReads = true
+            await rig.pedal.setHooks(dropHooks)
+            _ = try? await s.session?.requestState(timeout: 0.12)
+            let writesBeforeA = await rig.sent()
+            rig.gate.forget()
+            let offTaskA = Task {
+                await s.setAndConfirmMuteOutput(false, timeout: 2.0, retries: 1, expectedPresetForUnmute: 2, allowDirtyForUnmute: true)
+            }
+            try await rig.until("mixed dirty call 1 sent") { rig.gate.arrived(1) >= 1 }
+            await rig.pedal.notify(type: 2, body: cleanOriginBody)
+            try await rig.until("mixed dirty call 2 sent") { rig.gate.arrived(1) >= 2 }
+            await rig.pedal.notify(type: 2, body: dirtyOriginBody)
+
+            let resA = await offTaskA.value
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            XCTAssertFalse(resA.confirmed, "Mixed clean/dirty replies MUST be rejected even when allowDirtyForUnmute is true!")
+            let deliveredA = await rig.types(since: writesBeforeA)
+            XCTAssertFalse(deliveredA.contains(67), "ZERO type-67 OFF write allowed on mixed clean/dirty replies! Got: \(deliveredA)")
+            let muteA = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(muteA, "Pedal MUST remain safely muted ON!")
+            XCTAssertTrue(s.dirty, "Dirty protection MUST be retained on mixed clean/dirty replies!")
+        }
+
+        // Part B (fresh StoreRig): Unanimous dirty replies with allowDirtyForUnmute == true -> preserves no-switch dirty cleanup!
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+            await rig.pedal.mutate { $0.presetIndex = 1; $0.muteOutputs = true; $0.dirty = true }
+            _ = await s.refreshState()
+            await s.readMonitoring()
+            try await rig.settled()
+
+            let dirtyOriginBody = await StateEncoder.dump(rig.pedal.state, withLists: false)
+
+            var dropHooks = FakePedal.Hooks()
+            dropHooks.dropStateReads = true
+            await rig.pedal.setHooks(dropHooks)
+            _ = try? await s.session?.requestState(timeout: 0.12)
+            rig.gate.forget()
+            let offTaskB = Task {
+                await s.setAndConfirmMuteOutput(false, timeout: 2.0, retries: 1, expectedPresetForUnmute: 2, allowDirtyForUnmute: true)
+            }
+            try await rig.until("unanimous dirty call 1 sent") { rig.gate.arrived(1) >= 1 }
+            await rig.pedal.notify(type: 2, body: dirtyOriginBody)
+            try await rig.until("unanimous dirty call 2 sent") { rig.gate.arrived(1) >= 2 }
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            await rig.pedal.notify(type: 2, body: dirtyOriginBody)
+
+            let resB = await offTaskB.value
+            XCTAssertTrue(resB.confirmed, "Unanimous dirty replies with allowDirtyForUnmute == true MUST still restore Mute OFF!")
+            let muteB = await rig.pedal.state.muteOutputs
+            XCTAssertFalse(muteB, "Mute Guitar Output should be restored OFF on unanimous dirty origin!")
+        }
+    }
 }

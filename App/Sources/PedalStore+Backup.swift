@@ -312,18 +312,42 @@ extension PedalStore {
                                 error: "Pedal state changed while verifying origin preset before restoring Mute OFF; kept Mute ON for safety."
                             )
                         }
-                        // Round-5 P0 (1): Fail closed if ANY state reply observed during the statesFromNow window
-                        // disagrees on preset or dirty state (even if a delayed old origin reply arrives second!).
-                        if let mismatch = replies.first(where: { $0.presetIndex + 1 != expectedPreset }) {
-                            _ = await applyState(mismatch, presetLoad: false, reload: false)
+                        // Round-5 & Round-6 P1 (1)+(2): Check unanimity across ALL observed replies FIRST!
+                        // - If replies conflict on preset OR dirty flag, NEVER apply a conflicting reply (which could
+                        //   overwrite dirty protection), retain dirty if any reply was dirty, and fail closed BEFORE
+                        //   checking `allowDirtyForUnmute`!
+                        let anyDirty = replies.contains(where: \.dirty)
+                        let presetIndices = Set(replies.map(\.presetIndex))
+                        let dirtyFlags = Set(replies.map(\.dirty))
+                        if presetIndices.count > 1 || dirtyFlags.count > 1 {
+                            if anyDirty { dirty = true }
                             return BackupMuteReadResult(
                                 ok: false,
                                 fresh: false,
                                 confirmed: false,
-                                error: "Active preset changed to Preset \(mismatch.presetIndex + 1) (expected Preset \(expectedPreset)) before restoring Mute OFF; kept Mute ON for safety."
+                                error: "Conflicting state replies arrived while verifying origin preset before restoring Mute OFF; kept Mute ON for safety."
                             )
                         }
-                        if !allowDirtyForUnmute && (replies.contains(where: \.dirty) || dirtyForPrompt) {
+                        guard let agreed = replies.first else {
+                            return BackupMuteReadResult(
+                                ok: false,
+                                fresh: false,
+                                confirmed: false,
+                                error: "Could not confirm active preset state before restoring Mute OFF; kept Mute ON for safety."
+                            )
+                        }
+                        if agreed.presetIndex + 1 != expectedPreset {
+                            let preserveDirty = dirtyForPrompt || agreed.dirty
+                            _ = await applyState(agreed, presetLoad: false, reload: false)
+                            if preserveDirty { dirty = true }
+                            return BackupMuteReadResult(
+                                ok: false,
+                                fresh: false,
+                                confirmed: false,
+                                error: "Active preset changed to Preset \(agreed.presetIndex + 1) (expected Preset \(expectedPreset)) before restoring Mute OFF; kept Mute ON for safety."
+                            )
+                        }
+                        if !allowDirtyForUnmute && (agreed.dirty || dirtyForPrompt) {
                             dirty = true
                             return BackupMuteReadResult(
                                 ok: false,
@@ -793,17 +817,37 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                     error: "A preset change occurred on the pedal before switching presets. Nothing was switched."
                 )
             }
-            // Round-3 & Round-5 P0 (1): Apply fresh state & fail closed if ANY reply observed during statesFromNow
-            // disagrees with expectedOrigin (even if a delayed old origin reply arrives out of order after it!).
-            if let mismatch = replies.first(where: { $0.presetIndex + 1 != expectedOrigin }) {
-                _ = await store.applyState(mismatch, presetLoad: false, reload: false)
+            // Round-5 & Round-6 P1 (1): Check unanimity across ALL observed replies FIRST!
+            // Never apply a conflicting reply (which could clear dirty protection); retain dirty on conflict and fail closed!
+            let anyDirty = replies.contains(where: \.dirty)
+            let presetIndices = Set(replies.map(\.presetIndex))
+            let dirtyFlags = Set(replies.map(\.dirty))
+            if presetIndices.count > 1 || dirtyFlags.count > 1 {
+                if anyDirty { store.dirty = true }
+                return BackupPreSwitchCheckResult(
+                    ok: false,
+                    code: "state_unconfirmed",
+                    error: "Conflicting state replies arrived from the pedal before switching presets. Nothing was switched."
+                )
+            }
+            guard let agreed = replies.first else {
+                return BackupPreSwitchCheckResult(
+                    ok: false,
+                    code: "state_unconfirmed",
+                    error: "Could not confirm clean origin preset before switching. Nothing was switched."
+                )
+            }
+            if agreed.presetIndex + 1 != expectedOrigin {
+                let preserveDirty = store.dirtyForPrompt || agreed.dirty
+                _ = await store.applyState(agreed, presetLoad: false, reload: false)
+                if preserveDirty { store.dirty = true }
                 return BackupPreSwitchCheckResult(
                     ok: false,
                     code: "origin_changed",
-                    error: "The active preset changed on the pedal (now Preset \(mismatch.presetIndex + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
+                    error: "The active preset changed on the pedal (now Preset \(agreed.presetIndex + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
                 )
             }
-            if replies.contains(where: \.dirty) || store.dirtyForPrompt {
+            if agreed.dirty || store.dirtyForPrompt {
                 store.dirty = true
                 return BackupPreSwitchCheckResult(
                     ok: false,
