@@ -123,6 +123,11 @@ final class PedalStore {
     @ObservationIgnored var promptSound: Sound?
     /// Save or Save as, from the click to the result.
     var saving = false
+    /// Single-preset JSON import in flight (PedalStore+PresetFile.swift).
+    var importingPreset = false
+    var presetImportReport: PresetImportReport? = nil
+    @ObservationIgnored var lastImportReport: PresetImportReport? = nil
+    @ObservationIgnored var importSettleMs: Int = 120
     var slotChooser: SlotChoice?           // library item waiting for a slot
     enum Tab { case editor, cloud }
     var tab: Tab = .editor
