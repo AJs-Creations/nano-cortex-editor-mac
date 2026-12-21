@@ -286,8 +286,11 @@ extension PedalStore {
                     )
                 }
 
-                // Round-3 P0 (1): Before EVERY Mute OFF write (attempt 0 AND retries!), freshly revalidate the live
-                // pedal preset/state so a silent hardware switch or unconfirmed state can NEVER unmute the wrong preset!
+                // Round-3 & Round-4 P0 (1)+(2): Before EVERY automatic Mute OFF write (attempt 0 AND retries!),
+                // use `stateFromNow` so delayed type-2 replies from timed-out earlier requests are drained/rejected,
+                // and bind the verified `presetGeneration` to `writeMonitoring` so a reported footswitch change
+                // cancels a queued/held OFF write BEFORE transmission!
+                var verifiedGeneration: UInt64? = nil
                 if !want, let expectedPreset = expectedPresetForUnmute {
                     guard !loads.loading else {
                         return BackupMuteReadResult(
@@ -297,9 +300,11 @@ extension PedalStore {
                             error: "A preset change is in progress on the pedal before restoring Mute OFF; kept Mute ON for safety."
                         )
                     }
+                    let genBefore = await activeSession.currentPresetGeneration
                     do {
-                        let fresh = try await activeSession.requestState(timeout: timeout)
-                        guard connected, session === activeSession, !loads.loading else {
+                        let fresh = try await activeSession.stateFromNow(timeout: timeout)
+                        let genAfter = await activeSession.currentPresetGeneration
+                        guard connected, session === activeSession, !loads.loading, genAfter == genBefore else {
                             return BackupMuteReadResult(
                                 ok: false,
                                 fresh: false,
@@ -325,6 +330,7 @@ extension PedalStore {
                                 error: "Unsaved edits appeared on the pedal before restoring Mute OFF; kept Mute ON for safety."
                             )
                         }
+                        verifiedGeneration = genAfter
                     } catch {
                         return BackupMuteReadResult(
                             ok: false,
@@ -340,7 +346,20 @@ extension PedalStore {
                 monitor.written.append("\(Monitor.outputs.rawValue)=\(want ? 1 : 0)")
                 let writeAcked: Bool
                 do {
-                    writeAcked = try await activeSession.writeMonitoring(.outputs, on: want, timeout: timeout)
+                    writeAcked = try await activeSession.writeMonitoring(
+                        .outputs,
+                        on: want,
+                        timeout: timeout,
+                        expectedGeneration: verifiedGeneration
+                    )
+                } catch TransportError.presetChanged {
+                    append("Backup Mute Guitar Output OFF cancelled before transmission: preset changed on pedal")
+                    return BackupMuteReadResult(
+                        ok: false,
+                        fresh: false,
+                        confirmed: false,
+                        error: "Active preset changed on the pedal before Mute Guitar Output OFF could be sent; cancelled OFF write and kept Mute ON for safety."
+                    )
                 } catch {
                     append("Backup Mute Guitar Output write failed: \(error)")
                     guard connected, session === activeSession else {
@@ -756,13 +775,16 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                 error: "The active preset changed on the pedal (now Preset \(cur + 1), expected Preset \(expectedOrigin)) before switching presets. Nothing was switched."
             )
         }
-        // Perform a fresh state dump check right before the first destructive switch!
+        // Perform a fresh post-call state check (`stateFromNow`) right before the first destructive switch
+        // so delayed type-2 replies from timed-out earlier requests cannot spoof the origin preset!
+        let genBefore = await session.currentPresetGeneration
         do {
-            let fresh = try await session.requestState(timeout: timeout)
+            let fresh = try await session.stateFromNow(timeout: timeout)
+            let genAfter = await session.currentPresetGeneration
             guard store.connected, store.session === session else {
                 return BackupPreSwitchCheckResult(ok: false, code: "disconnected", error: "Pedal disconnected before switching presets.")
             }
-            if store.loads.loading {
+            if store.loads.loading || genAfter != genBefore {
                 return BackupPreSwitchCheckResult(
                     ok: false,
                     code: "origin_changed",

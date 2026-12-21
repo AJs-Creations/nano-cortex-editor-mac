@@ -651,10 +651,15 @@ public actor Session {
 
     /// The state as it is after everything that went out before. Answers carry no number, so one question more than may still be
     /// answered: the last answer is to one asked from here on.
-    public func stateFromNow() async throws -> StateDump {
-        let old = statesAsked.count
-        var now = try await requestState()
-        for _ in 0..<old { now = try await requestState() }
+    public func stateFromNow(timeout: TimeInterval = 5) async throws -> StateDump {
+        let old = statesAsked.count + queue.filter { Frame.type(of: $0.bytes) == 1 }.count
+        let end = Date() + timeout
+        var now = try await requestState(timeout: max(0.1, end.timeIntervalSinceNow))
+        for _ in 0..<old {
+            let remaining = end.timeIntervalSinceNow
+            guard remaining > 0 else { throw TransportError.timeout("Current preset state request") }
+            now = try await requestState(timeout: remaining)
+        }
         return now
     }
 

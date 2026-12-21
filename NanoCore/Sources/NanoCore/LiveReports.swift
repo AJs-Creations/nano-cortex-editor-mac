@@ -176,8 +176,15 @@ extension Session {
                                                  expecting: PresetMove.reply, timeout: 10))
     }
     /// Type 67 with one monitoring field → 68; true when the pedal accepted it. A global setting: no dirty report, no Save.
-    public func writeMonitoring(_ which: Monitor, on: Bool, timeout: TimeInterval = 5) async throws -> Bool {
-        let reply = try await request(Writes.monitoring(which, on: on), label: "Device monitoring: \(which.label) \(on ? "ON" : "OFF")", expecting: 68, timeout: timeout)
+    /// Pass `expectedGeneration` when automatic backup Mute OFF must cancel if the pedal changes presets before transmission.
+    public func writeMonitoring(_ which: Monitor, on: Bool, timeout: TimeInterval = 5, expectedGeneration: UInt64? = nil) async throws -> Bool {
+        let reply = try await request(
+            Writes.monitoring(which, on: on),
+            label: "Device monitoring: \(which.label) \(on ? "ON" : "OFF")",
+            expecting: 68,
+            timeout: timeout,
+            expectedGeneration: expectedGeneration
+        )
         return ProtoFields.parse(reply).int(3) == 1
     }
 }
