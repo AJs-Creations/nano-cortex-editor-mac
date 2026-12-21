@@ -107,6 +107,20 @@ public struct PresetExportSnapshot: Sendable {
     }
 }
 
+public enum PresetExportFailure: Error, Equatable, Sendable {
+    case unreportedGate
+    case unreadActiveCab
+
+    public var message: String {
+        switch self {
+        case .unreportedGate:
+            "Cannot export preset: the pedal did not report its gate reduction value."
+        case .unreadActiveCab:
+            "Cannot export preset: the pedal has not reported the active cab’s level and filter values yet."
+        }
+    }
+}
+
 public struct PresetExportOutput: Equatable, Sendable {
     public let json: String
     public let data: Data
@@ -115,21 +129,28 @@ public struct PresetExportOutput: Equatable, Sendable {
 
 public enum PresetExporter {
     /// Serializes a pedal snapshot to canonical pretty-printed `nano-preset` `1.0-draft.1` JSON
-    /// along with any export notes (such as fractional gate raw rounding or unreported cab tone).
-    /// Never includes pedal serial number, pedal name, or capture binary files.
-    public static func export(_ snap: PresetExportSnapshot) -> PresetExportOutput {
+    /// along with any export notes (such as fractional gate raw rounding or unread bypassed cab tone).
+    /// Refuses lossy exports when required live values (gate reduction, or active cab tone) were not
+    /// reported by the pedal. Never includes pedal serial number, pedal name, or capture binary files.
+    public static func export(_ snap: PresetExportSnapshot) -> Result<PresetExportOutput, PresetExportFailure> {
+        if snap.state.gate.value == nil {
+            return .failure(.unreportedGate)
+        }
+        if snap.cab.on && !snap.cab.toneKnown {
+            return .failure(.unreadActiveCab)
+        }
         var warnings: [String] = []
         let root = buildObject(snap, warnings: &warnings)
         let json = OrderedJSON.render(root) + "\n"
-        return PresetExportOutput(json: json, data: Data(json.utf8), warnings: warnings)
+        return .success(PresetExportOutput(json: json, data: Data(json.utf8), warnings: warnings))
     }
 
-    public static func exportJSON(_ snap: PresetExportSnapshot) -> String {
-        export(snap).json
+    public static func exportJSON(_ snap: PresetExportSnapshot) throws -> String {
+        try export(snap).get().json
     }
 
-    public static func exportData(_ snap: PresetExportSnapshot) -> Data {
-        export(snap).data
+    public static func exportData(_ snap: PresetExportSnapshot) throws -> Data {
+        try export(snap).get().data
     }
 
     private static func buildObject(_ snap: PresetExportSnapshot, warnings: inout [String]) -> OrderedJSON {
@@ -323,6 +344,7 @@ public enum PresetExporter {
         let levelObj: OrderedJSON
         let hpfObj: OrderedJSON
         let lpfObj: OrderedJSON
+        var extraFields: [(String, OrderedJSON)] = []
         if c.toneKnown {
             let levelNorm = sig9(Cab.levelDbToNormalized(c.levelDb))
             let hpfNorm = sig9(Cab.highPassToNormalized(c.highPassHz))
@@ -343,10 +365,13 @@ public enum PresetExporter {
                 ("raw", .number(lpfNorm)),
             ])
         } else {
-            warnings.append("Cab level and filters were not reported by the pedal (cab off or from library), so neutral defaults (0 dB, 20 Hz, 20 kHz) were exported without raw device values.")
+            // Only reachable when cab is bypassed (`!c.on`); mark `x-toneUnread: true` (valid `x-` extension
+            // per FORMAT.md) so reimporting never overwrites the pedal's stored cab tone with placeholder values.
+            warnings.append("Cab is bypassed so the pedal did not report its level and filters; marked unread so reimporting will not overwrite stored cab tone.")
             levelObj = .object([("value", .int(0)), ("unit", .string("dB"))])
             hpfObj = .object([("value", .int(20)), ("unit", .string("Hz"))])
             lpfObj = .object([("value", .int(20000)), ("unit", .string("Hz"))])
+            extraFields.append(("x-toneUnread", .bool(true)))
         }
 
         let slotHint: Int? = (!c.fromLibrary && (1...5).contains(c.slot)) ? c.slot : nil
@@ -363,7 +388,7 @@ public enum PresetExporter {
             ("level", levelObj),
             ("highPass", hpfObj),
             ("lowPass", lpfObj),
-        ])
+        ] + extraFields)
     }
 
     private static func buildEffects(_ snap: PresetExportSnapshot) -> OrderedJSON {
@@ -631,6 +656,7 @@ public struct PresetImportPlan: Equatable, Sendable {
     public var capture: CaptureAction
     public var captureVolumeRaw: Int
     public var cab: CabAction
+    public var applyCabTone: Bool
     public var cabLevelNorm: Float
     public var cabHighPassNorm: Float
     public var cabLowPassNorm: Float
@@ -721,6 +747,11 @@ public enum PresetImportPlanner {
 
         // Cab reference resolution (exact name; slotHint tie-breaker only, NEVER blind; keeps mic + position)
         let cabAction = resolveCab(p["cab"] ?? .null, env: env, warnings: &warnings, unapplied: &unapplied)
+        let cabToneUnread = p["cab"]?["on"]?.boolValue == false && p["cab"]?["x-toneUnread"]?.boolValue == true
+        let applyCabTone = !cabToneUnread
+        if cabToneUnread {
+            warnings.append("Bypassed cab tone was marked unread when exported, so the pedal’s existing cab level and filters were kept.")
+        }
 
         let cabLevelNorm: Float = {
             let v = p["cab"]?["level"]
@@ -811,6 +842,7 @@ public enum PresetImportPlanner {
             capture: captureAction,
             captureVolumeRaw: captureVolumeRaw,
             cab: cabAction,
+            applyCabTone: applyCabTone,
             cabLevelNorm: cabLevelNorm,
             cabHighPassNorm: cabHighPassNorm,
             cabLowPassNorm: cabLowPassNorm,
@@ -1077,6 +1109,12 @@ public enum PresetImportVerification {
                 if isFactory {
                     let gotMic = actual.cab?.mic ?? st.cabMicAndPosition?.mic
                     let gotPos = actual.cab?.position ?? st.cabMicAndPosition?.position
+                    if let mic, gotMic == nil {
+                        unverified.append("Cab slot \(slot) (“\(name)”): the pedal did not report its microphone, so “\(mic)” could not be confirmed.")
+                    }
+                    if let position, gotPos == nil {
+                        unverified.append("Cab slot \(slot) (“\(name)”): the pedal did not report its mic position, so position \(position) could not be confirmed.")
+                    }
                     let micDiffers = mic != nil && gotMic != nil && mic != gotMic
                     let posDiffers = position != nil && gotPos != nil && position != gotPos
                     if verifyCabMic {
@@ -1142,7 +1180,11 @@ public enum PresetImportVerification {
                 }
                 if on, !unread, !model.params.isEmpty {
                     if let gotWire = actual.activeFXWireFloats[slot] {
-                        for p in model.params where p.wireIndex < expWire.count && p.wireIndex < gotWire.count {
+                        for p in model.params where p.wireIndex < expWire.count {
+                            guard p.wireIndex < gotWire.count else {
+                                unverified.append("\(slot.title) (“\(model.name)”) \(p.name): pedal returned a truncated parameter reply (\(gotWire.count) of \(model.params.count) values), so this parameter could not be confirmed.")
+                                continue
+                            }
                             let diff = abs(expWire[p.wireIndex] - gotWire[p.wireIndex])
                             if diff > 0.015 {
                                 let expVal = FXParams.value(Double(expWire[p.wireIndex]), meta: p.meta)

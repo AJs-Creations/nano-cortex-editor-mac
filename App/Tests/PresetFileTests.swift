@@ -231,22 +231,24 @@ final class PresetFileTests: XCTestCase {
 
     func testMidImportPresetChangeAbortsCleanly() async throws {
         try await StoreRig.with { rig in
-            // Pause briefly after model select (type 136) so we can trigger a real mid-import footswitch switch
-            // between writes (without artificially releasing a stale already-transmitted packet after the switch).
-            rig.store.importSettleMs = 250
+            // Round 2 P0-2: Hold type 99 (FX param write) genuinely IN FLIGHT while the pedal switches presets,
+            // then release the gate and assert the held type-99 was cancelled and preset 6 stayed 100% clean!
+            rig.store.importSettleMs = 5
             await rig.pedal.rememberPresets()
             let bluesData = try formatExample("blues-club.nano-preset.json")
 
+            rig.gate.hold(99)
             let importTask = Task {
                 await rig.store.importPreset(data: bluesData, fileName: "blues-club.nano-preset.json", showReportSheet: false)
             }
 
-            // Wait until the first FX model select (136) has completed on preset 2 and import is settling before type 99.
-            try await rig.until("FX model select sent on preset 2") { rig.gate.arrived(136) >= 1 }
-            let fxWritesBeforeSwitch = rig.gate.arrived(99)
+            // Wait until the first FX param write (type 99) is genuinely held in flight at the transport gate.
+            try await rig.until("FX param write held in flight") { rig.gate.arrived(99) >= 1 }
 
             // User steps on a footswitch on the pedal -> switches to preset 5 (reloading preset 5's clean sound)!
             await rig.pedal.pressFootswitch(to: 5)
+            try await Task.sleep(for: .milliseconds(30))
+            rig.gate.open()
 
             let report = await importTask.value
             try await rig.settled()
@@ -255,11 +257,9 @@ final class PresetFileTests: XCTestCase {
             let bypassedAfterAbort = await rig.pedal.bypassedReads
             XCTAssertEqual(bypassedAfterAbort, 0)
 
-            // Zero FX param writes leaked onto preset 6, and preset 6 stays 100% clean and untouched!
-            XCTAssertEqual(rig.gate.arrived(99), fxWritesBeforeSwitch, "No queued FX param writes may leak after preset switch")
             let finalState = await rig.pedal.state
             XCTAssertEqual(finalState.presetIndex, 5)
-            XCTAssertFalse(finalState.dirty, "Preset 6 must remain clean after mid-import preset switch")
+            XCTAssertFalse(finalState.dirty, "Preset 6 must remain clean — held in-flight type-99 must NOT leak onto preset 6")
             XCTAssertEqual(finalState.amp[.gain], 65, "Preset 6 amp gain must stay untouched")
             XCTAssertNil(finalState.fxParams[.pre1], "Preset 6 FX params must stay untouched")
             XCTAssertNil(finalState.expression[5], "Expression assignments from aborted import must not land on preset 6")
@@ -510,5 +510,86 @@ final class PresetFileTests: XCTestCase {
             XCTAssertTrue(report.warnings.contains { $0.contains("Post FX 2") } || report.unapplied.contains { $0.contains("Post FX 2") },
                           "Report must note that firmware keeps the previous model installed in bypassed null FX slot: \(report)")
         }
+    }
+
+    /// Round 2 P0-1: Switching presets while a slow file is loading must abort cleanly and never retarget the new preset.
+    func testPresetSwitchDuringFileLoadAbortsImport() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            await rig.pedal.rememberPresets()
+            let bluesData = try formatExample("blues-club.nano-preset.json")
+            let url = URL(fileURLWithPath: "/tmp/slow-blues.nano-preset.json")
+
+            let captured = await rig.store.captureImportTarget()
+            let pinned = try XCTUnwrap(captured)
+            let writesBeforeRace = await rig.sent()
+            let gate = AsyncSemaphore()
+            let importTask = Task {
+                await rig.store.importPreset(
+                    from: url,
+                    target: pinned,
+                    readFile: { _ in
+                        await gate.wait()
+                        return bluesData
+                    },
+                    showReportSheet: false
+                )
+            }
+            try await Task.sleep(for: .milliseconds(15))
+            await rig.pedal.pressFootswitch(to: 5)
+            try await rig.settled()
+            await gate.signal()
+
+            let raceReport = await importTask.value
+            XCTAssertEqual(raceReport.status, .aborted, "Preset switch during slow file load must abort")
+            XCTAssertTrue(raceReport.summary.lowercased().contains("switched presets"))
+            let st = await rig.pedal.state
+            XCTAssertEqual(st.presetIndex, 5)
+            XCTAssertFalse(st.dirty, "Preset 6 must stay clean when preset switched during file load")
+            XCTAssertEqual(st.amp[.gain], 65)
+            let editWrites = await rig.types(since: writesBeforeRace).filter { [26, 28, 31, 62, 94, 99, 136].contains($0) }
+            XCTAssertTrue(editWrites.isEmpty, "Zero edit writes may be sent after file-load retarget abort: \(editWrites)")
+        }
+    }
+
+    /// Round 2 P1-4: Reimporting an exported bypassed-cab preset (where cab tone was unread) must NOT overwrite the pedal's stored cab tone.
+    func testExportedBypassedUnreadCabDoesNotOverwritePedalCabToneOnReimport() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 5
+            await rig.pedal.mutate { s in
+                s.cabSlot = 0
+                s.cabLevelDb = -9.0
+                s.cabHighPassHz = 150
+                s.cabLowPassHz = 6000
+            }
+            _ = await rig.store.refreshState()
+            try await rig.settled()
+            XCTAssertFalse(rig.store.cab.loaded)
+
+            let exported = await rig.store.buildCurrentPresetExportData()
+            guard case .success(let payload) = exported else { return XCTFail("Export of bypassed cab should succeed with x-toneUnread: \(exported)") }
+
+            let report = await rig.store.importPreset(data: payload.data, fileName: payload.suggestedName, showReportSheet: false)
+            XCTAssertEqual(report.status, .appliedWithWarnings)
+            let st = await rig.pedal.state
+            XCTAssertEqual(st.cabSlot, 0)
+            XCTAssertEqual(st.cabLevelDb, -9.0, accuracy: 0.1, "Stored cab level must NOT be overwritten by unread bypassed cab export")
+            XCTAssertEqual(st.cabHighPassHz, 150.0, accuracy: 1.0)
+            XCTAssertEqual(st.cabLowPassHz, 6000.0, accuracy: 10.0)
+        }
+    }
+}
+
+private actor AsyncSemaphore {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func signal() {
+        signaled = true
+        let w = waiters; waiters = []
+        w.forEach { $0.resume() }
     }
 }

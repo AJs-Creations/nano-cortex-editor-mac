@@ -97,7 +97,10 @@ final class WriteGate: @unchecked Sendable {
             failing[type] = n - 1
             return true
         }
-        while lock.withLock({ held.contains(type) }) { try? await Task.sleep(for: .milliseconds(2)) }
+        while lock.withLock({ held.contains(type) }) {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        try Task.checkCancellation()
         if fails { throw TransportError.notConnected }
     }
 }

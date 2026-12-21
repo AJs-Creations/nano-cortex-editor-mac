@@ -126,7 +126,58 @@ final class PresetFormatTests: XCTestCase {
         XCTAssertLessThan(elapsed, 0.5, "Flat array parsing took \(elapsed)s — appears quadratic")
     }
 
-    func testExportReportsFractionalGateRoundingAndUnknownCabTone() throws {
+    /// Round 2 P1-5: Huge rejected key followed by thousands of numeric children must NOT copy the huge key per child.
+    func testHostileHugeKeyWithNumericChildrenIsLinearTime() {
+        let hugeKey = String(repeating: "a", count: 80_000)
+        let numbers = Array(repeating: "0", count: 25_000).joined(separator: ",")
+        let body = "{\"format\":\"nano-preset\",\"formatVersion\":\"1.0-draft.1\",\"\(hugeKey)\":[\(numbers)]}"
+        let data = Data(body.utf8)
+        XCTAssertLessThan(data.count, NanoPresetChecker.maxBytesPreset)
+
+        let start = Date()
+        let r = NanoPresetChecker.shared.check(data)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertFalse(r.ok)
+        XCTAssertEqual(r.errors.map(\.code), ["file.longKey"])
+        XCTAssertLessThan(elapsed, 0.5, "Huge key + numeric children took \(elapsed)s — copying rejected key into child paths")
+    }
+
+    /// Round 2 P1-3: Partial read-back replies (absent cab mic/position, truncated FX parameter array) must NOT pass silently.
+    func testVerificationFlagsAbsentCabMicPosAndShortFXArray() throws {
+        let handData = try loadFormatFile("examples/hand-written.nano-preset.json")
+        var demo = DemoState.demo()
+        demo.captureNames[4] = "Plexi 1959 SLP"
+        let env = PresetImportEnvironment(captureSlotNames: demo.captureNames, cabSlotNames: demo.irNames, firmware: "2.3.0")
+        guard case .valid(let plan) = PresetImportPlanner.plan(data: handData, environment: env) else {
+            return XCTFail("hand-written should plan")
+        }
+
+        var actualState = demo
+        actualState.amp = plan.ampRaw
+        actualState.captureSlot = 5
+        actualState.captureVolumeRaw = plan.captureVolumeRaw
+        actualState.cabSlot = 1
+        actualState.gateOn = plan.gateOn
+        actualState.gateReduction = plan.gateReductionRaw - 108
+        actualState.fxModel[.pre1] = Models.pre1.first { $0.name == "Green 808" }!.id
+        actualState.fxOn = [.pre1: true, .pre2: false, .post1: false, .post2: false, .post3: false]
+        var dump = StateDump.parse(StateEncoder.dump(actualState, withLists: false))
+        dump.irFullName = "412 V30" // omit "/mic/pos"
+
+        // Cab reply without mic or position, and truncated FX array (only 1 float of Green 808's 3 params).
+        let partialCab = CabSettings(libraryIndex: 0, name: "412 V30", mic: nil, position: nil, levelDb: 0, highPassHz: 80, lowPassHz: 9000)
+        let result = PresetImportVerification.verify(
+            plan: plan,
+            actual: PresetImportReadback(state: dump, cab: partialCab, activeFXWireFloats: [.pre1: [0.2]], tempo: 120, expression: nil),
+            verifyCabMic: false
+        )
+        XCTAssertTrue(result.unverified.contains { $0.lowercased().contains("microphone") }, "Absent cab mic must be flagged: \(result.unverified)")
+        XCTAssertTrue(result.unverified.contains { $0.lowercased().contains("position") }, "Absent cab position must be flagged: \(result.unverified)")
+        XCTAssertTrue(result.unverified.contains { $0.contains("Tone") && $0.lowercased().contains("truncated") }, "Truncated FX param array must flag missing Tone: \(result.unverified)")
+        XCTAssertTrue(result.unverified.contains { $0.contains("Level") && $0.lowercased().contains("truncated") }, "Truncated FX param array must flag missing Level: \(result.unverified)")
+    }
+
+    func testExportReportsFractionalGateRoundingAndPreservesUnreadBypassedCab() throws {
         var demo = DemoState.demo()
         demo.gateFraction = 0.3 // raw = 76.5 (fractional, outside 108..208)
         let dump = StateDump.parse(StateEncoder.dump(demo, withLists: false))
@@ -138,17 +189,54 @@ final class PresetFormatTests: XCTestCase {
             tempo: 120,
             expression: nil
         )
-        let output = PresetExporter.export(snap)
+        let output = try PresetExporter.export(snap).get()
         XCTAssertTrue(output.warnings.contains { $0.contains("76.5") && $0.contains("77") }, "Expected fractional gate rounding warning: \(output.warnings)")
-        XCTAssertTrue(output.warnings.contains { $0.lowercased().contains("cab level and filters were not reported") }, "Expected unknown cab tone warning: \(output.warnings)")
+        XCTAssertTrue(output.warnings.contains { $0.lowercased().contains("cab is bypassed") && $0.lowercased().contains("unread") }, "Expected unread bypassed cab warning: \(output.warnings)")
 
         let checked = NanoPresetChecker.shared.check(output.data)
         XCTAssertTrue(checked.ok, "Exported JSON must still be valid: \(checked.errors)")
         XCTAssertEqual(checked.data?["preset"]?["gate"]?["reduction"]?["raw"]?.intValue, 77)
-        // Unknown cab tone must NOT fabricate raw device values.
+        // Unknown bypassed cab tone must NOT fabricate raw device values and MUST mark x-toneUnread so reimport preserves pedal cab tone!
         XCTAssertNil(checked.data?["preset"]?["cab"]?["level"]?["raw"])
         XCTAssertNil(checked.data?["preset"]?["cab"]?["highPass"]?["raw"])
         XCTAssertNil(checked.data?["preset"]?["cab"]?["lowPass"]?["raw"])
+        XCTAssertEqual(checked.data?["preset"]?["cab"]?["x-toneUnread"]?.boolValue, true)
+
+        // Round-trip into planner: applyCabTone must be false so reimport does NOT overwrite pedal cab tone with placeholder defaults!
+        let env = PresetImportEnvironment(captureSlotNames: demo.captureNames, cabSlotNames: demo.irNames, firmware: "2.3.0")
+        guard case .valid(let plan) = PresetImportPlanner.plan(data: output.data, environment: env) else {
+            return XCTFail("Expected exported preset to plan")
+        }
+        XCTAssertFalse(plan.applyCabTone, "Reimporting unread bypassed cab must NOT apply placeholder cab tone")
+    }
+
+    /// Round 2 P1-4: Lossy exports (unreported gate value, or active cab with unread tone) must be refused instead of inventing values.
+    func testExportRefusesUnreportedGateAndUnreadActiveCab() {
+        let demo = DemoState.demo()
+        var dump = StateDump.parse(StateEncoder.dump(demo, withLists: false))
+
+        // 1. Active cab with unread tone -> refused
+        let unreadCabSnap = PresetExportSnapshot(
+            presetName: "Unread Active Cab",
+            state: dump,
+            blocks: [:],
+            cab: .init(on: true, slot: 1, fromLibrary: false, name: "412 V30", mic: "Dynamic 57", position: 3, levelDb: 0, highPassHz: 20, lowPassHz: 20000, toneKnown: false),
+            tempo: 120,
+            expression: nil
+        )
+        XCTAssertEqual(PresetExporter.export(unreadCabSnap), .failure(.unreadActiveCab))
+
+        // 2. Unreported gate value -> refused
+        dump.gate = GateReduction(value: nil)
+        let unreportedGateSnap = PresetExportSnapshot(
+            presetName: "Missing Gate",
+            state: dump,
+            blocks: [:],
+            cab: .init(on: true, slot: 1, fromLibrary: false, name: "412 V30", mic: "Dynamic 57", position: 3, levelDb: 0, highPassHz: 20, lowPassHz: 20000, toneKnown: true),
+            tempo: 120,
+            expression: nil
+        )
+        XCTAssertEqual(PresetExporter.export(unreportedGateSnap), .failure(.unreportedGate))
     }
 
     func testSessionPresetGenerationDropsWritesEvenAfterNewPresetStateArrives() async throws {
@@ -241,7 +329,7 @@ final class PresetFormatTests: XCTestCase {
             exportedAt: Date(timeIntervalSince1970: 1_797_595_200)
         )
 
-        let jsonText = PresetExporter.exportJSON(snap)
+        let jsonText = try PresetExporter.exportJSON(snap)
         XCTAssertFalse(jsonText.contains("NP00"), "Must never export serial number")
         XCTAssertFalse(jsonText.contains("Demo pedal"), "Must never export pedal name")
         XCTAssertTrue(jsonText.contains("\"captureVolume\""), "Expression .level must serialize as captureVolume")
@@ -299,7 +387,7 @@ final class PresetFormatTests: XCTestCase {
             tempo: 120,
             expression: nil
         )
-        let jsonText = PresetExporter.exportJSON(snap)
+        let jsonText = try PresetExporter.exportJSON(snap)
         let checked = NanoPresetChecker.shared.check(jsonText)
         XCTAssertTrue(checked.ok, "Errors: \(checked.errors)")
         XCTAssertEqual(checked.warnings.map(\.code), ["value.rawOnly"])

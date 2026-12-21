@@ -40,6 +40,15 @@ struct PresetImportReport: Identifiable, Equatable {
     var hasDetails: Bool { !errors.isEmpty || !warnings.isEmpty || !unapplied.isEmpty || !mismatches.isEmpty }
 }
 
+/// Pinned target identity captured BEFORE opening the file picker or starting file I/O,
+/// so a preset switch or reconnect during file load never retargets the import onto another preset.
+struct PresetImportTarget {
+    let sound: PedalStore.Sound
+    let connection: Int?
+    let session: Session
+    let generation: UInt64
+}
+
 extension PedalStore {
     /// Why preset export/import may not start right now; nil when ready.
     var presetFileRefusal: String? {
@@ -153,8 +162,12 @@ extension PedalStore {
             appVersion: appVersion,
             exportedAt: exportedAt
         )
-        let output = PresetExporter.export(snapshot)
-        return .success((data: output.data, suggestedName: PresetFileName.suggested(for: name), warnings: output.warnings))
+        switch PresetExporter.export(snapshot) {
+        case .failure(let reason):
+            return .failure(PresetExportError(message: reason.message))
+        case .success(let output):
+            return .success((data: output.data, suggestedName: PresetFileName.suggested(for: name), warnings: output.warnings))
+        }
     }
 
     /// Writes the current preset export JSON to `url` atomically.
@@ -185,11 +198,88 @@ extension PedalStore {
 
     // MARK: - Import (unsaved live edits only — NEVER auto-saves, NEVER mutates shared cab slots!)
 
+    /// Captures the current preset identity & session generation before file selection / file I/O.
+    func captureImportTarget() async -> PresetImportTarget? {
+        guard presetFileRefusal == nil, let activeSession = session else { return nil }
+        let sound = currentSound
+        let conn = firstRead.number
+        let gen = await activeSession.currentPresetGeneration
+        guard session === activeSession, connected, firstRead.number == conn, stillOn(sound) else { return nil }
+        return PresetImportTarget(sound: sound, connection: conn, session: activeSession, generation: gen)
+    }
+
+    /// Reads a preset file off the main thread while enforcing the pinned target lock captured BEFORE file I/O.
+    /// If the pedal switches presets or disconnects/reconnects while the file is loading, aborts cleanly with 0 bytes sent.
+    @discardableResult
+    func importPreset(
+        from url: URL,
+        target pinnedTarget: PresetImportTarget? = nil,
+        readFile: (@Sendable (URL) async throws -> Data)? = nil,
+        showReportSheet: Bool = true
+    ) async -> PresetImportReport {
+        let fileName = url.lastPathComponent
+        func reportFailure(_ msg: String, errors: [PresetFormatFinding] = [], status: PresetImportReport.Status = .failed) -> PresetImportReport {
+            append("Import \(status == .aborted ? "aborted" : "failed"): \(msg)")
+            toast(msg)
+            let rep = PresetImportReport(
+                status: status, presetName: fileName, fileName: fileName,
+                summary: msg, errors: errors, warnings: [], unapplied: [], mismatches: []
+            )
+            lastImportReport = rep
+            if showReportSheet { presetImportReport = rep }
+            return rep
+        }
+
+        let target: PresetImportTarget
+        if let pinnedTarget {
+            target = pinnedTarget
+        } else if let captured = await captureImportTarget() {
+            target = captured
+        } else {
+            return reportFailure(presetFileRefusal ?? "Connect your Nano Cortex to import a preset.")
+        }
+
+        let data: Data
+        do {
+            if let readFile {
+                data = try await readFile(url)
+            } else {
+                data = try await PresetFileReader.readBounded(url: url)
+            }
+        } catch let err as PresetFileReadError {
+            let findings: [PresetFormatFinding] = {
+                if case .tooLarge = err { return [PresetFormatFinding(code: "file.tooLarge", path: "", message: err.message)] }
+                return []
+            }()
+            return reportFailure(err.message, errors: findings)
+        } catch {
+            return reportFailure("Could not read \(fileName): \(error.localizedDescription)")
+        }
+
+        // Verify pinned preset & connection token IMMEDIATELY after file I/O before touching the pedal.
+        let sameGen = await target.session.currentPresetGeneration == target.generation
+        let stillSame = session === target.session && connected && firstRead.number == target.connection && stillOn(target.sound) && sameGen
+        guard stillSame else {
+            let disconnected = !connected || session !== target.session || firstRead.number != target.connection
+            let reason = disconnected
+                ? "The connection to the pedal changed while reading \(fileName). Import was cancelled."
+                : "The pedal switched presets while reading \(fileName). Import was cancelled so edits do not land on the wrong preset."
+            return reportFailure(reason, status: .aborted)
+        }
+
+        return await importPreset(data: data, fileName: fileName, target: target, showReportSheet: showReportSheet)
+    }
+
     /// Imports a `nano-preset` JSON file as unsaved live edits onto the currently loaded preset.
     /// Never calls Save, Save as, or Rename, and never sends persistent shared cab-slot mic/position writes.
-    /// Aborts immediately if the preset changes or link drops at ANY point (including audition stop and final read-back).
+    /// Aborts immediately if the preset changes or link drops at ANY point (including file load, audition stop, and final read-back).
     @discardableResult
-    func importPreset(data: Data, fileName: String? = nil, showReportSheet: Bool = true) async -> PresetImportReport {
+    func importPreset(
+        data: Data,
+        fileName: String? = nil,
+        target pinnedTarget: PresetImportTarget? = nil,
+        showReportSheet: Bool = true
+    ) async -> PresetImportReport {
         func finish(_ report: PresetImportReport) -> PresetImportReport {
             lastImportReport = report
             if showReportSheet && (report.status != .applied || report.hasDetails) {
@@ -213,9 +303,58 @@ extension PedalStore {
             ))
         }
 
-        // Step 1: Strict file/schema/meaning validation BEFORE sending a single byte to the pedal
+        // Capture target preset identity & Session preset-generation lock BEFORE any await
+        // (including off-main-actor JSON parsing and audition stop).
+        let sound: Sound
+        let conn: Int?
+        let activeSession: Session
+        let generation: UInt64
+        if let pinnedTarget {
+            sound = pinnedTarget.sound
+            conn = pinnedTarget.connection
+            activeSession = pinnedTarget.session
+            generation = pinnedTarget.generation
+        } else {
+            sound = currentSound
+            conn = firstRead.number
+            guard let s = session else {
+                let msg = "Connect your Nano Cortex to import a preset."
+                toast(msg)
+                return finish(PresetImportReport(status: .failed, presetName: fileName ?? "Preset", fileName: fileName, summary: msg, errors: [], warnings: [], unapplied: [], mismatches: []))
+            }
+            activeSession = s
+            generation = await activeSession.currentPresetGeneration
+        }
+
+        func stillLocked() async -> Bool {
+            guard session === activeSession, connected, firstRead.number == conn, stillOn(sound) else { return false }
+            return await activeSession.currentPresetGeneration == generation
+        }
+
+        func makeAbort(_ stage: String, plan: PresetImportPlan?) -> PresetImportReport {
+            let disconnected = !connected || session !== activeSession || firstRead.number != conn
+            let reason = disconnected
+                ? "The connection to the pedal was lost while importing (\(stage)). Remaining changes were cancelled."
+                : "The pedal switched presets while importing (\(stage)). Remaining changes were cancelled so edits do not land on the wrong preset."
+            append("Import aborted: \(reason)")
+            toast(reason)
+            return finish(PresetImportReport(
+                status: .aborted,
+                presetName: plan?.presetName ?? (fileName ?? "Preset"),
+                fileName: fileName,
+                summary: reason,
+                errors: [],
+                warnings: plan?.warnings ?? [],
+                unapplied: plan?.unapplied ?? [],
+                mismatches: []
+            ))
+        }
+
+        // Step 1: Strict file/schema/meaning validation OFF the main actor BEFORE sending a single byte to the pedal
         // (not even a library query or audition stop).
-        let precheck = NanoPresetChecker.shared.check(data)
+        let precheck = await Task.detached(priority: .userInitiated) {
+            NanoPresetChecker.shared.check(data)
+        }.value
         if !precheck.ok {
             let first = precheck.errors.first?.message ?? "The file is not a valid preset."
             let extra = precheck.errors.count > 1 ? " (\(precheck.errors.count) problems in total.)" : ""
@@ -251,40 +390,7 @@ extension PedalStore {
             ))
         }
 
-        // Capture target preset identity & Session preset-generation lock BEFORE the very first await
-        // (including audition stop), so a preset change or disconnect at ANY point aborts cleanly.
-        let sound = currentSound
-        let conn = firstRead.number
-        guard let activeSession = session else {
-            let msg = "Connect your Nano Cortex to import a preset."
-            toast(msg)
-            return finish(PresetImportReport(status: .failed, presetName: fileName ?? "Preset", fileName: fileName, summary: msg, errors: [], warnings: [], unapplied: [], mismatches: []))
-        }
-        let generation = await activeSession.currentPresetGeneration
-
-        func stillLocked() async -> Bool {
-            guard session === activeSession, connected, firstRead.number == conn, stillOn(sound) else { return false }
-            return await activeSession.currentPresetGeneration == generation
-        }
-
-        func makeAbort(_ stage: String, plan: PresetImportPlan?) -> PresetImportReport {
-            let disconnected = !connected || session !== activeSession || firstRead.number != conn
-            let reason = disconnected
-                ? "The connection to the pedal was lost while importing (\(stage)). Remaining changes were cancelled."
-                : "The pedal switched presets while importing (\(stage)). Remaining changes were cancelled so edits do not land on the wrong preset."
-            append("Import aborted: \(reason)")
-            toast(reason)
-            return finish(PresetImportReport(
-                status: .aborted,
-                presetName: plan?.presetName ?? (fileName ?? "Preset"),
-                fileName: fileName,
-                summary: reason,
-                errors: [],
-                warnings: plan?.warnings ?? [],
-                unapplied: plan?.unapplied ?? [],
-                mismatches: []
-            ))
-        }
+        guard await stillLocked() else { return makeAbort("validating file", plan: nil) }
 
         importingPreset = true
         defer {
@@ -406,12 +512,15 @@ extension PedalStore {
             guard await stillLocked() else { return makeAbort("cab tone", plan: plan) }
             if cabSelected {
                 cab.on = false; cab.slot = 0; cab.fromLibrary = false; cab.known = []
-                // Cab level, high pass, and low pass are preset-scoped and still applied when cab is bypassed.
-                _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
-                guard await stillLocked() else { return makeAbort("cab high pass", plan: plan) }
-                _ = await sendStep("Cab high pass") { await activeSession.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
-                guard await stillLocked() else { return makeAbort("cab low pass", plan: plan) }
-                _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
+                // Cab level, high pass, and low pass are preset-scoped and applied when explicitly present
+                // in the file (skipped when exported with `x-toneUnread: true` so existing cab tone is preserved).
+                if plan.applyCabTone {
+                    _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
+                    guard await stillLocked() else { return makeAbort("cab high pass", plan: plan) }
+                    _ = await sendStep("Cab high pass") { await activeSession.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
+                    guard await stillLocked() else { return makeAbort("cab low pass", plan: plan) }
+                    _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
+                }
             }
         case .selectSlot(let slot, let name, _, _, _):
             let cabSelected = await sendStep("Cab slot \(slot)") { await activeSession.selectCab(slot: slot, expectedGeneration: generation) }

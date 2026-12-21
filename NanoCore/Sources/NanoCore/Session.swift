@@ -44,6 +44,10 @@ public actor Session {
     /// (such as preset import) can never leak onto another preset even if its state dump arrives early.
     private var presetGeneration: UInt64 = 0
     public var currentPresetGeneration: UInt64 { presetGeneration }
+    /// The write currently awaiting `transport.write(...)`, so a preset switch or disconnect can cancel
+    /// a preset-scoped write at the last cancellable transport boundary before it hits the radio.
+    /// (A BLE GATT packet already transmitted over the air before type-29 arrives is physically irreversible.)
+    private var inFlightWrite: (task: Task<Void, Error>, isPresetScoped: Bool)?
     /// What waits to go out, in order (for the tests).
     var waiting: [String] { queue.map(\.label) }
     private var pumping = false
@@ -235,6 +239,7 @@ public actor Session {
         for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: $0.sent ? TransportError.notConnected : .notSent("connection lost")) } }
         waiters.removeAll(); cabAsked = [:]; missing = [:]
         presetGeneration &+= 1
+        inFlightWrite?.task.cancel(); inFlightWrite = nil
         resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain; unsettled = [:]; listsAsked = []
         emit.yield(.disconnected)
     }
@@ -421,7 +426,20 @@ public actor Session {
                     stateNumber += 1; statesAsked.append((stateNumber, clock))
                     if job.bytes == Writes.metadataRequest { listsAsked.append(clock) }
                 }
-                do { try await transport.write(job.bytes); ok = true }
+                do {
+                    // Guard the last cancellable transport boundary: wrap the write in a cancellable task so
+                    // a preset switch (presetLoads) or disconnect (lost) cancels a held/queued preset-scoped
+                    // write before it reaches the pedal. Once a BLE GATT packet has actually left the radio
+                    // over the air, hardware delivery is physically irreversible.
+                    let transport = self.transport
+                    let payload = job.bytes
+                    let cancelOnPresetChange = job.expectedGeneration != nil
+                    let writeTask = Task { try await transport.write(payload) }
+                    inFlightWrite = (writeTask, cancelOnPresetChange)
+                    defer { inFlightWrite = nil }
+                    try await writeTask.value
+                    ok = true
+                }
                 catch {
                     emit.yield(.log("ERROR: write failed for \(job.label): \(error)"))
                     if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
@@ -506,6 +524,7 @@ public actor Session {
     /// Another preset is loading, or the same one again: nothing is known about its effects until its state has been read.
     private func presetLoads(_ index: Int?) {
         presetGeneration &+= 1
+        if let flight = inFlightWrite, flight.isPresetScoped { flight.task.cancel() }
         clock += 1; loadedAt = clock; switchedAt = [:]; fxOn = [:]; loadedIndex = index
         cancelFXParamReads()
     }

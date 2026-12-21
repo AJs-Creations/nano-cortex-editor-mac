@@ -71,56 +71,26 @@ enum PresetFilePanels {
 
     /// Opens a native macOS open panel for `.json` preset files and imports the chosen file
     /// as unsaved live edits onto the current preset (never auto-saves).
+    /// Pins the target preset identity BEFORE file I/O so a preset switch or reconnect while
+    /// reading a slow file aborts cleanly instead of retargeting onto another preset.
     static func importPreset(store: PedalStore) {
         if let refusal = store.presetFileRefusal {
             store.toast(refusal)
             return
         }
-        let panel = NSOpenPanel()
-        panel.title = "Import Preset"
-        panel.message = "Load a nano-preset JSON file as unsaved live edits on the current preset. Nothing is saved to the pedal automatically."
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let fileName = url.lastPathComponent
         Task {
-            do {
-                let data = try await PresetFileReader.readBounded(url: url)
-                _ = await store.importPreset(data: data, fileName: fileName)
-            } catch let err as PresetFileReadError {
-                let msg = err.message
-                store.append("Import failed: \(msg)")
-                store.toast(msg)
-                let findings: [PresetFormatFinding] = {
-                    if case .tooLarge = err { return [PresetFormatFinding(code: "file.tooLarge", path: "", message: msg)] }
-                    return []
-                }()
-                store.presetImportReport = PresetImportReport(
-                    status: .failed,
-                    presetName: fileName,
-                    fileName: fileName,
-                    summary: msg,
-                    errors: findings,
-                    warnings: [],
-                    unapplied: [],
-                    mismatches: []
-                )
-            } catch {
-                let msg = "Could not read \(fileName): \(error.localizedDescription)"
-                store.append("Import failed: \(msg)")
-                store.toast(msg)
-                store.presetImportReport = PresetImportReport(
-                    status: .failed,
-                    presetName: fileName,
-                    fileName: fileName,
-                    summary: msg,
-                    errors: [],
-                    warnings: [],
-                    unapplied: [],
-                    mismatches: []
-                )
+            guard let target = await store.captureImportTarget() else {
+                store.toast(store.presetFileRefusal ?? "Connect your Nano Cortex to import a preset.")
+                return
             }
+            let panel = NSOpenPanel()
+            panel.title = "Import Preset"
+            panel.message = "Load a nano-preset JSON file as unsaved live edits on the current preset. Nothing is saved to the pedal automatically."
+            panel.allowedContentTypes = [.json]
+            panel.allowsMultipleSelection = false
+            panel.canChooseDirectories = false
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            _ = await store.importPreset(from: url, target: target)
         }
     }
 }

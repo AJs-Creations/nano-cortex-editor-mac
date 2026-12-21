@@ -141,7 +141,7 @@ enum PresetJSONScanner {
             var root: JSONValue?
 
             func currentValuePath() -> String {
-                guard let top = stack.last else { return "" }
+                guard !stopLexicalScan, let top = stack.last else { return "" }
                 switch top {
                 case .object(let f): return PresetJSONScanner.join(f.path, f.pendingKey ?? "")
                 case .array(let f): return "\(f.path)[\(f.items.count)]"
@@ -172,7 +172,7 @@ enum PresetJSONScanner {
                     let b = bytes[i]
                     switch b {
                     case 0x7B: // '{'
-                        let p = currentValuePath()
+                        let p = stopLexicalScan ? "" : currentValuePath()
                         i += 1
                         skipWhitespace()
                         if i < bytes.count, bytes[i] == 0x7D { // '{}'
@@ -185,7 +185,7 @@ enum PresetJSONScanner {
                             expectingValue = true
                         }
                     case 0x5B: // '['
-                        let p = currentValuePath()
+                        let p = stopLexicalScan ? "" : currentValuePath()
                         i += 1
                         skipWhitespace()
                         if i < bytes.count, bytes[i] == 0x5D { // '[]'
@@ -197,7 +197,7 @@ enum PresetJSONScanner {
                             expectingValue = true
                         }
                     case 0x22: // '"'
-                        let path = currentValuePath()
+                        let path = stopLexicalScan ? "" : currentValuePath()
                         let (s, hasLoneSurrogate) = try readString()
                         if !stopLexicalScan, hasLoneSurrogate {
                             findings.append(PresetFormatFinding(
@@ -221,7 +221,7 @@ enum PresetJSONScanner {
                         try attach(.null)
                         expectingValue = false
                     case 0x2D, 0x30...0x39: // '-' or '0'...'9'
-                        let path = currentValuePath()
+                        let path = stopLexicalScan ? "" : currentValuePath()
                         let (num, rawToken) = try readNumber()
                         if !stopLexicalScan, !num.isFinite {
                             findings.append(PresetFormatFinding(
@@ -304,6 +304,8 @@ enum PresetJSONScanner {
                         message: "A field name is longer than \(PresetJSONScanner.maxKeyLength) characters."
                     ))
                     stopLexicalScan = true
+                    f.pendingKey = ""   // drop huge rejected key immediately so it is never copied into child paths
+                    return
                 } else {
                     if f.keys.contains(key) {
                         let at = PresetJSONScanner.join(f.path, key)
@@ -316,7 +318,7 @@ enum PresetJSONScanner {
                     f.keys.insert(key)
                 }
             }
-            f.pendingKey = key
+            f.pendingKey = stopLexicalScan ? "" : key
         }
 
         private mutating func skipWhitespace() {
