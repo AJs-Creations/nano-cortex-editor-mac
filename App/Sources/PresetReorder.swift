@@ -3,6 +3,7 @@
 // insertion), acked by 144 {1:6 3:from 4:to 5:1}; then the preset list and the current state are read back like at
 // connect, so the order, the current preset and the footswitch slots shown are the pedal's, never assumed. If that
 // state read fails the current preset is unknown, and Save, Save as, Discard and Rename stay off until a read works.
+// From the 143 to that state the number of the current preset and the assignments are not known either (DECISIONS #59).
 
 import SwiftUI
 import Observation
@@ -56,7 +57,10 @@ extension PedalStore {
     @discardableResult
     func movePreset(from: Int, to: Int) async -> Bool {
         guard from != to, !reorder.moving else { return false }
-        guard let session, connected else { toast(ReorderRefusal.notConnected.message); return false }
+        guard connected else { toast(ReorderRefusal.notConnected.message); return false }
+        if let why = presetListRefusal { toast(why); append("Preset reorder refused: \(why)"); return false }
+        guard let session else { return false }
+        let seen = listSeen
         let inFlight = await session.isBusy || uploading || pendingPreset != nil || pendingAssignment != nil || saveAsOpen || deleteTarget != nil
         if let refusal = ReorderRefusal.check(connected: true, scanning: scanning != nil, operationInFlight: inFlight) {
             toast(refusal.message); append("Preset reorder refused: \(refusal.message)")
@@ -65,33 +69,40 @@ extension PedalStore {
         reorder.moving = true
         reorder.last = ["from": from, "to": to]
         defer { reorder.moving = false; reorder.awaitingMove = false }
-        guard await prepareForPresetChange("the reorder"), await askBeforeReorder(from: from, to: to), connected, let session = self.session else {
+        settleTempoStep()   // a step or a tap that waits is an edit of this preset
+        guard await prepareForPresetChange("the reorder"), await askBeforeReorder(from: from, to: to), connected, presetListRefusal(since: seen) == nil, let session = self.session else {
             reorder.last["result"] = "cancelled"
             return false
         }
         let before = presetNames
         reorder.awaitingMove = true
-        var reply: PresetMove.Reply?
-        do { reply = try await session.movePreset(from: from, to: to) } catch { append("Preset reorder: \(error)") }
-        let ackOk = reply?.confirms(from: from, to: to) == true
-        append("Preset reorder \(ackOk ? "acknowledged" : "NOT confirmed"): type 144 " + (reply.map { "source=\($0.from) destination=\($0.to) status=\($0.status)" } ?? "no reply"))
+        _ = changeBegins(); usage = nil   // the scan's preset numbers are stale now
+        let load = shiftBegins()
+        var reply: PresetMove.Reply?, gone: String?, open = false   // open: the order in the list decides
+        do { reply = try await session.movePreset(from: from, to: to); open = reply?.isOpen(from: from, to: to) == true }
+        catch TransportError.otherAnswer { open = true }
+        catch { append("Preset reorder: \(error)"); gone = toldLinkLost(session, "the move of preset \(from + 1) to position \(to + 1)") }
+        var ackOk = reply?.confirms(from: from, to: to) == true
+        func said(_ i: Int?) -> String { i.map(String.init) ?? "none" }
+        append("Preset reorder \(ackOk ? "acknowledged" : "NOT confirmed"): type 144 " + (reply.map { "source=\(said($0.from)) destination=\(said($0.to)) status=\($0.status)" } ?? "no reply"))
         // Read back whatever happened, confirmed or not: the pedal's order and its current preset are the truth.
-        let (listed, read) = await rereadAfterMove()
+        let listed = await readTheList(), read = await shiftEnds(load)
         reorder.awaitingMove = false
         append("Preset reorder read-back: list=\(listed), state=\(read)")
+        let expected = PresetOrder.apply(before, from: from, to: to)
+        // An answer without a position decides nothing, nor one that may be for an earlier move: the order shows it, or it is not confirmed (DECISIONS #60).
+        if listed, open, self.session === session { ackOk = presetNames == expected && expected != before }
         if listed, ackOk {
-            let expected = PresetOrder.apply(before, from: from, to: to)
             append(presetNames == expected ? "Preset order read back as an insertion of \(from + 1) at \(to + 1)" : "Preset order read back differs from an insertion of \(from + 1) at \(to + 1)")
         }
-        if !read { reorder.knowledge.moveReadFailed() }
-        usage = nil   // the scan's preset numbers are stale now
         reorder.last.merge(["ack": ackOk, "listed": listed, "read": read]) { $1 }
+        if let gone { reorder.last["toast"] = gone; return false }
         if !ackOk {
-            finish("The pedal did not confirm the move. " + (listed ? "The list shows its order as it is now." : "Its order could not be read either: Refresh to see it.") + (read ? "" : " " + PresetKnowledge.message))
+            finish("The pedal did not confirm the move. " + (listed ? "The list shows its order as it is now." : "Its order could not be read either. Press Try again in the preset list.") + (read ? "" : " " + PresetKnowledge.message))
             return false
         }
         if !listed || !read {
-            finish("Preset moved, but " + (!listed ? "the preset list could not be read again (Refresh to see the order)" : "the current preset could not be read again") + "." + (read ? "" : " " + PresetKnowledge.message))
+            finish("Preset moved, but " + (!listed ? "the preset list could not be read after it. Press Try again in the preset list" : "the current preset could not be read again") + "." + (read ? "" : " " + PresetKnowledge.message))
             return false
         }
         finish("Moved preset \(from + 1) to position \(to + 1).")
@@ -99,19 +110,10 @@ extension PedalStore {
     }
     private func finish(_ message: String) { toast(message); reorder.last["toast"] = message }
 
-    /// The preset list and the state again, the way a connect reads them (the metadata read, then the state).
-    private func rereadAfterMove() async -> (listed: Bool, read: Bool) {
-        guard let session else { return (false, false) }
-        var listed = false, read = false
-        do { metadata = try await session.requestMetadata(); listed = true } catch { append("Preset list read after the move failed: \(error)") }
-        do { let st = try await session.requestState(); await applyState(st, presetLoad: true); read = true } catch { append("State read after the move failed: \(error)") }
-        return (listed, read)
-    }
-
     /// Edits are dropped when the pedal moves presets around (the phone app asks first, too).
     private func askBeforeReorder(from: Int, to: Int) async -> Bool {
         guard dirtyForPrompt else { return true }
-        let current = presetIndex
+        let current = presetIndex, sound = currentSound
         let choice = await withCheckedContinuation { c in
             reorder.answer = c
             reorder.prompt = .init(from: from, to: to)
@@ -119,26 +121,28 @@ extension PedalStore {
         append("Reorder prompt (unsaved edits): \(choice == "save" ? "Save and reorder" : choice == "discard" ? "Don’t save" : "Cancel")")
         switch choice {
         case "save":
-            guard await save(), !dirty else { toast("Save the current preset before reordering."); return false }
-            return true
+            return await savedFirst(sound, Self.notMoved) != nil
         case "discard":
+            guard stillOn(sound) else { toast("The pedal went to another preset, so \(Self.notMoved)."); return false }
             guard let session else { return false }
+            abandonTempo()   // before the load: a step that is still waiting must not go out behind it
+            let load = loads.began(expecting: current); defer { finishLoad(load) }
             do {
                 let st = try await session.selectPreset(index: current)
-                await applyState(st, presetLoad: true)
-                return true
+                return await applyState(st, presetLoad: true)
             } catch { toast("The pedal did not confirm reloading the saved preset."); return false }
         default:
             return false
         }
     }
 
+    private static let notMoved = "the preset was not moved"
     func resetReorder() { reorder.reset() }
 
     /// Save, Save as, Discard and Rename act on "the current preset": not while it is unknown.
     func refuseIfPresetUnknown() -> Bool {
         guard !reorder.knowledge.allowsCurrentPresetActions else { return false }
-        toast(PresetKnowledge.message)
+        toast(reorder.knowledge.changing ? Self.positionsChanging : PresetKnowledge.message)
         return true
     }
 }

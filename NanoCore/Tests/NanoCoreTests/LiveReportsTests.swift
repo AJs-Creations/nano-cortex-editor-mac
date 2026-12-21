@@ -2,7 +2,8 @@ import XCTest
 @testable import NanoCore
 
 /// Live reports (26, 31, 64, 94, 99), monitoring (67 → 68, 66 fields 15/16) and preset moves (143 → 144), byte for byte
-/// against the frames in the Electron edition's INVESTIGATION §11–12 (contributed in its #14) and its UX test.
+/// against the frames in the Electron edition's INVESTIGATION §11–12 (contributed in its #14) and its UX test. Two of them
+/// (99 and the bare 31) were written here with a wrong length byte, corrected when `Frame.message` became strict.
 final class LiveReportsTests: XCTestCase {
     private func hex(_ s: String) -> [UInt8] { s.split(separator: " ").map { UInt8($0, radix: 16)! } }
     /// The body and type of a single-packet frame given as hex.
@@ -45,7 +46,7 @@ final class LiveReportsTests: XCTestCase {
         XCTAssertEqual(frame([0x08, 0x01], 99), .fxParam(.pre1, index: 0, raw: 0))
         w = ProtoWriter().int(1, 1).int(3, 4).float32(5, 17)
         XCTAssertEqual(frame(w.build(), 99), .fxParam(.post3, index: 0, raw: 17))
-        XCTAssertEqual(report("0A C0 08 01 18 01 2D 00 00 88 42 63 00 00 00"), .fxParam(.pre2, index: 0, raw: 68))
+        XCTAssertEqual(report("0D C0 08 01 18 01 2D 00 00 88 42 63 00 00 00"), .fxParam(.pre2, index: 0, raw: 68))
     }
 
     func testFXParameterReportsOutOfRangeAskForARead() {
@@ -64,8 +65,12 @@ final class LiveReportsTests: XCTestCase {
     }
 
     func testBareStateChangeKeepsTheModels() {
-        XCTAssertEqual(report("04 C0 08 01 1F 00 00 00"), .stateChanged(keepModels: true))
-        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09, 0x20, 0x01], 31), .stateChanged(keepModels: true), "the gate's enable slot: read back like Electron")
+        XCTAssertEqual(report("06 C0 08 01 1F 00 00 00"), .stateChanged(keepModels: true))
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x0A, 0x20, 0x01], 31), .stateChanged(keepModels: true), "an enable slot the editor doesn't know")
+    }
+    func testTheGatesSwitch() {
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09, 0x20, 0x01], 31), .gateEnabled(false))
+        XCTAssertEqual(frame([0x08, 0x01, 0x18, 0x09], 31), .gateEnabled(true), "on = 0, left out")
     }
 
     // MARK: 64, 94, 66
@@ -124,8 +129,8 @@ final class LiveReportsTests: XCTestCase {
         XCTAssertTrue(r.confirms(from: 4, to: 2))
         XCTAssertFalse(r.confirms(from: 4, to: 3), "a different destination is not this move")
         XCTAssertFalse(PresetMove.Reply.parse([0x08, 0x06, 0x18, 0x04, 0x20, 0x02]).confirms(from: 4, to: 2), "no status = not moved")
-        // A from of 0 left out still reads as 0.
-        XCTAssertTrue(PresetMove.Reply.parse([0x08, 0x06, 0x20, 0x05, 0x28, 0x01]).confirms(from: 0, to: 5))
+        // A position left out says nothing, not that it was preset 1 (DECISIONS #60).
+        XCTAssertFalse(PresetMove.Reply.parse([0x08, 0x06, 0x20, 0x05, 0x28, 0x01]).confirms(from: 0, to: 5))
     }
 
     func testInsertionOrder() {
@@ -250,11 +255,12 @@ final class LiveReportsTests: XCTestCase {
         _ = try await session.connect()
         let idle = await session.isBusy
         XCTAssertFalse(idle)
+        await pedal.holdStates(true); let before = await pedal.writes.count
         async let st = session.requestState()
-        try await Task.sleep(for: .milliseconds(50))
+        while await pedal.writes.count == before { try await Task.sleep(for: .milliseconds(2)) }
         let busy = await session.isBusy
         XCTAssertTrue(busy)
-        _ = try await st
+        await pedal.holdStates(false); _ = try await st
         let after = await session.isBusy
         XCTAssertFalse(after)
     }

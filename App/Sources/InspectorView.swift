@@ -51,9 +51,10 @@ struct InspectorView: View {
     private var gate: some View {
         VStack(alignment: .leading, spacing: 0) {
             Note("The adaptive gate sits at the input, before everything else in the chain.")
+            if let why = store.gate.outsideRangeNote { Note(why).accessibilityIdentifier("gateOutsideRange") }
             LazyVGrid(columns: paramColumns, alignment: .leading, spacing: 18) {
-                Knob(label: "Reduction", color: Theme.gate, min: 0, max: 100, step: 1, defaultValue: 50, locked: !store.gateOn,
-                     value: Double(store.gateReduction), format: { "\(Int($0))%" },
+                Knob(label: "Reduction", color: Theme.gate, min: 0, max: 100, step: 1, defaultValue: 50, locked: !store.gateOn, offScale: store.gateReduction == nil,
+                     value: Double(store.gateReduction ?? 0), format: { [gate = store.gate] in gate.percent == nil ? gate.text : "\(Int($0))%" }, parse: GateReduction.typedPercent,
                      live: { store.setGateReduction(Int($0), commit: false) }, commit: { store.setGateReduction(Int($0), commit: true) })
             }
         }
@@ -87,7 +88,7 @@ struct InspectorView: View {
     private var usageMenu: some View {
         Menu {
             if let u = store.usage {
-                Text((u.complete ? "Scanned " : "Partial scan ") + u.date.formatted(date: .omitted, time: .shortened))
+                Text("Scanned " + u.date.formatted(date: .omitted, time: .shortened))
                 if let slot = store.captureSlot {
                     let users = u.captures[slot] ?? []
                     Text(users.isEmpty ? "Slot \(bankLabel(slot)) is used by no saved preset" : "Slot \(bankLabel(slot)) feeds: " + users.map { "\($0 + 1) \(store.presetName($0))" }.joined(separator: ", "))
@@ -115,14 +116,15 @@ struct InspectorView: View {
         let micsOn = store.cab.on && store.cab.slot > 0 && !irPreviewing
         return VStack(alignment: .leading, spacing: 0) {
             Section("Tone") {
+                if store.cab.on, store.cab.fromLibrary, !store.cab.loaded { Note("The pedal doesn’t report the level and filters of a cab that plays straight from its library. Click a “?” to type a value.") }
                 LazyVGrid(columns: paramColumns, alignment: .leading, spacing: 18) {
-                    Knob(label: "Level", color: Theme.cab, min: -96, max: 12, step: 0.1, defaultValue: 0, locked: !store.cab.on,
+                    Knob(label: "Level", color: Theme.cab, min: -96, max: 12, step: 0.1, defaultValue: 0, locked: !store.cab.on, unknown: !store.cab.known.contains(.level),
                          value: store.cab.levelDb, format: { Fmt.db($0) },
                          live: { store.setCabLevel($0, commit: false) }, commit: { store.setCabLevel($0, commit: true) })
-                    Knob(label: "High pass", color: Theme.cab, min: 20, max: 800, step: 1, defaultValue: 20, logScale: true, locked: !store.cab.on,
+                    Knob(label: "High pass", color: Theme.cab, min: 20, max: 800, step: 1, defaultValue: 20, logScale: true, locked: !store.cab.on, unknown: !store.cab.known.contains(.highPass),
                          value: store.cab.highPassHz, format: { Fmt.hz($0) },
                          live: { store.setCabHighPass($0, commit: false) }, commit: { store.setCabHighPass($0, commit: true) })
-                    Knob(label: "Low pass", color: Theme.cab, min: 1000, max: 20000, step: 1, defaultValue: 20000, logScale: true, locked: !store.cab.on,
+                    Knob(label: "Low pass", color: Theme.cab, min: 1000, max: 20000, step: 1, defaultValue: 20000, logScale: true, locked: !store.cab.on, unknown: !store.cab.known.contains(.lowPass),
                          value: store.cab.lowPassHz, format: { Fmt.hz($0) },
                          live: { store.setCabLowPass($0, commit: false) }, commit: { store.setCabLowPass($0, commit: true) })
                 }
@@ -133,7 +135,7 @@ struct InspectorView: View {
                     // DECISION #11: mic and position belong to the cab slot on the pedal, not to the preset.
                     Note("Mic and position are stored in cab slot \(store.cab.slot) itself: changing them changes every preset that uses this slot, and no save is needed.")
                 }
-                if store.cab.on, !store.cab.loaded { Note("Reading cab settings from the pedal…") }
+                if store.cab.on, !store.cab.fromLibrary, !store.cab.loaded { Note("Reading cab settings from the pedal…") }
                 // `.params.wide`: flex row, 14 × 28 gaps.
                 HStack(alignment: .top, spacing: 28) {
                     Choice(label: "Mic", locked: !micsOn) {
@@ -163,7 +165,7 @@ struct InspectorView: View {
         return VStack(alignment: .leading, spacing: 0) {
             if let model, let block {
                 // pro/ui.js `.fx-read-status`: the values aren't a live read (saved values, or not read yet).
-                if let note = block.readNote {
+                if let note = block.readNote(stopped: store.effectReadsStopped) {
                     Text(note).font(Theme.font(13)).foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
                         .padding(.bottom, 13).accessibilityIdentifier("fxReadStatus")
                 }
@@ -231,13 +233,14 @@ struct InspectorView: View {
 /// the pedal's Global | Preset switch beside it, and read-only with "Following MIDI clock" while an external clock runs.
 struct PresetTempoControl: View {
     @Environment(PedalStore.self) private var store
-    @State private var text = ""
-    @State private var dragFrom: Double?
+    /// Open while something is typed (KnobEntry).
+    @State private var entry: KnobEntry?
+    @State private var drag: (from: Double, scope: Int)?
     @State private var cursorPushed = false
     @FocusState private var focused: Bool
     var body: some View {
         let v23 = store.tempo23, locked = store.tempoLocked, range = store.tempoRange
-        let value = store.presetTempo ?? 120, enabled = store.connected && store.presetTempo != nil
+        let value = store.shownTempo ?? 120, scope = store.loads.scope, enabled = store.connected && store.presetTempo != nil
         HStack(spacing: 8) {
             SectionLabel(text: "Tempo")
                 .contentShape(Rectangle())
@@ -248,17 +251,19 @@ struct PresetTempoControl: View {
                 .gesture(DragGesture(minimumDistance: 2)
                     .onChanged { g in
                         guard enabled, !locked else { return }
-                        let from = dragFrom ?? value; dragFrom = from
+                        let now = drag ?? (value, scope); drag = now
+                        guard now.scope == scope else { return }   // another preset was loaded under the drag
+                        let from = now.from
                         let v = max(range.lowerBound, min(range.upperBound, from + (g.translation.width / 4).rounded()))
-                        if v != store.presetTempo { store.dragTempo(v) }
+                        if v != store.shownTempo { store.dragTempo(v) }
                     }
-                    .onEnded { _ in if dragFrom != nil { store.endTempoDrag() }; dragFrom = nil })
+                    .onEnded { _ in if drag != nil { store.endTempoDrag() }; drag = nil })
                 .help("Drag sideways to change the preset tempo")
                 .accessibilityIdentifier("tempoScrub")
             HStack(spacing: 0) {
                 Button { store.nudgeTempo(value - 1) } label: { Image(systemName: "minus") }.buttonStyle(StepButton()).disabled(!enabled || locked || value <= range.lowerBound)
                     .accessibilityIdentifier("tempoMinus")
-                TextField("", text: $text)
+                TextField("", text: Binding(get: { entry?.text ?? store.tempoText }, set: { if entry == nil { entry = KnobEntry(text: store.tempoText, scope: scope) }; entry?.type($0) }))
                     .textFieldStyle(.plain).font(Theme.font(13, .semibold)).monospacedDigit().multilineTextAlignment(.center)
                     .foregroundStyle(locked ? Theme.dim : Theme.text)
                     .frame(width: v23 ? 44 : 36, height: 22)
@@ -267,10 +272,10 @@ struct PresetTempoControl: View {
                     .focused($focused)
                     .disabled(locked)   // read-only while an external MIDI clock sets the tempo
                     .onSubmit { commitText(); focused = false }
-                    .onExitCommand { text = shown(store.presetTempo); focused = false }
+                    .onExitCommand { entry = nil; focused = false }
                     .onChange(of: focused) { _, f in if !f { commitText() } }
-                    .onAppear { text = shown(store.presetTempo) }
-                    .onChange(of: store.presetTempo) { _, v in if !focused { text = shown(v) } }
+                    .onChange(of: scope) { entry = nil }
+                    .help(store.tempoReading ? PedalStore.tempoReadingNote : "")
                     .accessibilityIdentifier("tempoField")
                 Button { store.nudgeTempo(value + 1) } label: { Image(systemName: "plus") }.buttonStyle(StepButton()).disabled(!enabled || locked || value >= range.upperBound)
                     .accessibilityIdentifier("tempoPlus")
@@ -288,16 +293,7 @@ struct PresetTempoControl: View {
         .opacity(enabled ? 1 : 0.6)
         .padding(.trailing, 8)
     }
-    /// "120"; on 2.3+ "120.5" when the tempo isn't whole; "–" until read.
-    private func shown(_ v: Double?) -> String { v.map(Tempo23.format) ?? "–" }
-    private func commitText() {
-        let v: Double?
-        if store.tempo23 { v = TypedNumber.commitDecimal(text, range: Tempo23.range) }
-        else { v = TypedNumber.commit(text, range: 30...300).map(Double.init) }
-        guard let v, !store.tempoLocked else { text = shown(store.presetTempo); return }
-        if v != store.presetTempo { store.setTempo(v, live: false) }
-        text = shown(v)
-    }
+    private func commitText() { let typed = entry; entry = nil; store.typedTempo(typed) }
 }
 
 /// The pedal's Global | Preset switch (NanOS 2.3+), a small segmented control: in the inspector next to the tempo and in

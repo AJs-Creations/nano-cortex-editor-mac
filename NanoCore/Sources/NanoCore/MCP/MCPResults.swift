@@ -55,11 +55,11 @@ public enum MCPResults {
     // MARK: presets, slots
 
     /// `list_presets`: 64 presets (1-based numbers), the loaded one, the footswitches.
-    public static func listPresets(names: [String], current: Int?, footswitch: Footswitches?) -> JSONValue {
+    public static func listPresets(names: [String], empty: Set<Int>, current: Int?, footswitch: Footswitches?) -> JSONValue {
         let count = max(64, names.count)
         let presets: [JSONValue] = (0..<count).map { i in
-            let n = i < names.count ? names[i] : ""
-            return ["number": .number(Double(i + 1)), "name": n.isEmpty ? .null : .string(n), "empty": .bool(n.isEmpty)]
+            let name = i < names.count && !names[i].isEmpty ? names[i] : "Preset \(i + 1)"   // in use, its name can't be read
+            return ["number": .number(Double(i + 1)), "name": empty.contains(i) ? .null : .string(name), "empty": .bool(empty.contains(i))]
         }
         let fs: JSONValue = footswitch.map { f in
             .object(Dictionary(uniqueKeysWithValues: FootswitchSlot.allCases.map { ($0.label, JSONValue.number(Double(f[$0] + 1))) }))

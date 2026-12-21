@@ -7,6 +7,8 @@
 //   /agent?enabled=0|1                            turns AI assistants off or on for this run only (the shared
 //                                                 ai.enabled stays untouched), as the Settings switch does
 //   /agent?deadline=<s>                          the assistant dialogs' deadline for this run (tests; 540 by default)
+//   /agent?pause=<ms>&tonelimit=<s>               holds every call just before its last check (0: not any more); apply_tone's
+//                                                 time limit for this run (15)
 //   /agent?chatgptadd=1                           "Add to ChatGPT" without the dialog, only with -ai.codexConfig <test path>
 //   /agent?claudeadd=1                            "Add to Claude Desktop" without the dialog, only when
 //                                                 `-ai.claudeDesktopConfig <path>` points it at a test file
@@ -37,6 +39,11 @@ enum AgentRemote {
             }
         }
         if let s = Double(q("deadline") ?? ""), s > 0 { AgentBridge.dialogDeadline = s; return (["ok": true, "deadline": .number(s)] as JSONValue).compact }
+        if q("pause") != nil || q("tonelimit") != nil {
+            if let ms = Int(q("pause") ?? "") { agent.bridge.callPause = ms > 0 ? .milliseconds(ms) : nil }
+            if let s = Double(q("tonelimit") ?? ""), s > 0 { AgentBridge.applyToneLimit = s }
+            return (["ok": true] as JSONValue).compact
+        }
         if q("chatgptadd") == "1" {
             guard ChatGPTConfig.overridden else { return (["ok": false, "error": "launch with -ai.codexConfig <test path> first"] as JSONValue).compact }
             switch ChatGPTConfig.add(MCPSetup(appBundle: Bundle.main.bundlePath)) {

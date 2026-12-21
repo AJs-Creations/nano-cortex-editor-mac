@@ -30,7 +30,7 @@ extension PedalStore {
     /// Second line: the detail (reduction, slot, mic, category).
     func detail(_ stage: Stage) -> String {
         switch stage {
-        case .gate: gateOn ? "Reduction \(gateReduction)%" : "Bypassed"
+        case .gate: gateOn ? gate.cardText : "Bypassed"
         case .capture: captureFromLibrary ? "From the library" : captureSlot.map { "Slot \(PedalStore.slotLabel($0))" } ?? (captureName.isEmpty ? "Pick a capture" : "No slot")
         case .cab: cab.on ? "\(shortMic(cab.mic)), pos \(cab.position)" : (cab.name.isEmpty ? "Pick a cab" : "Bypassed")
         default: blocks[stage.slot!]?.model?.category ?? (blocks[stage.slot!]?.unknownId != nil ? Compatibility.unknownEffectSubtitle : "Add effect")

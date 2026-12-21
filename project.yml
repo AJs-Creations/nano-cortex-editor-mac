@@ -9,7 +9,7 @@ options:
 # MARKETING_VERSION line of this file and passes the release's on the command line, which applies to both targets.
 settings:
   base:
-    MARKETING_VERSION: "1.3.0"
+    MARKETING_VERSION: "1.3.1"
     CURRENT_PROJECT_VERSION: "1"
 packages:
   NanoCore:
@@ -117,27 +117,46 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
         SKIP_INSTALL: YES
-  # Unit tests for the app's pure code. Not hosted: the pure files are compiled into the bundle, so running the
-  # tests never launches the app (which would connect to the remembered pedal).
+  # Developer tool, not shipped: no target depends on it, so it is in no app bundle and no release. The hardware tests of
+  # docs/PEDAL-TEST-KIT.md over the app's own Bluetooth transport; its logic is the PedalTestKit library of NanoCore.
+  nano-pedal-kit:
+    type: tool
+    platform: macOS
+    sources:
+      - path: PedalKit
+      - path: App/Sources/BluetoothTransport.swift
+      - path: App/Sources/PedalLink.swift
+    dependencies:
+      - package: NanoCore
+        product: NanoCore
+      - package: NanoCore
+        product: PedalTestKit
+    scheme: {}
+    settings:
+      base:
+        PRODUCT_NAME: nano-pedal-kit
+        PRODUCT_BUNDLE_IDENTIFIER: com.community.nanocortex.pedalkit
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "nano-pedal-kit tests a Nano Cortex over Bluetooth."
+        SKIP_INSTALL: YES
+  # Unit tests. Not hosted: the app's sources are compiled into the bundle, so running the tests never launches the app
+  # (which would connect to the remembered pedal). Left out: the app's entry point, Sparkle and the dev remote. The store
+  # tests run the editor (PedalStore, AgentBridge) against NanoCore's fake pedal: no window, no Bluetooth.
   NanoCortexEditorTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - path: App/Tests
-      - path: App/Sources/MetronomePattern.swift
-      - path: App/Sources/ClickSound.swift
-      - path: App/Sources/MetronomeSounds.swift
-      - path: App/Sources/Links.swift
-      - path: App/Sources/LogFile.swift
-      - path: App/Sources/DevTools.swift
-      - path: App/Sources/PedalLink.swift
-      - path: App/Sources/Updates.swift
-      - path: App/Sources/AuditionGate.swift
-      - path: App/Sources/LiveMath.swift
-      - path: App/Sources/CaptureKind.swift
-      - path: App/Sources/DevRemoteRequest.swift
-      - path: App/Sources/QuitGuard.swift
-      - path: App/Sources/Graphic9Math.swift    # The quit tests drive QuitGuard against NanoCore's fake pedal (no app, no Bluetooth).
+      - path: App/Sources
+        excludes: [NanoCortexEditorApp.swift, SparkleUpdater.swift, "DevRemote.swift", "DevRemote+Live.swift", AgentRemote.swift, AuditionRemote.swift]
+      # The assistants' contract, for the tests of their answers.
+      - path: mcp/tools.json
+        buildPhase: resources
     dependencies:
       - package: NanoCore
     settings:

@@ -124,11 +124,12 @@ public struct MCPToneState: Sendable {
     /// library, or another slot than the one playing): a level_db is refused then, as its step can't be checked.
     public var cabLevelDb: Double?
     public var gateOn: Bool
-    public var gateReduction: Int
+    /// nil when the pedal's value is outside the range the editor shows as a percentage.
+    public var gateReduction: Int?
     public var effects: [Slot: Effect]
     public var captureNames: [String]       // one per capture slot ("" = empty)
     public var irNames: [String]            // one per cab/IR slot
-    public init(amp: [AmpKnob: Int], captureVolumeDb: Double, cabLevelDb: Double?, gateOn: Bool, gateReduction: Int,
+    public init(amp: [AmpKnob: Int], captureVolumeDb: Double, cabLevelDb: Double?, gateOn: Bool, gateReduction: Int?,
                 effects: [Slot: Effect], captureNames: [String], irNames: [String]) {
         self.amp = amp; self.captureVolumeDb = captureVolumeDb; self.cabLevelDb = cabLevelDb; self.gateOn = gateOn; self.gateReduction = gateReduction
         self.effects = effects; self.captureNames = captureNames; self.irNames = irNames

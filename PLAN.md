@@ -49,6 +49,7 @@ IBM Plex Sans, purple #6954FF for actions, Quad Cortex category colours for bloc
 | 14 | [x] Delete a preset: type 50 `{1: 2, 3: index}` → 31, 51 (decoded from Anup's phone-app trace, PROTOCOL-NOTES §9); confirmation sheet, row menu, Pedal menu; Electron too (#20) | Fable | On the pedal 2026-10-09: Save as into the empty slot 64, delete, the pedal lists the slot empty again (24 presets), back on preset 2 |
 | 15 | [x] Distinct Dock icon for the native app: same mark, LED ring in teal→green instead of purple (Anup, 2026-10-08) | Sonnet | Both apps side by side in the Dock |
 | 16 | [ ] Preset backup/restore to files (JSON of the state dump + FX params; restore = replay the writes into any slot, then save) | Opus | Round trip on the pedal: back up 64, change it, restore, state matches |
+| 46 | [~] Pedal test kit (2026-12-18): `nano-pedal-kit`, a developer tool for the hardware tests of the preset-format work (`docs/PEDAL-TEST-KIT.md`). A read-only session, and seven writing tests that stay locked until a review allows them one by one; the first read-only session matched the pedal and the official app, and corrected the form of an empty preset's list entry; the fake pedal answers in the real form now. Left: a review, ⚠️ a new read-only session with the corrected kit (a saved preset, capture and cab both from a slot), allowing test 4 on that firmware in `Reviewed.tests`, then ⚠️ that test | Opus | `LookTests`, `LastCheckTests`, `SecondReviewTests`, `ThirdReviewTests`, `TrialTests`; CI dry-runs it |
 | 17 | [>] (see row 30) Footswitch assignment: show which presets the four footswitch positions select (state fields 14/15/38/39) and set them (type 29 fields 5–8) | Fable | ⚠️ Real pedal: change one assignment, press the switch |
 | 18 | [ ] Setlists: ordered preset lists per gig, performance view with big prev/next, ⌘[ ⌘] | Opus | Demo + UI test |
 | 19 | [ ] Undo and A/B: undo the last edits; toggle saved vs edited sound before committing (built on the restore replay) | Opus | Demo: A/B toggles the packets back and forth |
@@ -79,12 +80,71 @@ IBM Plex Sans, purple #6954FF for actions, Quad Cortex category colours for bloc
 | 42 | [~] FX parameter mappings, port of the Electron edition's #31 (from @itsbreaded; Electron branch `feature/fx-mappings-upstream-sync`): `scripts/gen-models.js` regenerates `Models.swift` from Electron's core.js (wire index, `ParamCurve`, new ranges); conversions, writes, reads, 99 reports and the expression amount by wire index and curve; Cab/IR curves; one-at-a-time FX reads with the late-reply drain, reads only for effects that are on, read after enable; saved values for effects that are off (`fx.savedValues`, display only); Graphic 9 fader bank; read-status note. DECISIONS #39. Left: ⚠️ hardware checks (session log), PR | Opus | Core 127 and app unit 107 green; demo instance (`-demo -no-dev-remote -demo.fx pre2=A51F[:off] -demo.stage pre2`) screenshots against the Electron preview; ⚠️ on the pedal |
 | 43 | [x] **Done 2026-11-24 (measured and fixed in both editors; CHANGELOG 1.3.0 "Fixed").** Was owed before the next release. Finish the effect values against the official app. Anup, 2026-11-18: "Write this down as a task that must be done when I do the mcp release or whatever the next release is … so that the agent reminds me about it, and we spend time on it." Measure in Cortex Cloud (phone mirrored with iPhone Mirroring; tools and how-to in `~/.claude/skills/app-testing/tools/iphone-mirroring/`) with sweep presets, at least five knob positions per control, then correct both editors (Electron `editor/patches/0002-nanos-2.3-model-corrections.patch`, native `scripts/gen-models.js` → `Models.swift`) with checks that name the measured values: · still wrong or approximate: Envelope Filter **Freq** and **Level**; Circular Delay **Mod Rate**, **Low Pass** and **High Pass**; Room **Pre Delay** (5.7 ms shown, app 5.8); Graphic 9 **HPF** (one point so far; the app says "OFF" at 0); · never read: Dual Reverse Delay **Low Pass**; · wire order never swept: **Mind Hall**, **Blossom (ST)**, **Shimmer** (the five classic reverbs were one position off until 1.2.4). Better: sweep every effect once. Needs Anup for about half an hour: pedal on, phone locked next to the Mac, and his OK to save about ten temporary presets in empty slots (deleted afterwards). Method and what is already measured: `docs/HANDOFF-NANOS-2.3.md` in the Electron repo ("Model corrections to make", "App measurements"). | Fable or Opus, with Anup | every listed control reads as in the app at five positions; both editors; checks added |
 | 44 | [~] AI assistants (MCP), 1.3.0 (both editions; the shared contract is the Electron repo's `mcp/`, copied verbatim by `scripts/sync-mcp.js`): the stdio helper `nano-cortex-mcp` (hand-written, Foundation only, in `Contents/Helpers`), the private socket `AgentServer.swift` (off by default, `ai.enabled`), `AgentBridge.swift` (all 30 tools on PedalStore's own actions; confirmations in the editor's own dialogs), NanoCore `MCP/` (contract, validation, loudness, tone plan, result builders, endpoint and token, setup lines), Cloud search in the Cloud tab's session, Settings → AI assistants, the status bar's Assistant pill, the dev remote's `/agent`. DECISIONS #43–#48. Hardware session on the pedal (firmware 2.3.0) done 2026-11-24: three tones built, refusals verified; ChatGPT desktop app checked (Work tab and Codex work, the Chat tab has no local tools: openai/codex#38162). Docs written 2026-11-24. Left: the version bump and the release | Opus | `swift test --package-path NanoCore` (MCP tests), app unit tests, `node mcp/conformance.js -- <built helper>` 40/40, `node scripts/mcp-demo-check.js` against a hidden demo instance (every tool, every refusal kind, each confirmation cancelled and confirmed), UI smoke (Settings → AI assistants) |
+| 45 | [x] Gate values outside our 0–100 % range (2026-12-18; Electron in parallel): the pedal's raw value is kept and shown ("raw 82") instead of the previous preset's percentage (`GateReduction`, DECISIONS #50). The true scale stays open until it is measured | Opus | `GateTests`; UI smoke `testGateOutsideTheKnownRange` with `-demo.gateRaw 82` |
 
 ## 7. Exit criteria
 Every row 1–9 `[x]`; the app passes the Electron UX-test checklist by hand on the real pedal; reconnect after power-up
 needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
+
+### 2026-12-19 — 1.3.1 prepared
+**Step:** release · **Model:** Opus
+**Did:** version and a changelog section for users (it becomes the release notes and the update window's text). Fixes only since
+1.3.0, so 1.3.1. To change the number: `MARKETING_VERSION` in `project.yml` and the heading in `CHANGELOG.md`, nothing else.
+**Next:** one test session on a real pedal with both editors, then `staging` → `main` and the tag.
+
+### 2026-12-18 — Small follow-ups to the older problems
+**Step:** older problems, after the five reviewed fixes · **Model:** Opus
+**Did:** The metronome's slider, held while a footswitch loads another preset, no longer writes into that one; nor does a tempo typed
+there. The tempo fields show "…" while a preset loads. An "open" of the pedal's tempo screen from before the editor's last close is no longer believed, and a refused close is sent later: the
+next tempo went out without opening the screen and was lost (found by a slow test run; the Electron edition has the same rule). The changelog says that Save as is confirmed by the pedal.
+**Checked, and right already (a test each):** the same cab in two slots (`SameCabTests`), an answer to a save that comes before the write
+is reported done (`EarlyAnswerTests`), a late answer to one Save as and a second to the same preset, and a preset list that never
+comes after a move (`LateAnswerTests`).
+**Broke:** nothing. Nothing was tried on a real pedal.
+**Decisions:** #41 and #56 extended.
+
+### 2026-12-18 — Which presets are empty (older problems, presets, second part)
+**Did:** only the pedal's own empty entry counts as free; entries keep their place whatever is in them. The fake pedal can keep
+the names of a deleted preset's capture and cab. PROTOCOL-NOTES §7 corrected: an empty entry is not "never saved to", and a load
+can change an entry.
+**Decisions:** #58.
+
+### 2026-12-18 — No Save as before the presets were read (older problems, presets, first part)
+**Did:** everything that goes by the preset list asks `presetListRefusal`, when it opens and right before its message goes out;
+a first sync that failed can be repeated. The app unit tests compile `App/Sources` and run the store against the fake pedal.
+**Found:** Save as was open to the keyboard during the first sync, also in the released versions.
+**Decisions:** #57. **Next:** which presets count as empty.
+
+### 2026-12-18 — The tempo stays with its preset (older problems, 2 of 3)
+**Did:** before 2.3 the tempo that only plays is kept apart from the preset's; the tempo fields use `KnobEntry` like the knobs; a
+failed tempo is sent again and the pedal is asked what it plays. Electron's #52 is the reference.
+**Decisions:** #56. **Next:** which presets count as empty.
+
+### 2026-12-18 — One record per edit, and what saves first (older problems, 1 of 3)
+**Did:** `EditRecords` replaces the guard that only counted writes under way; Save, Save as, Save and switch / assign /
+reorder, the unsaved-changes questions and the assistants read it. `PedalStore+Save.swift` holds every save. The cab's level and
+filters are unknown until their answer. The app unit tests now run the real `PedalStore` and `AgentBridge` against the fake pedal
+(`StoreHarness.swift`): every kind of edit before, behind and after a waiting Save, and each failing once. Electron's #50, #51
+are the reference.
+**Found:** nearly every kind of edit could miss a Save that was asked for while another write waited, and a failed one was
+saved over without a word.
+**Decisions:** #54, #55. **Next:** the tempo, then which presets count as empty.
+
+### 2026-12-18 — Gate values outside the known range (row 45)
+**Did:** `GateReduction` in NanoCore keeps state field 53 as the pedal sent it; percent only for raw 108–208. The store,
+the chain, the knob, the inspector note, the dev remote and the assistants' replies use it. The demo pedal keeps raw
+values outside the range (`-demo.gateRaw 82`).
+**Found:** the live report of a gate turn (26, control 11) clamped the same way, so it changed too.
+**Then, from the review of the Electron fix:** an edit belongs to the preset it was made on (knobs, value fields, queued
+writes, assistants' calls), and nothing counts as the current preset until it has been read (#51; `PresetLoads`, the
+contract's `errors.busy` line).
+**Known, not changed (older than this fix):** after a preset change the cab's level and filters keep the last preset's
+amounts on screen until the cab is read (fixed since, #55); an effect's knobs start from its defaults until its values are read; a
+confirmation dialog of an assistant (cab mic, Save) stays open when the preset changes on the pedal and then acts on the
+new one; for a cab that plays from the library, `get_current_preset` gives the last cab's level and filters.
+**Decisions:** #50, #51. **Next:** the true scale, measured on the pedal.
 
 ### 2026-11-24 — MCP hardware session, effect values, ChatGPT check, 1.3.0 docs (rows 43, 44)
 **Model:** Fable (leader), Sonnet for the docs · **Did:** effect values re-measured against the official app and fixed in

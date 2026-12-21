@@ -38,7 +38,7 @@ extension PedalStore {
         let id = UUID()
         let deadline = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(AgentBridge.dialogDeadline))
-            guard !Task.isCancelled, let self, self.agentWait?.id == id else { return }
+            guard !Task.isCancelled, let self, self.agentWait?.id == id, !self.agentSaveRuns else { return }
             self.expireAgentDialog()
         }
         defer { deadline.cancel() }
@@ -67,11 +67,12 @@ extension PedalStore {
     /// AI assistants turned off, or the pedal gone: the dialog an assistant's call waits on closes and the call ends
     /// with `outcome`, so no click on a stale dialog can still write, and the queue never waits for one that can't be
     /// answered. Also an unsaved-edits prompt that an assignment waits on (review #5). The user's own sheets stay.
+    /// A save_as whose save has begun ends by itself, with what the pedal said to it.
     func endAgentDialogs(_ outcome: AgentOutcome, pedalGone: Bool = false) {
-        if let w = agentWait {
+        if let w = agentWait, !agentSaveRuns {
             switch w.kind {
             case .prompt: break
-            case .saveAs: if !w.confirmed { saveAsOpen = false }
+            case .saveAs: saveAsOpen = false
             case .rename: renameOpen = false; renameRequested = false
             case .send: if !w.confirmed { pendingSend = nil }
             }
@@ -81,6 +82,7 @@ extension PedalStore {
         }
         if pendingAssignment != nil, pedalGone || agentAssigning { lastAssignmentChoice = "cancel"; pendingAssignment = nil }
     }
+    var agentSaveRuns: Bool { agentWait?.kind == .saveAs && agentWait?.confirmed == true }
     /// A sheet closed: Cancel, Escape or closing it is a cancel, unless its confirming click already went through.
     func agentSheetClosed(_ kind: AgentWaitKind) {
         guard let w = agentWait, w.kind == kind, !w.confirmed else { return }
@@ -96,9 +98,9 @@ final class AgentBridge {
     let contract: MCPContract?
     weak var server: AgentServer?
 
-    init(store: PedalStore, cloud: CloudController) {
+    init(store: PedalStore, cloud: CloudController, contract: MCPContract? = AgentBridge.bundledContract) {
         self.store = store; self.cloud = cloud
-        contract = Self.bundledContract
+        self.contract = contract
     }
 
     /// How long an assistant's dialog waits for the user (PROTOCOL.md §4: 9 minutes; the helper gives up at 10). Debug
@@ -135,11 +137,29 @@ final class AgentBridge {
             guard let tool = contract.tool(name) else { throw MCPRefusal("Unknown tool: \(name).") }
             if let why = MCPValidator.validate(args, schema: tool.schema) { throw MCPRefusal(why) }
             let a = args.objectValue ?? [:]
-            if MCPRules.needsPedal(name), !store.connected || store.state == nil { throw MCPRefusal(contract.errors.notConnected) }
-            if tool.kind == .live || tool.kind == .confirm || (name == "get_slot_usage" && a["scan"]?.boolValue == true), await userBusy() {
-                throw MCPRefusal(contract.errors.busy)
+            let load = store.loads.load, pedal = MCPRules.needsPedal(name)
+            // Nothing is told or done before this connection's first read is complete: what is still shown is the last one's.
+            if pedal { try await firstRead() }
+            if Self.byPosition.contains(name) { try await positionsRead() }
+            let list = store.firstRead.number
+            let acts = tool.kind == .live || tool.kind == .confirm || (name == "get_slot_usage" && a["scan"]?.boolValue == true)
+            let needsPreset = acts || name == "get_current_preset" || name == "cloud_preview"
+            if pedal, !store.connected || (store.state == nil && !needsPreset) { throw MCPRefusal(contract.errors.notConnected) }
+            if acts, await userBusy() { throw MCPRefusal(contract.errors.busy) }
+            let picks = { name == "select_preset" && self.store.reorder.knowledge.unknown }   // like the user's click, it settles that
+            if needsPreset, !picks() { try await presetRead(acts ? load : nil) }
+            if acts || name == "get_current_preset" { try await editsRead() }
+            let edits = Self.presetEdits.contains(name), before = edits ? await losses() : .init()
+            #if DEBUG
+            if let callPause { try? await Task.sleep(for: callPause) }
+            #endif
+            if acts {
+                if await userBusy() { throw MCPRefusal(contract.errors.busy) }
+                if !picks() { try stillOn(load) }   // the last thing before the tool: nothing is waited for in between
             }
-            let (result, summary) = try await run(name, a, client: client, tool: tool)
+            let (result, summary) = try await Session.$forAssistant.withValue(true) { try await run(name, a, client: client, tool: tool, load: load) }
+            if edits { try await allSent(since: before, load) }
+            if pedal, tool.kind == .read, let why = store.firstReadRefusal(since: list) { throw MCPRefusal(why) }   // it waited for something
             store.append("Assistant: \(summary)")
             outcome = .success(result)
         } catch let r as MCPRefusal {
@@ -151,6 +171,79 @@ final class AgentBridge {
             store.append("Assistant: refused \(name): \(error)")
         }
         return outcome
+    }
+
+    /// The live tools that edit the preset. One whose preset is gone by the end has changed nothing that lasts.
+    static let presetEdits: Set<String> = ["apply_tone", "set_amp", "set_effect", "set_effect_param", "set_gate", "set_cab_tone",
+                                           "use_capture_slot", "use_cab_slot", "set_tempo"]
+
+    /// After a footswitch assignment the old mapping is not told: waits for the state that says what the pedal has now.
+    private func assignmentsRead() async throws {
+        guard store.assignments != .known else { return }
+        let end = Date() + Self.assignmentLimit
+        while store.connected, store.assignments != .known, Date() < end, !Task.isCancelled {
+            // The editor has given up after a few tries of its own: asks again, one question at a time.
+            if store.assignments == .unknown, let session = store.session, await !session.isBusy { store.requestState() }
+            _ = await until(seconds: 0.5) { !self.store.connected || self.store.assignments == .known }
+        }
+        guard store.connected else { throw MCPRefusal(errors.notConnected) }
+        guard store.assignments == .known else {
+            throw MCPRefusal("What the footswitches play is not known: the pedal has not said it since the last assignment. Call list_presets again in a moment. If that does not help, the user can disconnect the pedal and connect it again.")
+        }
+    }
+    /// More than the 5 s after which a question that is not answered is given up, so it is asked again at least once.
+    private static let assignmentLimit = 8.0
+
+    /// The tools that go by the place of a preset, or tell it. While a change is on its way they wait for its end; without a list
+    /// after it they say that it is not known.
+    static let byPosition: Set<String> = ["list_presets", "select_preset", "save", "save_as", "rename", "assign_footswitch", "get_slot_usage"]
+    private func positionsRead() async throws {
+        await store.changeEnds(within: 8)
+        if let why = store.positionsRefusal { throw MCPRefusal(why) }
+    }
+    /// The name of the current preset goes by its place as well; its sound doesn't.
+    private var currentName: JSONValue { store.positions == .known ? .string(store.presetName(store.presetIndex)) : .null }
+
+    /// nil while the number of the loaded preset is not known.
+    private var current: Int? { store.reorder.knowledge.allowsCurrentPresetActions ? store.state?.presetIndex : nil }
+
+    private func firstRead() async throws {
+        _ = await until(seconds: 5) { !self.store.connected || self.store.firstRead != .reading }
+        guard store.connected else { throw MCPRefusal(errors.notConnected) }
+        if let why = store.firstReadRefusal { throw MCPRefusal(why) }
+    }
+    /// While a preset loads, the editor still holds the last one's amounts, and right after connecting it has none: waits
+    /// until the current preset has been read. A call that acts stays bound to the preset that was current or loading
+    /// when it was made (`load`): if the pedal moves on to another one, the answer is busy, never an edit there.
+    private func presetRead(_ load: Int?) async throws {
+        let read = await until(seconds: 5) { !self.store.connected || (load != nil && self.store.loads.load != load) || (self.store.state != nil && !self.store.loads.loading) }
+        guard store.connected else { throw MCPRefusal(errors.notConnected) }
+        guard read else { throw MCPRefusal(errors.busy) }
+        if let load { try stillOn(load) }
+    }
+    /// After an edit the pedal didn't take, the editor shows what the pedal doesn't have: read it again first.
+    private func editsRead() async throws {
+        guard !store.live.edits.failed.isEmpty else { return }
+        store.recoverEdits()
+        guard await until(seconds: 5, { self.store.live.edits.failed.isEmpty || !self.store.connected }), store.connected else { throw MCPRefusal(store.connected ? errors.busy : errors.notConnected) }
+    }
+    /// Success is only reported once every write of the call has gone out, to the preset it was made for.
+    private func allSent(since before: Session.EditLosses, _ load: Int) async throws {
+        let out = await until(seconds: 5) { !self.store.live.edits.waiting }
+        try stillOn(load)
+        let now = await losses()
+        guard out, store.session != nil, now.unsent == before.unsent else {
+            throw MCPRefusal("Not every change reached the pedal. Read the preset again (get_current_preset) and repeat what is missing.")
+        }
+        guard now.replaced == before.replaced else {
+            throw MCPRefusal("The user changed the same setting in the editor before this change went out, so theirs was sent instead. Read the preset again (get_current_preset).")
+        }
+        try stillOn(load)
+    }
+    private func losses() async -> Session.EditLosses { await store.session?.editLosses ?? .init() }
+    private func stillOn(_ load: Int) throws {
+        if Task.isCancelled { throw MCPRefusal(Self.tooLate) }   // the tool's time is up: it has been answered, so it changes nothing more
+        guard store.loads.load == load, !store.loads.loading else { throw MCPRefusal(errors.busy) }
     }
 
     /// A transfer, a scan, an audition starting or stopping, a preset move, or one of the user's own dialogs (the
@@ -165,18 +258,54 @@ final class AgentBridge {
         return false
     }
 
+    /// Answers within `seconds`, whatever `body` is stuck in. It is cancelled then, and ends at its next `stillOn`.
+    private func within<T: Sendable>(_ seconds: Double, _ body: @escaping @MainActor () async throws -> T) async throws -> T {
+        let task = Task { try await body() }
+        return try await withCheckedThrowingContinuation { c in
+            var open: CheckedContinuation<T, Error>? = c
+            let timer = Task {
+                try await Task.sleep(for: .seconds(seconds))
+                task.cancel()
+                open?.resume(throwing: MCPRefusal(Self.tooLate)); open = nil
+            }
+            Task {
+                let r = await task.result
+                timer.cancel()
+                open?.resume(with: r); open = nil
+            }
+        }
+    }
+    private static let tooLate = "The pedal took too long. Some of the changes may have reached it: read the preset again (get_current_preset)."
+    /// apply_tone's time limit, all of it: about the sum of what its steps may take.
+    #if DEBUG
+    static var applyToneLimit = 15.0   // dev remote `/agent?tonelimit=`
+    #else
+    static let applyToneLimit = 15.0
+    #endif
+    #if DEBUG
+    /// Holds a call this long just before its last check (dev remote `/agent?pause=`).
+    var callPause: Duration?
+    #endif
+
     private var errors: MCPContract.Errors { contract!.errors }
     private var safety: MCPContract.Safety { contract!.safety }
     private var messages: MCPContract.Messages { contract!.messages }
 
     // swiftlint:disable:next cyclomatic_complexity
-    private func run(_ name: String, _ a: [String: JSONValue], client: String, tool: MCPContract.Tool) async throws -> (JSONValue, String) {
+    private func run(_ name: String, _ a: [String: JSONValue], client: String, tool: MCPContract.Tool, load: Int) async throws -> (JSONValue, String) {
         switch name {
         // MARK: read
         case "get_status": return (status(), "read the status")
-        case "get_current_preset": return (currentPreset(), "read the current preset")
+        case "get_current_preset":
+            await loadCabLevel()   // until the cab is read, the editor still holds the last one's level and filters
+            let c = store.cab
+            guard !store.loads.loading, c.loaded || !c.on || c.slot == 0 || c.fromLibrary else { throw MCPRefusal(errors.busy) }
+            return (currentPreset(), "read the current preset")
         case "list_presets":
-            return (MCPResults.listPresets(names: store.presetNames, current: store.state?.presetIndex, footswitch: store.footswitch), "listed the presets")
+            let connection = store.firstRead.number
+            try await assignmentsRead()
+            if let why = store.firstReadRefusal(since: connection) ?? store.positionsRefusal { throw MCPRefusal(why) }   // right before the answer
+            return (MCPResults.listPresets(names: store.presetNames, empty: store.metadata?.emptyPresets ?? [], current: current, footswitch: store.footswitch), "listed the presets")
         case "list_library":
             let kind = a["kind"]?.stringValue ?? "capture"
             guard let lib = await store.ensureLibrary() else { throw MCPRefusal("The pedal did not send its library. Try again in a moment.") }
@@ -194,7 +323,7 @@ final class AgentBridge {
             return (MCPResults.slotUsage(captures: u?.captures, cabs: u?.cabs), a["scan"]?.boolValue == true ? "scanned which presets use which slots" : "read the slot usage")
 
         // MARK: live
-        case "apply_tone": return try await applyTone(a)
+        case "apply_tone": return try await within(Self.applyToneLimit) { try await self.applyTone(a, load: load) }
         case "set_amp":
             var p = MCPTonePlan()
             try MCPTone.planAmp(a, state: toneState(), safety: safety, into: &p)
@@ -227,16 +356,15 @@ final class AgentBridge {
             MCPTone.planGate(a, into: &p)
             guard !p.isEmpty else { throw MCPRefusal("Give on, reduction, or both.") }
             execute(p)
-            return (["summary": .string(p.lines.joined(separator: "; ")), "gate": ["on": .bool(store.gateOn), "reduction": .number(Double(store.gateReduction))]], p.lines.joined(separator: "; "))
+            return (["summary": .string(p.lines.joined(separator: "; ")), "gate": ["on": .bool(store.gateOn), "reduction": store.gateReduction.map { .number(Double($0)) } ?? .null]], p.lines.joined(separator: "; "))
         case "set_cab_tone":
             guard store.cab.on else { throw MCPRefusal("The preset's cab/IR is off; choose a cab slot first (use_cab_slot).") }
-            if a["level_db"] != nil { await loadCabLevel() }
+            await loadCabLevel(); try stillOn(load)
             var p = MCPTonePlan()
             try MCPTone.planCabTone(a, state: toneState(), safety: safety, into: &p)
             guard !p.isEmpty else { throw MCPRefusal("Give at least one of level_db, high_pass_hz, low_pass_hz.") }
             execute(p)
-            let c = store.cab
-            return (["summary": .string(p.lines.joined(separator: "; ")), "cab": ["level_db": .number((c.levelDb * 10).rounded() / 10), "high_pass_hz": .number(c.highPassHz.rounded()), "low_pass_hz": .number(c.lowPassHz.rounded())]],
+            return (["summary": .string(p.lines.joined(separator: "; ")), "cab": .object(cabTone())],
                     p.lines.joined(separator: "; "))
         case "use_capture_slot": return try await useCaptureSlot(a)
         case "use_cab_slot": return try await useCabSlot(a)
@@ -245,8 +373,12 @@ final class AgentBridge {
             if store.tempoLocked { throw MCPRefusal("An external MIDI clock sets the tempo right now, so it can't be changed.") }
             let value: Double
             switch MCPRules.tempo(bpm, nanos23: store.tempo23, messages: messages) { case .success(let v): value = v; case .failure(let r): throw r }
-            store.setTempo(value, live: false)
-            try? await Task.sleep(for: .milliseconds(200))
+            // Nothing to send only when the preset has it, nothing is under way and the pedal plays it.
+            if !store.hasTempo(value) {
+                store.setTempo(value, live: false)
+                _ = await until(seconds: 5) { !self.store.live.edits.waiting("tempo") }; try stillOn(load)
+                guard !store.live.edits.open("tempo") else { throw MCPRefusal("The pedal did not take the tempo. Read the preset again (get_current_preset) and repeat it.") }
+            }
             let shown = store.presetTempo ?? value
             let summary = "tempo \(MCPValidator.format(shown)) BPM"
             return (["summary": .string(summary), "tempo": ["bpm": .number(shown)]], summary)
@@ -297,7 +429,7 @@ final class AgentBridge {
         case "save_as": return try await saveAs(a, client)
         case "rename": return try await rename(a, client)
         case "load_capture_into_slot", "load_cab_into_slot": return try await loadIntoSlot(a, cab: name == "load_cab_into_slot", client)
-        case "set_cab_mic": return try await setCabMic(a, client)
+        case "set_cab_mic": return try await setCabMic(a, client, load)
         case "assign_footswitch": return try await assignFootswitch(a, client)
 
         // MARK: Cortex Cloud
@@ -324,14 +456,14 @@ final class AgentBridge {
     // MARK: - state as JSON
 
     func status() -> JSONValue {
-        let connected = store.connected && store.state != nil
+        let connected = store.connected && store.state != nil && store.session != nil   // else it is the last connection's
         let a = store.auditions
         let audition: JSONValue = a.capture.phase != .idle ? ["kind": "capture", "name": .string(a.capture.name)]
             : a.ir.active.map { ["kind": "cab", "name": .string($0.name)] } ?? .null
         return ["editor": ["edition": "native", "version": .string(Self.version)],
                 "connected": .bool(connected),
                 "pedal": connected ? ["name": .string(store.demo ? "Demo pedal" : store.pedalName), "firmware": store.state?.firmware.map(JSONValue.string) ?? .null] : .null,
-                "preset": connected ? ["number": .number(Double(store.presetIndex + 1)), "name": .string(store.presetName(store.presetIndex)), "unsaved": .bool(store.dirtyForPrompt)] : .null,
+                "preset": connected && current != nil ? ["number": .number(Double(store.presetIndex + 1)), "name": currentName, "unsaved": .bool(store.dirtyForPrompt)] : .null,
                 "audition": audition,
                 "cloud": ["signedIn": store.demo ? true : cloud.signedIn.map(JSONValue.bool) ?? .null],
                 "assistants": ["clients": .array((server?.clientNames ?? []).map(JSONValue.string))]]
@@ -342,18 +474,24 @@ final class AgentBridge {
         return ["gain": k(.gain), "bass": k(.bass), "mid": k(.mid), "treble": k(.treble), "level": k(.level), "volume_db": .number((store.captureVolumeDb * 10).rounded() / 10)]
     }
 
+    /// The cab's level and filters; null for one the pedal has not reported for this preset (mcp/PROTOCOL.md).
+    func cabTone() -> [String: JSONValue] {
+        let c = store.cab
+        func v(_ k: PedalStore.CabValue, _ n: Double) -> JSONValue { c.on && c.known.contains(k) ? .number(n) : .null }
+        return ["level_db": v(.level, (c.levelDb * 10).rounded() / 10), "high_pass_hz": v(.highPass, c.highPassHz.rounded()), "low_pass_hz": v(.lowPass, c.lowPassHz.rounded())]
+    }
     func currentPreset() -> JSONValue {
-        let s = store, c = s.cab, factoryCab = s.state?.cabMicAndPosition != nil
+        let s = store, c = s.cab, tone = cabTone(), factoryCab = s.state?.cabMicAndPosition != nil
         let i = s.presetIndex
-        return ["number": .number(Double(i + 1)), "name": .string(s.presetName(i)), "unsaved": .bool(s.dirtyForPrompt),
+        return ["number": .number(Double(i + 1)), "name": currentName, "unsaved": .bool(s.dirtyForPrompt),
                 "amp": ampJSON(),
                 "capture": ["on": .bool(s.captureOn), "slot": s.captureFromLibrary ? .null : s.captureSlot.map { .number(Double($0)) } ?? .null,
                             "name": .string(s.captureName), "fromLibrary": .bool(s.captureFromLibrary)],
                 "cab": ["on": .bool(c.on), "slot": c.fromLibrary || c.slot == 0 ? .null : .number(Double(c.slot)), "name": .string(c.name), "factory": .bool(factoryCab),
                         "mic": factoryCab ? .string(c.mic) : .null, "position": factoryCab ? .number(Double(c.position)) : .null,
-                        "mics": .array((factoryCab ? s.cabMicChoices : []).map(JSONValue.string)), "level_db": .number((c.levelDb * 10).rounded() / 10), "high_pass_hz": .number(c.highPassHz.rounded()),
-                        "low_pass_hz": .number(c.lowPassHz.rounded()), "fromLibrary": .bool(c.fromLibrary)],
-                "gate": ["on": .bool(s.gateOn), "reduction": .number(Double(s.gateReduction))],
+                        "mics": .array((factoryCab ? s.cabMicChoices : []).map(JSONValue.string)), "level_db": tone["level_db"]!, "high_pass_hz": tone["high_pass_hz"]!,
+                        "low_pass_hz": tone["low_pass_hz"]!, "fromLibrary": .bool(c.fromLibrary)],
+                "gate": ["on": .bool(s.gateOn), "reduction": s.gateReduction.map { .number(Double($0)) } ?? .null],
                 "effects": .array(Slot.allCases.map { MCPResults.effect(slot: $0, block: s.blocks[$0], preset: i) }),
                 "tempo": ["bpm": s.presetTempo.map(JSONValue.number) ?? .null]]
     }
@@ -370,7 +508,7 @@ final class AgentBridge {
         // The cab level a level_db step is checked against: only one read from the pedal for the slot that plays, and
         // only when the call keeps that slot (review #2); otherwise unknown, and level_db is refused.
         let c = store.cab
-        let cabLevel: Double? = c.loaded && c.on && !c.fromLibrary && c.slot > 0 && (cabSlot == nil || cabSlot == c.slot) ? c.levelDb : nil
+        let cabLevel: Double? = c.known.contains(.level) && c.on && !c.fromLibrary && c.slot > 0 && (cabSlot == nil || cabSlot == c.slot) ? c.levelDb : nil
         return MCPToneState(amp: store.amp, captureVolumeDb: store.captureVolumeDb, cabLevelDb: cabLevel, gateOn: store.gateOn, gateReduction: store.gateReduction,
                             effects: fx, captureNames: caps, irNames: irs)
     }
@@ -410,9 +548,11 @@ final class AgentBridge {
 
     /// Everything checked first (nothing changes when any part is refused), then applied in order, then the pedal's
     /// state read back (at most ~3 s).
-    private func applyTone(_ a: [String: JSONValue]) async throws -> (JSONValue, String) {
+    private func applyTone(_ a: [String: JSONValue], load: Int) async throws -> (JSONValue, String) {
         var plan: MCPTonePlan
-        if a["cab_tone"]?["level_db"] != nil, a["cab_slot"] == nil || a["cab_slot"]?.intValue == store.cab.slot { await loadCabLevel() }
+        if a["cab_tone"] != nil, a["cab_slot"] == nil || a["cab_slot"]?.intValue == store.cab.slot { await loadCabLevel() }
+        let before = await losses()
+        try stillOn(load)
         switch MCPTone.plan(applyTone: a, state: toneState(cabSlot: a["cab_slot"]?.intValue), safety: safety, messages: messages) { case .success(let p): plan = p; case .failure(let r): throw r }
         if plan.cabLevelDb != nil || plan.cabHighPassHz != nil || plan.cabLowPassHz != nil, !store.cab.on, plan.cabSlot == nil {
             throw MCPRefusal("The preset's cab/IR is off; add cab_slot to choose one before cab_tone.")
@@ -424,21 +564,26 @@ final class AgentBridge {
         // state read below reads every changed slot that is on, once, with its final values (review #3).
         var changed: [Slot] = []
         for e in plan.effects {
+            try stillOn(load)   // after each wait: the rest of the tone never goes to another preset
             executeEffect(MCPTonePlan.EffectChange(slot: e.slot, model: e.model, params: [], on: nil), readBack: false)
-            if e.model != nil, !e.params.isEmpty || e.on != nil { try? await Task.sleep(for: .milliseconds(300)) }
+            if e.model != nil, !e.params.isEmpty || e.on != nil { try? await Task.sleep(for: .milliseconds(300)); try stillOn(load) }
             executeEffect(MCPTonePlan.EffectChange(slot: e.slot, model: nil, params: e.params, on: e.on), readBack: false)
             if e.model != nil { changed.append(e.slot) }
         }
         for slot in changed { store.enableReads[slot]?.cancel(); store.enableReads[slot] = nil }
         plan.lines = plan.lines.isEmpty ? ["nothing to change"] : plan.lines
         // Let the edit writes go out, then read the pedal back (the reply also triggers the effect reads).
-        _ = await until(seconds: 1.5) { !self.store.live.edits.pending(now: Date()) }
+        try await allSent(since: before, load)
+        _ = await until(seconds: 1) { !self.store.live.edits.pending(now: Date()) }
         try? await Task.sleep(for: .milliseconds(250))
-        let read = Task { await self.store.refreshState() }
-        let waited = Task { try? await Task.sleep(for: .seconds(3)); read.cancel() }
-        await read.value
-        waited.cancel()
+        // Twice if need be: after a lost answer, the question it belonged to takes the next one (Session.Waiter).
+        var read = await store.refreshState(timeout: 3)
+        try stillOn(load)
+        if !read { read = await store.refreshState(timeout: 3); try stillOn(load) }
+        guard read else { throw MCPRefusal("The changes were sent, but the pedal did not answer when they were read back. Read the preset again (get_current_preset) to see what it holds.") }
         try? await Task.sleep(for: .milliseconds(300))
+        if plan.cabSlot != nil { await loadCabLevel() }
+        try stillOn(load)
         return (["changes": .array(plan.lines.map(JSONValue.string)), "preset": currentPreset()], "apply_tone: " + plan.lines.joined(separator: "; "))
     }
 
@@ -502,49 +647,53 @@ final class AgentBridge {
         if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
         let i = store.presetIndex, name = store.presetName(i)
         if let r = MCPRules.save(unsaved: store.dirtyForPrompt, number: i + 1, messages: messages) { throw r }
+        let sound = store.currentSound   // the pedal may go to another preset while the dialog is open
+        let seen = store.listSeen
         guard try await confirm("save", askedBy: client, title: "Save changes to preset \(i + 1) “\(name)”?",
                             lines: ["The unsaved edits are written into this preset on the pedal, replacing what it has stored."], button: "Save")
         else { throw MCPRefusal(errors.cancelled) }
-        guard await store.save() else { throw MCPRefusal("The pedal did not save the preset (see the editor's message).") }
+        if let why = store.positionsRefusal(since: seen) { throw MCPRefusal(why) }   // the question may have been open for minutes
+        let saved = await store.save(sound)
+        guard saved.ok else { throw MCPRefusal(saved.text) }
         let summary = "saved preset \(i + 1) “\(store.presetName(i))”"
         return (["saved": true, "number": .number(Double(i + 1)), "name": .string(store.presetName(i))], summary)
     }
 
     private func saveAs(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
-        if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let name = a["name"]?.stringValue ?? ""
         if let r = MCPRules.presetName(name) { throw r }
-        let count = max(64, store.presetNames.count)
         var target: Int
         if let n = a["number"]?.intValue {
             target = n - 1
             guard target != store.presetIndex else { throw MCPRefusal("Preset \(n) is the current preset; save_as writes to another one (use save to overwrite this one).") }
         } else {
-            target = (0..<count).first { $0 != store.presetIndex && store.presetName($0) == "Empty" } ?? (store.presetIndex + 1) % count
+            target = store.saveAsDefault
         }
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
         store.agentSaveAs = (target, name)
-        store.saveAsTarget = target
+        if let why = store.presetListRefusal { store.agentSaveAs = nil; throw MCPRefusal(why) }
         store.saveAsPrefill = name
         store.agentAskedBy = client
-        store.saveAsOpen = true
+        store.openSaveAs(into: target)
         let outcome = await store.waitForAgent(.saveAs)
         store.agentSaveAs = nil; store.saveAsPrefill = nil
         if case .failed(let why) = outcome { throw MCPRefusal(why) }
         guard case .saved(let number, let saved) = outcome else { throw MCPRefusal(errors.cancelled) }
-        return (["saved": true, "number": .number(Double(number)), "name": .string(saved)], "saved the live state as preset \(number) “\(saved)”")
+        return (["sent": true, "number": .number(Double(number)), "name": .string(saved)], "saved the live state as preset \(number) “\(saved)”")
     }
 
     private func rename(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
-        if store.refuseIfPresetUnknown() { throw MCPRefusal(PresetKnowledge.message) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let name = a["name"]?.stringValue ?? ""
         if let r = MCPRules.presetName(name) { throw r }
         store.tab = .editor
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         store.renamePrefill = name
         store.agentAskedBy = client
-        store.renameRequested = true
+        store.openRename()
         let outcome = await store.waitForAgent(.rename)
         store.renamePrefill = nil
         if case .failed(let why) = outcome { throw MCPRefusal(why) }
@@ -580,7 +729,7 @@ final class AgentBridge {
         return (["loaded": true, "slot": .number(Double(slot)), "name": .string(item.name)], "loaded \(item.name) into \(kindWord) \(slot)")
     }
 
-    private func setCabMic(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
+    private func setCabMic(_ a: [String: JSONValue], _ client: String, _ load: Int) async throws -> (JSONValue, String) {
         let c = store.cab
         guard c.on, c.slot > 0, !c.fromLibrary else { throw MCPRefusal("The preset plays no cab from a cab slot, so there is no mic to change.") }
         guard store.state?.cabMicAndPosition != nil else { throw MCPRefusal("Cab slot \(c.slot) holds a user IR; user IRs have no mic.") }
@@ -597,22 +746,27 @@ final class AgentBridge {
                             lines: ["\(c.mic), position \(c.position) → \(mic), position \(position)",
                                     "The mic is stored in the cab slot, so it changes for every preset that uses slot \(c.slot)."], button: "Change")
         else { throw MCPRefusal(errors.cancelled) }
-        guard await store.changeCabMic(mic, position: position) else { throw MCPRefusal("The editor couldn't find this cab in the pedal's library, so the mic was not changed.") }
-        _ = await until(seconds: 2) { !self.store.live.edits.pending(now: Date()) }
+        let now = store.cab
+        guard store.loads.load == load, !store.loads.loading, now.on, now.slot == c.slot, now.name == c.name, !now.fromLibrary else { throw MCPRefusal("The preset or its cab changed while the dialog was open, so the mic was not changed.") }
+        guard await store.changeCabMic(mic, position: position) else { throw MCPRefusal("The mic was not changed: the pedal did not take it, or the editor couldn't find this cab in the pedal's library (see the editor's message).") }
         return (["mic": .string(store.cab.mic), "position": .number(Double(store.cab.position))], "cab slot \(c.slot) mic \(mic), position \(position)")
     }
 
     private func assignFootswitch(_ a: [String: JSONValue], _ client: String) async throws -> (JSONValue, String) {
         guard let fs = a["footswitch"]?.stringValue.flatMap({ FootswitchSlot(label: $0) }), let number = a["preset"]?.intValue else { throw MCPRefusal("footswitch and preset are required.") }
+        if let why = store.presetListRefusal { throw MCPRefusal(why) }
         let index = number - 1
         var lines: [String] = []
         if let now = store.footswitch?[fs] { lines.append("Footswitch \(fs.label) plays preset \(now + 1) “\(store.presetName(now))” now.") }
+        else { lines.append("What footswitch \(fs.label) plays now is not known.") }
         if store.dirtyForPrompt { lines.append("The current preset has unsaved edits; the editor asks about them next (the pedal reloads it when it assigns).") }
+        let seen = store.listSeen
         guard try await confirm("assign_footswitch", askedBy: client, title: "Assign preset \(number) “\(store.presetName(index))” to footswitch \(fs.label)?", lines: lines, button: "Assign")
         else { throw MCPRefusal(errors.cancelled) }
+        if let why = store.positionsRefusal(since: seen) { throw MCPRefusal(why) }
         // The path of the user's click: with unsaved edits the editor's own prompt first (requestAssignment).
         // The answer is what the pedal did, not what the footswitch already showed (review #7).
-        store.lastAssignmentChoice = nil; store.assignmentTask = nil
+        store.lastAssignmentChoice = nil; store.assignmentTask = nil; store.assignmentUnconfirmed = false
         let assigned: Bool
         if store.dirtyForPrompt {
             store.agentAssigning = true
@@ -628,6 +782,7 @@ final class AgentBridge {
         } else {
             assigned = await store.assignFootswitch(fs, index: index)
         }
+        guard assigned || !store.assignmentUnconfirmed else { throw MCPRefusal("The footswitch assignment could not be confirmed, so the pedal may have taken it or not. Read the footswitches (list_presets) before you try it again.") }
         guard assigned else { throw MCPRefusal("The pedal didn't take the footswitch assignment (see the editor's message).") }
         return (["assigned": true, "footswitch": .string(fs.label), "preset": .number(Double(number))], "assigned preset \(number) to footswitch \(fs.label)")
     }
@@ -663,7 +818,7 @@ final class AgentBridge {
         let bundle: CaptureBundle
         do { bundle = try await fetchBundle(id) } catch { throw MCPRefusal("Could not fetch the capture from Cortex Cloud: \(error.localizedDescription)") }
         // The download takes a while: the user may have opened a dialog of their own, or the pedal gone, meanwhile (review #6).
-        if !store.connected || store.state == nil { throw MCPRefusal(errors.notConnected) }
+        try await presetRead(store.loads.load)
         if await userBusy() { throw MCPRefusal(errors.busy) }
         guard await showEditorWindow() else { throw MCPRefusal(Self.noWindow) }
         store.agentAskedBy = client
@@ -682,7 +837,7 @@ final class AgentBridge {
     func until(seconds: Double, _ condition: @escaping @MainActor () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while !condition() {
-            if Date() > end { return false }
+            if Date() > end || Task.isCancelled { return false }
             try? await Task.sleep(for: .milliseconds(50))
         }
         return true
@@ -728,6 +883,7 @@ final class AgentBridge {
     func loadCabLevel() async {
         let c = store.cab
         guard c.on, c.slot > 0, !c.fromLibrary, !c.loaded else { return }
+        if await until(seconds: 1, { self.store.cab.loaded }) { return }   // asked for already, with the state
         store.refreshCab()
         _ = await until(seconds: 2) { self.store.cab.loaded }
     }

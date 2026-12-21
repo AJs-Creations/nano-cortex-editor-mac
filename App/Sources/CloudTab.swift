@@ -22,15 +22,16 @@ final class CloudController: NSObject {
     var busy: String?          // "Fetching…"
     var message: String?       // last error, shown under the toolbar
 
-    override init() {
+    /// `offline`: no page and no stored session (the unit tests).
+    init(offline: Bool = false) {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()          // persistent cookies: the Cortex Cloud login survives relaunches
+        config.websiteDataStore = offline ? .nonPersistent() : .default()   // persistent cookies: the Cortex Cloud login survives relaunches
         config.applicationNameForUserAgent = "NanoCortexEditor"
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.load(URLRequest(url: Self.home))
+        if !offline { webView.load(URLRequest(url: Self.home)) }
         // The site is a single-page app: moving to a capture page changes the URL without a navigation callback,
         // so follow the web view's own properties instead of only the delegate events.
         let changed: (WKWebView, Any) -> Void = { [weak self] _, _ in Task { @MainActor in self?.sync() } }

@@ -84,7 +84,7 @@ Recording: an Electron session recording on the pedal (not published; the frames
 | Library cab → slot | type 78 | type 79 `{3: 1}` | Works. |
 | Cab level | type 94 float | read-back (type 96) shows the new level | Works. |
 | **Cab mic / position** | type 94 record `{1: libraryIndex, 2: cabName, 3: pos−1, 4: micName}` | read-back shows the new mic | **Upstream sends `1: 0` and the pedal ignores it.** With the cab's index in the pedal's factory IR library (field 1 of the type 96 record, e.g. 5 for "412 Brit TV GB75Hz '69") it works. Fixed in `pro/ui.js`; worth sending upstream. |
-| Gate on + reduction | types 31 and 26 | state dump field 54 absent = on; **field 53 = f32 `(percent + 108) / 255`** | Works. Upstream doesn't read field 53; `pro/ui.js` does. |
+| Gate on + reduction | types 31 and 26 | state dump field 54 absent = on; **field 53 = f32 `(percent + 108) / 255`** | Works. Upstream doesn't read field 53; `pro/ui.js` does. The official app wrote raw 53–82 (`TRACE-2026-10-09.md` §2.12), below our 108–208: the scale is open, and such a value is shown raw (DECISIONS #50). |
 
 Other notes:
 
@@ -162,14 +162,31 @@ Implementation: `pro/transfer.js` (`NanoTransfer.uploadCapture`), the "Send to N
   (`0C C0 08 03 18 01 20 01 28 01 01 00 00 00`) is the same layout without the lists (~380–530 B).
 - Fields: 3–7 amp (gain, level, bass, mid, treble, 0–255), 9 capture bank 1–5, 11 capture position 1–5 (0 = bypass;
   absolute slot = (bank−1)·5 + position), 12 cab slot (0 = bypass), 13 preset index, 14/15/38/39 footswitch presets,
-  24 firmware string, 25 device id string, 31 FX bypass bytes [pre1, pre2, post1, post2, post3] (0 = on),
+  24 firmware string, 25 eight hex characters (not an id of the pedal: one pedal gave another value on 2.2.1 than on 2.3.0; the serial is in
+  92.6 and 47.6), 26 the number of capture slots, 27–29 unknown, 31 FX bypass bytes [pre1, pre2, post1, post2, post3] (0 = on),
   32 { 1 enabled, 2 name, 3 id } current capture, 33 { 1, 2 short name, 3 "name/mic/position" } current IR,
   34/35 capture/IR details, 41 dirty, 44 capture volume raw (−24…0 dB over 0–128, 0…+12 dB over 128–255),
   46 tuner reference (f32), **48–52 FX model ids as varints** (catalogued by their raw varint bytes in hex, e.g. 18001 =
-  `D1 8C 01` = Transpose, 27 = `1B` = Green 808), 53 gate reduction f32 = (percent + 108)/255, 54 present = gate bypassed,
+  `D1 8C 01` = Transpose, 27 = `1B` = Green 808), 53 gate reduction f32 = (percent + 108)/255 as the editors write it (stored values can be
+  any fraction, 0.1 = raw 25.5 for example, so that is not the official scale), 54 present = gate bypassed,
   56 f32 (120.0, likely tempo), 63 tuner muted.
-- Preset records (field 18): 1 name ("" for empty slots), 4 author, 7 capture name, 8 capture hash prefix, 9 IR short
-  name, 10 IR full name.
+- **Preset records (field 18)**, always 64, the same form on 2.2.1 and 2.3.0 (read-only session with the test kit, 2026-12-18):
+  - Empty: exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text. It is the only
+    entry the editor counts as free (DECISIONS #58). It does not mean "never saved to", nor a blank sound: a preset that had been
+    saved to and deleted two months before has this very entry, and loads with the names of an old capture and an old cab in 32,
+    33 and 35, both bypassed (no 11, no 12).
+  - Used: 1 name, 4 author, 5 capture slot from 0, 6 cab slot from 1 (both −1 = straight from the library), 7 capture name,
+    8 its whole 64-character hash, 9 cab name, 10 `name/mic/position − 1`. Without a capture and a cab, 5–10 are left out.
+  - 7 and 8 are as saved: a preset can name a capture that is no longer in that slot. 9 and 10 often differ from the cab that is in that slot
+    now, so they are as saved too.
+  - **Loading a preset can change its entry, without a save.** Seen once on 2.3.0: "Crunch A" was saved with cab slot 3 (6 = 3) and
+    `412 Example/Ribbon 121/2`; slot 3 has held the same cab with another microphone since. After one load its entry had 6 = −1, also
+    with another preset loaded, and its state said cab slot 6, so it plays the saved cab straight from the library. Nothing else in the
+    three lists changed. So whoever goes by the link (6, probably 5 as well) has to read the lists again after a load. The editor
+    shows only the names from this list and takes capture and cab from the state, which is always read after a load.
+- The capture hash in the state (32.3) is the whole hash, the same as in the preset list and the library.
+- With no capture and no cab, 32 and 33 are `{1: 0, 2: "", 3: ""}`; 34 is there all the same. 48–52 name an effect in every
+  slot, also the ones that are off. 40 is the footswitch the preset was chosen with (4 = none, left out = IA).
 
 ## 8. Captures and cabs referenced straight from the library (hardware, 2026-10-08)
 
@@ -187,7 +204,7 @@ like any other edit. The Electron app computes slot = (bank − 1)·5 + position
 ### Cab settings reply (type 96) and mic position, verified 2026-10-08
 
 Record (field 5): `{1: library index, 2: short name, 3: position − 1, 4: mic, 5: short name}`; field 7 repeats
-`{10: mic name}` for every mic the pedal offers for this cab; field 8 holds the level/HPF/LPF floats.
+`{10: mic name}` for every mic the pedal offers for this cab; field 8 holds the level/HPF/LPF floats (one that is 0 is left out).
 Protobuf elides defaults, so **no field 1 means index 0 and no field 3 means position 1**. The state dump's
 field 33.3 `"name/mic/n"` carries the same `n = position − 1`. Writing `{1: index, 2: name, 3: pos − 1, 4: mic}`
 (type 94) moved the position 3 → 4 and the mic Ribbon 160 → Dynamic 57 on "110 US PRN C10R" (index 0), and both
@@ -295,10 +312,21 @@ last value wins, at least 120 ms apart while a value moves) → once the change 
 2.6 s after a tap, 1.5 s after a metronome change; at once after Enter) or when the metronome window's Pedal tab closes:
 `{3:0}` alone → a state read 300 ms later (the edited flag, the pedal's clamped tempo). Field 4 always carries the
 pedal's mode (state 55) unless the user switches it; field 6 is sent as 0. Save first sends a pending write and closes;
-a preset change drops a pending write and closes without a read. While state 61 is set nothing is written. With no
+a preset change drops a pending write and closes without a read (a close that is refused because another preset is loading goes out once the state
+says that the screen is still open). While state 61 is set nothing is written. With no
 write in flight and no re-read pending, state 60 wins over the editor's idea of the screen (closed: the next write
 opens it again first; open: the next write needs no open), with an Activity line ("Tempo screen: the pedal reports it
-closed / open").
+closed / open"). One exception: an "open" in a state that was asked for before the editor's last close was done may be older
+than that close, so it isn't believed; the state is asked for again, and that answer counts.
+
+Open point: an answer to the open frame that comes after the 300 ms names the tempo the pedal had before, and the editor takes it
+for a change made on the pedal: it shows the old tempo until the next state read and counts it as an edit. Ignoring the first
+report with that tempo was tried and taken out again. When the open frame is never answered (the answer is lost, or the screen was
+open already), a real tap to the old tempo was ignored instead, and `set_tempo` reported success without sending anything. An equal
+tempo alone doesn't say who sent it, and whatever is remembered of the missing answer must end with the next state or load.
+
+Known limit: a footswitch can have loaded another preset before its report (29) reaches the editor. A tempo that is on its way at
+that moment lands in the new preset and marks it edited. Nothing the editor knows at that time tells it.
 
 ```
 open 120 (Preset), default copy (muted, 0 dB, 4/4, 1/4, Blip)
@@ -403,7 +431,7 @@ rx 68  { 1: 1, 3: 1 }                                  3 = ok, one per 67
 | 7, 8, 18 | ? | Booleans | **unverified** |
 | 15 | ? | 3-way choice (MIDI clock source?) | **unverified** |
 | 16 | ? | 4-way choice | **unverified** |
-| — | 7, 8, 11, 13, 14 | 13 read 129, and 172 during capture mode | **unverified** |
+| — | 7, 8, 11, 13, 14 | 13 read 129 (128 on 2.3.0), and 172 during capture mode; 12 was left out on 2.3.0 | **unverified** |
 
 The phone app sends 4 and 14 together in every write while either slider moves (≈85 ms apart), and nothing dirties
 the preset (no 115). Both editors do the same: only after a successful 65 read (so the other value is the pedal's
@@ -419,6 +447,10 @@ reads 66 back after each accepted mute. The tuner and Mute Input: the pedal stil
 tuner closes, but its audio path needs a fresh off → on to mute again (seen on a pedal, Electron #14). Both editors note
 the mute when the tuner opens and, when it closes with the input muted, wait for the tuner-off write, 200 ms, send off
 and, 100 ms after that write, on again, unless the mute was changed meanwhile.
+
+What Mute Outputs covers: the official manual (Monitoring Options, "Mute Guitar Output") says it mutes the analog audio
+from the signal chain to Outputs 1L/2R and that USB playback still passes. It doesn't name the headphone output, so treat
+that as not muted. Whether the mute survives a power cycle is not known.
 
 ### Capture details: 17 → 18
 
@@ -467,8 +499,15 @@ Then the editors read the preset list (the metadata read) and the state again. T
 one move; the editors ignore 115 while a move is outstanding and take the dirty state from the state read after it.
 Observed moves: 5 → 3 and 36 → 6. How footswitch assignments and the current preset follow a move is read from the pedal
 afterwards, not assumed (the demo pedal moves both with their presets). A failed or unconfirmed move ends with the order
-read from the pedal; if the state read fails, the current preset is unknown and Save, Save as, Discard and Rename stay off
-until a read succeeds. A left-out 144 field reads 0 in both editors.
+read from the pedal; from the 143 until a state asked for after it has been read, the Mac editor takes the number of the
+current preset and the assignments for unknown, and Save, Save as, Discard and Rename stay off.
+
+**Answers to a save (4), rename (112), delete (51) and move (144)** count only when they name the preset that was asked for. The
+pedal leaves zeros out of its state, so it may leave out the position of preset 1 here too; no recording shows it (those there are
+name positions 61 to 63, and 4 → 2 and 35 → 5 for moves). An answer that names no preset therefore decides nothing, and neither does
+one that names another. The Mac editor then reads the list again and, after a plain save, the state too (DECISIONS #60).
+The answers carry no number either. After one that never came, a later one for the same preset may be the late answer to that first try:
+it confirms a second try only when both have come and both are good. A late answer after a newer list was never seen on a pedal.
 
 ## 15. Cloud IRs, auditions and deleting an IR (the Electron edition's INVESTIGATION §6a and §12, from its PR #14)
 

@@ -12,7 +12,15 @@ public protocol NanoTransport: Sendable {
     func disconnect() async
 }
 
-public enum TransportError: Error, Sendable { case notConnected, timeout(String), refused(String) }
+public enum TransportError: Error, Sendable { case notConnected, timeout(String), refused(String)
+    /// It never went out, so it changed nothing. With the others the pedal may have got it.
+    case notSent(String)
+    /// The same, because the pedal went to another preset than the one it was meant for.
+    case presetChanged
+    /// No answer that counts: it names another preset than the one asked for, or none, or an earlier one to the same question is still
+    /// missing. What is read from the pedal afterwards decides (DECISIONS #60).
+    case otherAnswer
+}
 
 /// Fan-out of notification packets to any number of per-session streams.
 public final class NotificationHub: @unchecked Sendable {
