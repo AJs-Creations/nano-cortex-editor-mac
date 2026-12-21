@@ -1,0 +1,85 @@
+{
+  "format": "nano-preset",
+  "formatVersion": "1.0-draft.1",
+  "preset": {
+    "name": "Hand Written",
+    "tempo": {
+      "value": 120,
+      "unit": "BPM"
+    },
+    "gate": {
+      "on": false,
+      "reduction": {
+        "value": 0,
+        "unit": "%"
+      }
+    },
+    "amp": {
+      "gain": {
+        "value": 4
+      },
+      "bass": {
+        "value": 5
+      },
+      "mid": {
+        "value": 5
+      },
+      "treble": {
+        "value": 5
+      },
+      "level": {
+        "value": 5
+      }
+    },
+    "capture": {
+      "on": true,
+      "source": "pedal",
+      "name": "My Amp",
+      "volume": {
+        "value": -10,
+        "unit": "dB"
+      },
+      "hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "cloudId": null
+    },
+    "cab": {
+      "on": true,
+      "source": "pedal",
+      "name": "My Room",
+      "level": {
+        "value": 0,
+        "unit": "dB"
+      },
+      "highPass": {
+        "value": 80,
+        "unit": "Hz"
+      },
+      "lowPass": {
+        "value": 9000,
+        "unit": "Hz"
+      }
+    },
+    "effects": {
+      "pre1": {
+        "model": "Green 808",
+        "on": true,
+        "params": {
+          "Overdrive": {
+            "value": 2
+          },
+          "Tone": {
+            "value": 5
+          },
+          "Level": {
+            "value": 50,
+            "unit": "%"
+          }
+        }
+      },
+      "pre2": null,
+      "post1": null,
+      "post2": null,
+      "post3": null
+    }
+  }
+}

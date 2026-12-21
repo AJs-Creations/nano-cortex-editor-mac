@@ -1,0 +1,220 @@
+{
+  "$comment": "Every code a check can give (FORMAT.md, \"Checks\"). level: error stops an import; warning is shown before it goes on.",
+  "codes": [
+    {
+      "code": "file.tooLarge",
+      "level": "error",
+      "meaning": "Larger than 256 KB (preset) or 4 MB (backup)."
+    },
+    {
+      "code": "file.notJson",
+      "level": "error",
+      "meaning": "Not valid UTF-8 JSON."
+    },
+    {
+      "code": "file.tooDeep",
+      "level": "error",
+      "meaning": "Nested more than 32 levels deep."
+    },
+    {
+      "code": "file.duplicateKey",
+      "level": "error",
+      "meaning": "The same key twice in one object."
+    },
+    {
+      "code": "file.longKey",
+      "level": "error",
+      "meaning": "A field name longer than 100 characters; the check stops there."
+    },
+    {
+      "code": "file.number",
+      "level": "error",
+      "meaning": "A number too large for a 64-bit floating-point number."
+    },
+    {
+      "code": "file.text",
+      "level": "error",
+      "meaning": "Half of a surrogate pair in a text or a field name."
+    },
+    {
+      "code": "file.tooManyProblems",
+      "level": "error",
+      "meaning": "More than 1000 errors and warnings; the check stops there."
+    },
+    {
+      "code": "format.unknown",
+      "level": "error",
+      "meaning": "format is neither nano-preset nor nano-backup."
+    },
+    {
+      "code": "format.version",
+      "level": "error",
+      "meaning": "A formatVersion this editor does not read."
+    },
+    {
+      "code": "schema.type",
+      "level": "error",
+      "meaning": "Another type than the schema asks for."
+    },
+    {
+      "code": "schema.required",
+      "level": "error",
+      "meaning": "A required field is missing."
+    },
+    {
+      "code": "schema.enum",
+      "level": "error",
+      "meaning": "Not one of the allowed values."
+    },
+    {
+      "code": "schema.range",
+      "level": "error",
+      "meaning": "Below the minimum or above the maximum."
+    },
+    {
+      "code": "schema.length",
+      "level": "error",
+      "meaning": "Text longer than allowed."
+    },
+    {
+      "code": "schema.pattern",
+      "level": "error",
+      "meaning": "Text not in the expected form (hash, id)."
+    },
+    {
+      "code": "schema.items",
+      "level": "error",
+      "meaning": "Too many entries in a list."
+    },
+    {
+      "code": "field.unknown",
+      "level": "warning",
+      "meaning": "A field the schema does not list (x- fields are fine)."
+    },
+    {
+      "code": "effect.unknown",
+      "level": "error",
+      "meaning": "No such effect, or none named."
+    },
+    {
+      "code": "effect.mismatch",
+      "level": "error",
+      "meaning": "model and id name different effects."
+    },
+    {
+      "code": "effect.newer",
+      "level": "warning",
+      "meaning": "An id effects.json does not list: the slot is left alone."
+    },
+    {
+      "code": "effect.slot",
+      "level": "error",
+      "meaning": "The effect cannot go into this slot."
+    },
+    {
+      "code": "effect.unread",
+      "level": "error",
+      "meaning": "Marked unread but has params."
+    },
+    {
+      "code": "effect.defaults",
+      "level": "warning",
+      "meaning": "Values left out or not read: the defaults are used."
+    },
+    {
+      "code": "param.unknown",
+      "level": "error",
+      "meaning": "The effect has no such parameter."
+    },
+    {
+      "code": "param.type",
+      "level": "error",
+      "meaning": "Text where a number belongs, or the other way round."
+    },
+    {
+      "code": "param.option",
+      "level": "error",
+      "meaning": "Not an option of this switch."
+    },
+    {
+      "code": "param.range",
+      "level": "error",
+      "meaning": "Outside the range of this parameter."
+    },
+    {
+      "code": "value.missing",
+      "level": "error",
+      "meaning": "Neither value nor raw."
+    },
+    {
+      "code": "value.unit",
+      "level": "error",
+      "meaning": "The unit is missing, wrong, or there is none."
+    },
+    {
+      "code": "value.mismatch",
+      "level": "warning",
+      "meaning": "value and raw do not say the same number: raw counts."
+    },
+    {
+      "code": "value.rawOnly",
+      "level": "warning",
+      "meaning": "A device value the format cannot show in the unit: kept as it is."
+    },
+    {
+      "code": "name.length",
+      "level": "error",
+      "meaning": "The preset name is blank or longer than 64 bytes."
+    },
+    {
+      "code": "name.short",
+      "level": "warning",
+      "meaning": "Under 4 characters: the editors cannot save it as it is."
+    },
+    {
+      "code": "reference.missing",
+      "level": "error",
+      "meaning": "A capture or cab is on but not named."
+    },
+    {
+      "code": "reference.source",
+      "level": "error",
+      "meaning": "cloudId without the source cloud, or the other way round."
+    },
+    {
+      "code": "cab.mic",
+      "level": "error",
+      "meaning": "A mic or position on an IR."
+    },
+    {
+      "code": "cab.wav",
+      "level": "error",
+      "meaning": "A saved WAV on anything but an IR from Cortex Cloud."
+    },
+    {
+      "code": "wav.path",
+      "level": "error",
+      "meaning": "Not a safe path to a .wav inside the folder."
+    },
+    {
+      "code": "backup.number",
+      "level": "error",
+      "meaning": "The same preset number twice."
+    },
+    {
+      "code": "backup.status",
+      "level": "error",
+      "meaning": "status does not fit the contents."
+    },
+    {
+      "code": "backup.complete",
+      "level": "error",
+      "meaning": "complete does not fit the presets."
+    },
+    {
+      "code": "backup.slot",
+      "level": "error",
+      "meaning": "The same slot twice."
+    }
+  ]
+}

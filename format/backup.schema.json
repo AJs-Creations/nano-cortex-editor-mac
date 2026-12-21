@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "DRAFT: may still change. The keywords used here are the ones both editors' validators know (FORMAT.md, \"The schemas\").",
+  "title": "Nano Cortex backup (nano-backup)",
+  "type": "object",
+  "required": [
+    "format",
+    "formatVersion",
+    "complete",
+    "presets"
+  ],
+  "properties": {
+    "format": {
+      "type": "string",
+      "enum": [
+        "nano-backup"
+      ]
+    },
+    "formatVersion": {
+      "$ref": "preset.schema.json#/$defs/formatVersion"
+    },
+    "origin": {
+      "$ref": "preset.schema.json#/$defs/origin"
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "true: all 64 presets are here and every one was read whole."
+    },
+    "pedal": {
+      "type": "object",
+      "description": "What belongs to the pedal, not to one preset.",
+      "properties": {
+        "footswitches": {
+          "type": "object",
+          "required": [
+            "IA",
+            "IB",
+            "IIA",
+            "IIB"
+          ],
+          "properties": {
+            "IA": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 64
+            },
+            "IB": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 64
+            },
+            "IIA": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 64
+            },
+            "IIB": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 64
+            }
+          }
+        },
+        "captureSlots": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {
+            "type": "object",
+            "required": [
+              "slot",
+              "source",
+              "name"
+            ],
+            "properties": {
+              "slot": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 25
+              },
+              "source": {
+                "$ref": "preset.schema.json#/$defs/source"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "hash": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64,
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "The pedal's 64-digit id of the capture, in lowercase."
+              },
+              "cloudId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 36,
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "description": "The product id on Cortex Cloud, in lowercase."
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "cabSlots": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": [
+              "slot",
+              "source",
+              "name"
+            ],
+            "properties": {
+              "slot": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5
+              },
+              "source": {
+                "$ref": "preset.schema.json#/$defs/source"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cloudId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 36,
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "description": "The product id on Cortex Cloud, in lowercase."
+              },
+              "wav": {
+                "$ref": "preset.schema.json#/$defs/wav"
+              },
+              "mic": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "position": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 6
+              }
+            }
+          }
+        }
+      }
+    },
+    "presets": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": [
+          "number",
+          "status"
+        ],
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "empty",
+              "partial",
+              "failed"
+            ],
+            "description": "partial: some values are marked unread. failed: the preset could not be read."
+          },
+          "preset": {
+            "$ref": "preset.schema.json#/$defs/preset"
+          }
+        }
+      }
+    }
+  }
+}

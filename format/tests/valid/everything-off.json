@@ -1,0 +1,74 @@
+{
+  "format": "nano-preset",
+  "formatVersion": "1.0-draft.1",
+  "preset": {
+    "name": "Hand Written",
+    "tempo": {
+      "value": 120,
+      "unit": "BPM"
+    },
+    "gate": {
+      "on": false,
+      "reduction": {
+        "value": 0,
+        "unit": "%"
+      }
+    },
+    "amp": {
+      "gain": {
+        "value": 4
+      },
+      "bass": {
+        "value": 5
+      },
+      "mid": {
+        "value": 5
+      },
+      "treble": {
+        "value": 5
+      },
+      "level": {
+        "value": 5
+      }
+    },
+    "capture": {
+      "on": false,
+      "source": "unknown",
+      "name": null,
+      "volume": {
+        "value": 0,
+        "unit": "dB"
+      }
+    },
+    "cab": {
+      "on": false,
+      "source": "unknown",
+      "name": null,
+      "mic": null,
+      "position": null,
+      "level": {
+        "value": 0,
+        "unit": "dB"
+      },
+      "highPass": {
+        "value": 80,
+        "unit": "Hz"
+      },
+      "lowPass": {
+        "value": 9000,
+        "unit": "Hz"
+      }
+    },
+    "effects": {
+      "pre1": null,
+      "pre2": null,
+      "post1": null,
+      "post2": null,
+      "post3": null
+    },
+    "expression": {
+      "sweeps": {},
+      "switches": {}
+    }
+  }
+}

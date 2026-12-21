@@ -1,0 +1,469 @@
+{
+  "format": "nano-backup",
+  "formatVersion": "1.0-draft.1",
+  "origin": {
+    "app": "Nano Cortex Editor",
+    "appVersion": "1.3.0",
+    "firmware": "2.3.0",
+    "exportedAt": "2026-12-18T12:00:00Z"
+  },
+  "complete": true,
+  "pedal": {
+    "footswitches": {
+      "IA": 1,
+      "IB": 2,
+      "IIA": null,
+      "IIB": null
+    },
+    "captureSlots": [
+      {
+        "slot": 12,
+        "source": "unknown",
+        "name": "Brit 2555 Rhy 12",
+        "hash": null
+      }
+    ],
+    "cabSlots": [
+      {
+        "slot": 3,
+        "source": "factory",
+        "name": "412 Brit TV GB75Hz '69",
+        "mic": "Dynamic 57",
+        "position": 3
+      }
+    ]
+  },
+  "presets": [
+    {
+      "number": 1,
+      "status": "ok",
+      "preset": {
+        "name": "Blues Club",
+        "tempo": {
+          "value": 96,
+          "unit": "BPM"
+        },
+        "gate": {
+          "on": true,
+          "reduction": {
+            "value": 20,
+            "unit": "%",
+            "raw": 128
+          }
+        },
+        "amp": {
+          "gain": {
+            "value": 5.9,
+            "raw": 150
+          },
+          "bass": {
+            "value": 4.5,
+            "raw": 115
+          },
+          "mid": {
+            "value": 5.5,
+            "raw": 140
+          },
+          "treble": {
+            "value": 6,
+            "raw": 153
+          },
+          "level": {
+            "value": 5.2,
+            "raw": 133
+          }
+        },
+        "capture": {
+          "on": true,
+          "source": "unknown",
+          "name": "Brit 2555 Rhy 12",
+          "hash": null,
+          "cloudId": null,
+          "author": null,
+          "slotHint": 12,
+          "fromLibrary": false,
+          "volume": {
+            "value": -1.5,
+            "unit": "dB",
+            "raw": 120
+          }
+        },
+        "cab": {
+          "on": true,
+          "source": "factory",
+          "name": "412 Brit TV GB75Hz '69",
+          "cloudId": null,
+          "slotHint": 3,
+          "fromLibrary": false,
+          "mic": "Dynamic 57",
+          "position": 3,
+          "level": {
+            "value": 0,
+            "unit": "dB",
+            "raw": 0.66212219
+          },
+          "highPass": {
+            "value": 80,
+            "unit": "Hz",
+            "raw": 0.217239343
+          },
+          "lowPass": {
+            "value": 8000,
+            "unit": "Hz",
+            "raw": 0.551914355
+          }
+        },
+        "effects": {
+          "pre1": {
+            "model": "Green 808",
+            "id": 27,
+            "on": true,
+            "params": {
+              "Overdrive": {
+                "value": 3,
+                "raw": 0.3
+              },
+              "Tone": {
+                "value": 5,
+                "raw": 0.5
+              },
+              "Level": {
+                "value": 60,
+                "unit": "%",
+                "raw": 0.6
+              }
+            }
+          },
+          "pre2": null,
+          "post1": null,
+          "post2": {
+            "model": "Analog Delay",
+            "id": 6010,
+            "on": false,
+            "params": {
+              "Mix": {
+                "value": 25,
+                "unit": "%",
+                "raw": 0.25
+              },
+              "Feedback": {
+                "value": 30,
+                "unit": "%",
+                "raw": 0.3
+              },
+              "High Pass": {
+                "value": 120,
+                "unit": "Hz",
+                "raw": 0.29157027
+              },
+              "Low Pass": {
+                "value": 6000,
+                "unit": "Hz",
+                "raw": 0.517281858
+              },
+              "Ping Pong": {
+                "value": "Off",
+                "raw": 0
+              },
+              "Delay Time": {
+                "value": 400,
+                "unit": "ms",
+                "raw": 0.405576228
+              },
+              "Mod Rate": {
+                "value": 1,
+                "unit": "Hz",
+                "raw": 0.237227149
+              },
+              "Mod Depth": {
+                "value": 10,
+                "unit": "%",
+                "raw": 0.1
+              },
+              "Width": {
+                "value": 50,
+                "unit": "%",
+                "raw": 0.5
+              },
+              "Drive": {
+                "value": 2,
+                "raw": 0.2
+              },
+              "Sync": {
+                "value": "Off",
+                "raw": 0
+              },
+              "Sync Note": {
+                "value": "1/4",
+                "raw": 0.461538462
+              }
+            }
+          },
+          "post3": {
+            "model": "Hall",
+            "id": 8003,
+            "on": true,
+            "params": {
+              "Mix": {
+                "value": 20,
+                "unit": "%",
+                "raw": 0.2
+              },
+              "Decay": {
+                "value": 2.5,
+                "unit": "s",
+                "raw": 0.341278752
+              },
+              "Pre Delay": {
+                "value": 20,
+                "unit": "ms",
+                "raw": 0.371424925
+              },
+              "High Pass": {
+                "value": 120,
+                "unit": "Hz",
+                "raw": 0.29157027
+              },
+              "Low Pass": {
+                "value": 6000,
+                "unit": "Hz",
+                "raw": 0.631060784
+              }
+            }
+          }
+        },
+        "expression": {
+          "sweeps": {
+            "gain": {
+              "heel": {
+                "raw": 64
+              },
+              "toe": {
+                "raw": 191
+              },
+              "inverted": false
+            }
+          },
+          "switches": {
+            "pre1": {
+              "mode": "heelToe",
+              "delayMs": 600,
+              "inverted": false
+            }
+          }
+        },
+        "incomplete": [
+          "irPhase",
+          "usbMidiOut"
+        ]
+      }
+    },
+    {
+      "number": 2,
+      "status": "partial",
+      "preset": {
+        "name": "Off Delay",
+        "tempo": {
+          "value": 96,
+          "unit": "BPM"
+        },
+        "gate": {
+          "on": true,
+          "reduction": {
+            "value": 20,
+            "unit": "%",
+            "raw": 128
+          }
+        },
+        "amp": {
+          "gain": {
+            "value": 5.9,
+            "raw": 150
+          },
+          "bass": {
+            "value": 4.5,
+            "raw": 115
+          },
+          "mid": {
+            "value": 5.5,
+            "raw": 140
+          },
+          "treble": {
+            "value": 6,
+            "raw": 153
+          },
+          "level": {
+            "value": 5.2,
+            "raw": 133
+          }
+        },
+        "capture": {
+          "on": true,
+          "source": "unknown",
+          "name": "Brit 2555 Rhy 12",
+          "hash": null,
+          "cloudId": null,
+          "author": null,
+          "slotHint": 12,
+          "fromLibrary": false,
+          "volume": {
+            "value": -1.5,
+            "unit": "dB",
+            "raw": 120
+          }
+        },
+        "cab": {
+          "on": true,
+          "source": "factory",
+          "name": "412 Brit TV GB75Hz '69",
+          "cloudId": null,
+          "slotHint": 3,
+          "fromLibrary": false,
+          "mic": "Dynamic 57",
+          "position": 3,
+          "level": {
+            "value": 0,
+            "unit": "dB",
+            "raw": 0.66212219
+          },
+          "highPass": {
+            "value": 80,
+            "unit": "Hz",
+            "raw": 0.217239343
+          },
+          "lowPass": {
+            "value": 8000,
+            "unit": "Hz",
+            "raw": 0.551914355
+          }
+        },
+        "effects": {
+          "pre1": {
+            "model": "Green 808",
+            "id": 27,
+            "on": true,
+            "params": {
+              "Overdrive": {
+                "value": 3,
+                "raw": 0.3
+              },
+              "Tone": {
+                "value": 5,
+                "raw": 0.5
+              },
+              "Level": {
+                "value": 60,
+                "unit": "%",
+                "raw": 0.6
+              }
+            }
+          },
+          "pre2": null,
+          "post1": null,
+          "post2": {
+            "model": "Analog Delay",
+            "id": 6010,
+            "on": false,
+            "unread": true
+          },
+          "post3": {
+            "model": "Hall",
+            "id": 8003,
+            "on": true,
+            "params": {
+              "Mix": {
+                "value": 20,
+                "unit": "%",
+                "raw": 0.2
+              },
+              "Decay": {
+                "value": 2.5,
+                "unit": "s",
+                "raw": 0.341278752
+              },
+              "Pre Delay": {
+                "value": 20,
+                "unit": "ms",
+                "raw": 0.371424925
+              },
+              "High Pass": {
+                "value": 120,
+                "unit": "Hz",
+                "raw": 0.29157027
+              },
+              "Low Pass": {
+                "value": 6000,
+                "unit": "Hz",
+                "raw": 0.631060784
+              }
+            }
+          }
+        },
+        "expression": {
+          "sweeps": {
+            "gain": {
+              "heel": {
+                "raw": 64
+              },
+              "toe": {
+                "raw": 191
+              },
+              "inverted": false
+            }
+          },
+          "switches": {
+            "pre1": {
+              "mode": "heelToe",
+              "delayMs": 600,
+              "inverted": false
+            }
+          }
+        },
+        "incomplete": [
+          "irPhase",
+          "usbMidiOut"
+        ]
+      }
+    },
+    {
+      "number": 3,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 4,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 5,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 6,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 7,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 8,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 9,
+      "status": "empty",
+      "preset": null
+    },
+    {
+      "number": 10,
+      "status": "empty",
+      "preset": null
+    }
+  ]
+}

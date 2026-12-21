@@ -500,10 +500,13 @@ public actor FakePedal: NanoTransport {
     }
 
     public func write(_ bytes: [UInt8]) async throws {
-        if hooks.writeDelayMs > 0 { try? await Task.sleep(for: .milliseconds(hooks.writeDelayMs)) }
+        if hooks.writeDelayMs > 0 { try await Task.sleep(for: .milliseconds(hooks.writeDelayMs)) }
+        try Task.checkCancellation()
         if hooks.failEdits, let type = Frame.type(of: bytes), [26, 28, 31, 94, 99, 136].contains(type) { throw TransportError.notConnected }
         try await writeGate?(bytes)
-        while hooks.stallCabReads, Frame.type(of: bytes) == 95 { try? await Task.sleep(for: .milliseconds(20)) }
+        try Task.checkCancellation()
+        while hooks.stallCabReads, Frame.type(of: bytes) == 95 { try await Task.sleep(for: .milliseconds(20)) }
+        try Task.checkCancellation()
         let failsState = hooks.stateWrites != .normal && bytes == Writes.stateRequest
         if failsState, hooks.stateWrites == .refused { throw TransportError.notConnected }
         try await take(bytes)

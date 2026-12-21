@@ -86,7 +86,14 @@ struct NanoCortexEditorApp: App {
             MenuBarContent().environment(store).environment(metro)
         }
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button("Import Preset…") { PresetFilePanels.importPreset(store: store) }
+                    .keyboardShortcut("o", modifiers: .command)
+                    .disabled(store.presetFileRefusal != nil)
+                Button("Export Preset…") { PresetFilePanels.exportCurrentPreset(store: store) }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(store.presetFileRefusal != nil)
+            }
             // The standard About panel, with a credits line and the links (they open the browser).
             CommandGroup(replacing: .appInfo) {
                 Button("About Nano Cortex Editor") { AboutPanel.show() }
@@ -118,6 +125,8 @@ struct NanoCortexEditorApp: App {
                 Divider()
                 Button("Discard Edits…") { store.discardRequested = true }.disabled(!store.connected || !store.dirty || store.reorder.knowledge.unknown)
                 Button("Save As…") { store.openSaveAs() }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(store.presetListRefusal != nil)
+                Button("Export Preset…") { PresetFilePanels.exportCurrentPreset(store: store) }.disabled(store.presetFileRefusal != nil)
+                Button("Import Preset…") { PresetFilePanels.importPreset(store: store) }.disabled(store.presetFileRefusal != nil)
                 Button("Previous preset") { store.stepPreset(-1) }.keyboardShortcut(.upArrow).disabled(!store.connected)
                 Button("Next preset") { store.stepPreset(+1) }.keyboardShortcut(.downArrow).disabled(!store.connected)
                 Button("Delete Preset…") { store.openDelete(store.presetIndex) }.disabled(store.presetListRefusal != nil || store.presetIsEmpty(store.presetIndex))

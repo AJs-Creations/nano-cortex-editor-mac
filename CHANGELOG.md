@@ -3,6 +3,19 @@
 All notable changes to Nano Cortex Editor for Mac. Versions follow [Semantic Versioning](https://semver.org).
 The release workflow copies the section of a version into its GitHub Release notes and into the update alert.
 
+## [Unreleased]
+
+### Added
+
+- **Single-preset JSON export and import** (`nano-preset` `1.0-draft.1`, shared with the Electron edition):
+  - **Export Preset…** (`⇧⌘E`, File / Pedal menus, header) saves the current preset as a `.nano-preset.json` file,
+    referencing captures only (never saving capture files), keeping factory cab microphone and position, and marking
+    unread bypassed effects without querying them.
+  - **Import Preset…** (`⌘O`, File / Pedal menus, header) strictly validates files before sending anything, applies
+    every block including switched-off effects as **unsaved live edits** (never auto-saving), aborts cleanly if the
+    pedal switches presets or disconnects mid-import, warns on missing captures or cabs, and reads back to report any
+    mismatch.
+
 ## [1.3.1] - December 2026
 
 This release is about trust: the editor says that something is done only once the pedal has confirmed it, and a change
