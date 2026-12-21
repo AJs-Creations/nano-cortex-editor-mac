@@ -1,0 +1,698 @@
+// Phase C headless NanoCore tests:
+//   - Offline browse, filter, multi-tag AND, sort, offline 8-stage signal chain & block inspection
+//   - Local metadata persistence without mutating original .nano-preset.json
+//   - Folder CRUD (keeping presets on delete), duplicate, soft-delete to .trash/
+//   - Strict RIFF/WAVE chunk validation with exact valid RIFF lengths (non-audio, non-PCM/float, frame alignment)
+//   - Referenced-only sibling WAV reading, shared WAV dedup, and 32 MiB cumulative WAV cap
+//   - Non-destructive Export JSON (IR checkbox default OFF, sibling WAV collision safety & rollback on JSON fail)
+//   - Verified SHA-256 backup digest gate (malformed digest, manifestInvalid, in_progress null-digest — incl. Extract All!)
+//   - Case-insensitive & symlink-safe capture file guard (.cns, .nam, .bin, .aidata, raw weights)
+
+import Foundation
+import XCTest
+@testable import NanoCore
+
+final class LibraryPhaseCTests: XCTestCase {
+    private var tempRoot: URL!
+    private var store: LibraryStore!
+
+    override func setUp() {
+        super.setUp()
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nano-lib-phasec-\(UUID().uuidString)", isDirectory: true)
+        store = LibraryStore(rootURL: tempRoot)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: tempRoot)
+        store = nil
+        tempRoot = nil
+        super.tearDown()
+    }
+
+    // MARK: - Fixtures
+
+    private func makePresetJSON(
+        name: String = "Blues Club",
+        tempo: Double = 96,
+        captureName: String = "Brit 2555 Rhy 12",
+        captureSource: String = "cloud",
+        captureCloudId: String? = nil,
+        cabName: String = "412 Brit TV GB75Hz '69",
+        cabSource: String = "factory",
+        cabCloudId: String? = nil,
+        cabMic: String? = "Dynamic 57",
+        cabPos: Int? = 3,
+        wavRef: (file: String, md5: String)? = nil,
+        pre1Model: String? = "Green 808",
+        pre1On: Bool = true,
+        post2Unread: Bool = false,
+        post3UnknownId: Int? = nil,
+        includeExpression: Bool = false
+    ) -> JSONValue {
+        let resolvedCapCloudId = captureCloudId ?? (captureSource == "cloud" ? "5d3e0c10-0d00-4a11-8c55-0000000000a5" : nil)
+        let resolvedCabCloudId = cabCloudId ?? (cabSource == "cloud" ? "7a1f0c10-0d00-4a11-8c55-0000000000b2" : nil)
+
+        var capObj: [String: JSONValue] = [
+            "on": .bool(true),
+            "source": .string(captureSource),
+            "name": .string(captureName),
+            "volume": ["value": .number(-1.5), "unit": "dB", "raw": .number(100)],
+        ]
+        if let cid = resolvedCapCloudId { capObj["cloudId"] = .string(cid) }
+
+        var cabObj: [String: JSONValue] = [
+            "on": .bool(true),
+            "source": .string(cabSource),
+            "name": .string(cabName),
+            "level": ["value": .number(0.0), "unit": "dB", "raw": .number(0.5)],
+            "highPass": ["value": .number(80.0), "unit": "Hz", "raw": .number(0.1)],
+            "lowPass": ["value": .number(12000.0), "unit": "Hz", "raw": .number(0.8)],
+        ]
+        if let cid = resolvedCabCloudId { cabObj["cloudId"] = .string(cid) }
+        if let cabMic { cabObj["mic"] = .string(cabMic) }
+        if let cabPos { cabObj["position"] = .number(Double(cabPos)) }
+        if let wavRef {
+            cabObj["wav"] = ["file": .string(wavRef.file), "md5": .string(wavRef.md5)]
+        }
+
+        var effects: [String: JSONValue] = [
+            "pre1": .null,
+            "pre2": .null,
+            "post1": .null,
+            "post2": .null,
+            "post3": .null,
+        ]
+        if let pre1Model {
+            let params: [String: JSONValue] = pre1Model == "Chief OD1"
+                ? [
+                    "Gain": ["value": .number(5.0), "unit": "", "raw": .number(0.5)],
+                    "Level": ["value": .number(70.0), "unit": "%", "raw": .number(0.7)],
+                ]
+                : [
+                    "Overdrive": ["value": .number(4.5), "unit": "", "raw": .number(0.45)],
+                    "Tone": ["value": .number(6.0), "unit": "", "raw": .number(0.6)],
+                    "Level": ["value": .number(70.0), "unit": "%", "raw": .number(0.7)],
+                ]
+            effects["pre1"] = [
+                "model": .string(pre1Model),
+                "on": .bool(pre1On),
+                "params": .object(params),
+            ]
+        }
+        if post2Unread {
+            effects["post2"] = [
+                "model": .string("Tape Delay"),
+                "on": .bool(false),
+                "unread": .bool(true),
+            ]
+        }
+        if let unknownId = post3UnknownId {
+            effects["post3"] = [
+                "id": .number(Double(unknownId)),
+                "on": .bool(true),
+                "unread": .bool(true),
+            ]
+        }
+
+        var presetObj: [String: JSONValue] = [
+            "name": .string(name),
+            "tempo": ["value": .number(tempo), "unit": "BPM"],
+            "gate": [
+                "on": .bool(true),
+                "reduction": ["value": .number(20), "unit": "%", "raw": .number(128)],
+            ],
+            "amp": [
+                "gain": ["value": .number(5.9), "unit": "", "raw": .number(150)],
+                "bass": ["value": .number(4.5), "unit": "", "raw": .number(115)],
+                "mid": ["value": .number(5.5), "unit": "", "raw": .number(140)],
+                "treble": ["value": .number(6.0), "unit": "", "raw": .number(153)],
+                "level": ["value": .number(5.2), "unit": "", "raw": .number(133)],
+            ],
+            "capture": .object(capObj),
+            "cab": .object(cabObj),
+            "effects": .object(effects),
+            "incomplete": .array(["irPhase", "usbMidiOut"]),
+        ]
+        if includeExpression {
+            presetObj["expression"] = [
+                "sweeps": .object([:]),
+                "switches": .object([:]),
+            ]
+        }
+        return [
+            "format": "nano-preset",
+            "formatVersion": .string(NanoPresetChecker.version),
+            "origin": [
+                "app": "Nano Cortex Editor",
+                "appVersion": "1.3.1",
+                "firmware": "2.3.0",
+                "exportedAt": "2026-12-20T12:00:00Z",
+            ],
+            "meta": [
+                "author": "Test Player",
+                "description": "Edge of breakup blues tone",
+            ],
+            "preset": .object(presetObj),
+        ]
+    }
+
+    private func makeBackupData(usedSlots: [(Int, String)] = [(1, "Clean One"), (2, "Lead Two")]) throws -> Data {
+        var presets: [JSONValue] = []
+        let usedMap = Dictionary(uniqueKeysWithValues: usedSlots)
+        for n in 1...64 {
+            if let name = usedMap[n] {
+                let pDoc = makePresetJSON(name: name, includeExpression: true)
+                presets.append([
+                    "number": .number(Double(n)),
+                    "status": "ok",
+                    "preset": pDoc["preset"]!,
+                ])
+            } else {
+                presets.append([
+                    "number": .number(Double(n)),
+                    "status": "empty",
+                    "preset": .null,
+                ])
+            }
+        }
+        let doc: JSONValue = [
+            "format": "nano-backup",
+            "formatVersion": .string(NanoPresetChecker.version),
+            "origin": [
+                "app": "Nano Cortex Editor",
+                "appVersion": "1.3.1",
+                "firmware": "2.3.0",
+                "exportedAt": "2026-12-20T12:00:00Z",
+            ],
+            "complete": .bool(true),
+            "pedal": [
+                "footswitches": ["IA": .number(1), "IB": .number(2), "IIA": .null, "IIB": .null],
+                "captureSlots": .array([]),
+                "cabSlots": .array([]),
+            ],
+            "presets": .array(presets),
+        ]
+        return Data((doc.pretty + "\n").utf8)
+    }
+
+    /// Builds a genuine valid PCM/Float RIFF/WAVE file with exact RIFF chunk length.
+    private func makeValidWav(
+        audioFormat: UInt16 = 1,
+        channels: UInt16 = 1,
+        sampleRate: UInt32 = 48000,
+        bitsPerSample: UInt16 = 16,
+        dataBytes: Int = 64,
+        fillByte: UInt8 = 0x11
+    ) -> Data {
+        let blockAlign = channels * (bitsPerSample / 8)
+        let byteRate = sampleRate * UInt32(blockAlign)
+        let riffSize = UInt32(36 + dataBytes)
+        var d = Data()
+        d.append(contentsOf: "RIFF".utf8)
+        d.append(contentsOf: le32(riffSize))
+        d.append(contentsOf: "WAVE".utf8)
+        d.append(contentsOf: "fmt ".utf8)
+        d.append(contentsOf: le32(16))
+        d.append(contentsOf: le16(audioFormat))
+        d.append(contentsOf: le16(channels))
+        d.append(contentsOf: le32(sampleRate))
+        d.append(contentsOf: le32(byteRate))
+        d.append(contentsOf: le16(blockAlign))
+        d.append(contentsOf: le16(bitsPerSample))
+        d.append(contentsOf: "data".utf8)
+        d.append(contentsOf: le32(UInt32(dataBytes)))
+        d.append(Data(repeating: fillByte, count: dataBytes))
+        return d
+    }
+
+    /// Builds a fake RIFF/WAVE payload with an EXACT valid RIFF length, carrying only a `JUNK` chunk (no `fmt `/`data`).
+    private func makeNonAudioRiffWaveWithValidLength(payloadSize: Int = 64) -> Data {
+        let riffSize = UInt32(4 + 8 + payloadSize) // "WAVE" + "JUNK" header + payload
+        var d = Data()
+        d.append(contentsOf: "RIFF".utf8)
+        d.append(contentsOf: le32(riffSize))
+        d.append(contentsOf: "WAVE".utf8)
+        d.append(contentsOf: "JUNK".utf8)
+        d.append(contentsOf: le32(UInt32(payloadSize)))
+        d.append(Data(repeating: 0x42, count: payloadSize))
+        return d
+    }
+
+    private func le16(_ v: UInt16) -> [UInt8] { [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)] }
+    private func le32(_ v: UInt32) -> [UInt8] {
+        [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)]
+    }
+
+    // MARK: - 1. Offline Browsing, Filtering, Sorting & Signal Chain Inspection
+
+    func testOfflineBrowseFilterSortAndTagMultiAND() throws {
+        let p1 = try store.savePreset(
+            json: makePresetJSON(name: "Blues Club", tempo: 96, captureSource: "cloud", cabSource: "factory", pre1Model: "Green 808"),
+            metadata: .init(tags: ["blues", "live"], folder: "Live Set", notes: "Neck pickup", favorite: true)
+        )
+        let p2 = try store.savePreset(
+            json: makePresetJSON(name: "Arena Lead", tempo: 140, captureSource: "factory", cabSource: "cloud", cabMic: nil, cabPos: nil, pre1Model: "Chief OD1"),
+            metadata: .init(tags: ["live", "lead"], folder: "Studio", notes: "Bridge humbucker", favorite: false)
+        )
+        _ = try store.savePreset(
+            json: makePresetJSON(name: "Ambient Clean", tempo: 72, captureSource: "pedal", cabSource: "factory", pre1Model: nil),
+            metadata: .init(tags: ["clean"], folder: nil, notes: "Stereo delay", favorite: true)
+        )
+
+        let browse = try store.browsePresets()
+        XCTAssertEqual(browse.presets.count, 3)
+        XCTAssertEqual(browse.folders, ["Live Set", "Studio"])
+
+        // Multi-tag AND filter: ["live", "blues"] matches ONLY Blues Club
+        let andFiltered = LibraryCore.filterAndSort(browse.presets, options: .init(tags: ["live", "blues"]))
+        XCTAssertEqual(andFiltered.map(\.id), [p1.id])
+
+        // Favorites quick view
+        let favs = LibraryCore.filterAndSort(browse.presets, options: .init(view: .favorites))
+        XCTAssertEqual(favs.count, 2)
+
+        // Capture source + effect model filter
+        let capFactory = LibraryCore.filterAndSort(browse.presets, options: .init(captureSource: "factory", effectModel: "Chief OD1"))
+        XCTAssertEqual(capFactory.map(\.id), [p2.id])
+
+        // Text search hits notes, tags, capture, cab, effects
+        let noteHit = LibraryCore.filterAndSort(browse.presets, options: .init(query: "humbucker"))
+        XCTAssertEqual(noteHit.map(\.id), [p2.id])
+
+        // Sort by tempo ascending
+        let byTempo = LibraryCore.filterAndSort(browse.presets, options: .init(sort: .tempo))
+        XCTAssertEqual(byTempo.map(\.name), ["Ambient Clean", "Blues Club", "Arena Lead"])
+
+        // Sort by name
+        let byName = LibraryCore.filterAndSort(browse.presets, options: .init(sort: .name))
+        XCTAssertEqual(byName.map(\.name), ["Ambient Clean", "Arena Lead", "Blues Club"])
+    }
+
+    func testOfflineSignalChainAndBlockInspector() {
+        let doc = makePresetJSON(
+            name: "Inspect Me",
+            captureCloudId: "5D3E0C10-0D00-4A11-8C55-0000000000A5",
+            post2Unread: true,
+            post3UnknownId: 999999
+        )
+        let docWithExp: JSONValue = {
+            guard case .object(var r) = doc, case .object(var p) = r["preset"] else { return doc }
+            p["expression"] = [
+                "sweeps": ["amp.gain": ["min": .number(0.2), "max": .number(0.8)]],
+                "switches": ["pre1.on": .bool(true)],
+            ]
+            r["preset"] = .object(p)
+            return .object(r)
+        }()
+        let chain = LibraryCore.buildOfflineChain(presetDoc: docWithExp)
+        XCTAssertEqual(chain.count, 8)
+        XCTAssertEqual(chain.map(\.key), [.gate, .pre1, .pre2, .capture, .cab, .post1, .post2, .post3])
+        XCTAssertEqual(chain[1].category, "Overdrive")
+        XCTAssertTrue(chain[6].unread)
+        XCTAssertTrue(chain[7].unknown)
+
+        let cap = LibraryCore.inspectOfflineBlock(presetDoc: doc, stage: .capture)
+        XCTAssertEqual(cap.cloudUUID, "5d3e0c10-0d00-4a11-8c55-0000000000a5")
+        XCTAssertTrue(cap.rows.contains { $0.label == "Amp Gain" && $0.raw == "150" })
+
+        let cab = LibraryCore.inspectOfflineBlock(presetDoc: doc, stage: .cab)
+        XCTAssertTrue(cab.rows.contains { $0.label == "Microphone" && $0.value == "Dynamic 57" })
+        XCTAssertTrue(cab.rows.contains { $0.label == "Mic Position" && $0.value == "3" })
+
+        let post2 = LibraryCore.inspectOfflineBlock(presetDoc: doc, stage: .post2)
+        XCTAssertTrue(post2.unread)
+        XCTAssertTrue(post2.notes.first?.contains("switched-off") == true)
+
+        let post3 = LibraryCore.inspectOfflineBlock(presetDoc: doc, stage: .post3)
+        XCTAssertTrue(post3.unknown)
+        XCTAssertTrue(post3.notes.first?.contains("newer firmware") == true)
+
+        let exp = LibraryCore.countExpression(presetDoc: docWithExp)
+        XCTAssertEqual(exp.sweeps, 1)
+        XCTAssertEqual(exp.switches, 1)
+        XCTAssertEqual(exp.total, 2)
+
+        // Invalid UUID must never qualify for Open on Cortex Cloud
+        XCTAssertNil(LibraryCore.normalizedCloudUUID("not-a-uuid"))
+        XCTAssertNil(LibraryCore.normalizedCloudUUID("https://evil.example/5d3e0c10-0d00-4a11-8c55-0000000000a5"))
+    }
+
+    // MARK: - 2. Metadata Persistence Without Mutating JSON + Folder CRUD / Duplicate / Trash
+
+    func testLocalMetadataPersistenceNeverMutatesPresetJSON() throws {
+        let saved = try store.savePreset(json: makePresetJSON(name: "Immutable Tone"))
+        let presetURL = tempRoot.appendingPathComponent(saved.entry.file)
+        let bytesBefore = try Data(contentsOf: presetURL)
+
+        _ = try store.createFolder("Gigging")
+        _ = try store.updateMetadata(
+            id: saved.id,
+            tags: ["rock", "crunch"],
+            folder: .some("Gigging"),
+            notes: .some("Roll volume back to 7"),
+            favorite: true
+        )
+
+        // Original .nano-preset.json MUST remain byte-identical!
+        let bytesAfter = try Data(contentsOf: presetURL)
+        XCTAssertEqual(bytesBefore, bytesAfter)
+
+        // Reload through a fresh LibraryStore instance
+        let reloaded = LibraryStore(rootURL: tempRoot)
+        let browse = try reloaded.browsePresets()
+        let item = try XCTUnwrap(browse.presets.first { $0.id == saved.id })
+        XCTAssertTrue(item.favorite)
+        XCTAssertEqual(item.folder, "Gigging")
+        XCTAssertEqual(item.tags, ["rock", "crunch"])
+        XCTAssertEqual(item.notes, "Roll volume back to 7")
+
+        // Rename folder updates preset reference
+        let renamed = try reloaded.renameFolder(from: "Gigging", to: "Main Stage")
+        XCTAssertEqual(renamed.updatedCount, 1)
+        XCTAssertEqual(try reloaded.browsePresets().presets.first?.folder, "Main Stage")
+
+        // Delete folder keeps preset safely in All Presets
+        let deletedFolder = try reloaded.deleteFolder("Main Stage")
+        XCTAssertEqual(deletedFolder.clearedCount, 1)
+        let afterFolderDel = try reloaded.browsePresets()
+        XCTAssertEqual(afterFolderDel.presets.count, 1)
+        XCTAssertNil(afterFolderDel.presets.first?.folder)
+        XCTAssertTrue(afterFolderDel.folders.isEmpty)
+
+        // Duplicate preserves tags/notes, resets favorite
+        let dup = try reloaded.duplicatePreset(id: saved.id)
+        XCTAssertNotEqual(dup.id, saved.id)
+        XCTAssertEqual(dup.name, "Immutable Tone Copy")
+        XCTAssertEqual(dup.item.tags, ["rock", "crunch"])
+        XCTAssertFalse(dup.item.favorite)
+
+        // Delete moves to .trash/
+        let trashed = try reloaded.trashPreset(id: dup.id)
+        XCTAssertTrue(trashed.trashedFile.hasPrefix(".trash/"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempRoot.appendingPathComponent(trashed.trashedFile).path))
+        XCTAssertEqual(try reloaded.browsePresets().presets.count, 1)
+    }
+
+    // MARK: - 3. Strict RIFF/WAVE Chunk Validation (with EXACT valid RIFF length)
+
+    func testWAVChunkRejectionWithValidRIFFLength() throws {
+        // Valid PCM & IEEE float pass
+        let validPcm = makeValidWav(audioFormat: 1, channels: 1, sampleRate: 48000, bitsPerSample: 16, dataBytes: 64)
+        let validFloat = makeValidWav(audioFormat: 3, channels: 2, sampleRate: 48000, bitsPerSample: 32, dataBytes: 128)
+        XCTAssertEqual(try LibraryStore.validateIrWav(validPcm).channels, 1)
+        XCTAssertEqual(try LibraryStore.validateIrWav(validFloat).format, 3)
+
+        // Non-audio payload with EXACT valid RIFF length (matching MD5!) must fail inside WAVCheck!
+        let nonAudio = makeNonAudioRiffWaveWithValidLength(payloadSize: 64)
+        XCTAssertThrowsError(try LibraryStore.validateIrWav(nonAudio))
+
+        let nonAudioMd5 = Transfer.md5Hex([UInt8](nonAudio))
+        let presetWithNonAudioWav = makePresetJSON(
+            name: "Sneaky NonAudio",
+            cabSource: "cloud", cabMic: nil, cabPos: nil,
+            wavRef: (file: "irs/sneaky.wav", md5: nonAudioMd5)
+        )
+        let res1 = try store.importPayloads([
+            LibraryImportPayload(
+                name: "sneaky.nano-preset.json",
+                bytes: Data((presetWithNonAudioWav.pretty + "\n").utf8),
+                irRefs: [LibraryImportIRRef(relPath: "irs/sneaky.wav", inlineBytes: nonAudio)]
+            )
+        ])
+        XCTAssertEqual(res1.importedCount, 0)
+        XCTAssertEqual(res1.rejectedCount, 1)
+        XCTAssertEqual(res1.results.first?.code, "wav.invalid")
+
+        // Non-PCM/non-float WAV (ADPCM format 2) with EXACT valid RIFF length & matching MD5 must fail!
+        let adpcmWav = makeValidWav(audioFormat: 2, channels: 1, sampleRate: 48000, bitsPerSample: 16, dataBytes: 64)
+        XCTAssertThrowsError(try LibraryStore.validateIrWav(adpcmWav))
+        let adpcmMd5 = Transfer.md5Hex([UInt8](adpcmWav))
+        let presetWithAdpcm = makePresetJSON(
+            name: "Sneaky ADPCM",
+            cabSource: "cloud", cabMic: nil, cabPos: nil,
+            wavRef: (file: "irs/adpcm.wav", md5: adpcmMd5)
+        )
+        let res2 = try store.importPayloads([
+            LibraryImportPayload(
+                name: "adpcm.nano-preset.json",
+                bytes: Data((presetWithAdpcm.pretty + "\n").utf8),
+                irRefs: [LibraryImportIRRef(relPath: "irs/adpcm.wav", inlineBytes: adpcmWav)]
+            )
+        ])
+        XCTAssertEqual(res2.importedCount, 0)
+        XCTAssertEqual(res2.rejectedCount, 1)
+        XCTAssertEqual(res2.results.first?.code, "wav.invalid")
+
+        // Unaligned sample frames (16-bit mono with 3 data bytes) with valid RIFF length must fail!
+        let unaligned = makeValidWav(audioFormat: 1, channels: 1, sampleRate: 48000, bitsPerSample: 16, dataBytes: 3)
+        XCTAssertThrowsError(try LibraryStore.validateIrWav(unaligned))
+
+        // RIFF header size mismatch must fail!
+        var badRiff = validPcm
+        badRiff.append(Data(repeating: 0, count: 20))
+        XCTAssertThrowsError(try LibraryStore.validateIrWav(badRiff))
+    }
+
+    // MARK: - 4. Referenced-only WAV Read, Shared Dedup & 32 MiB Cumulative Cap
+
+    func testUnreferencedSiblingWAVsAreIgnored() throws {
+        let dropDir = tempRoot.appendingPathComponent("drop-unref", isDirectory: true)
+        let irsDir = dropDir.appendingPathComponent("irs", isDirectory: true)
+        try FileManager.default.createDirectory(at: irsDir, withIntermediateDirectories: true)
+
+        let presetData = Data((makePresetJSON(name: "No WAV Ref").pretty + "\n").utf8)
+        try presetData.write(to: dropDir.appendingPathComponent("no-wav.nano-preset.json"))
+        // Put a corrupt/oversize unreferenced WAV inside irs/ — must NOT be read or cause failure!
+        try Data(repeating: 0xFF, count: 128).write(to: irsDir.appendingPathComponent("corrupt-unreferenced.wav"))
+
+        let res = try store.importFromDiskURLs([dropDir])
+        XCTAssertEqual(res.importedCount, 1)
+        XCTAssertEqual(res.rejectedCount, 0)
+        XCTAssertEqual(res.results.first?.hasLocalIr, false)
+    }
+
+    func testSharedWAVDeduplicationAnd32MiBCumulativeCap() throws {
+        // Case A: 3 presets referencing the SAME 12 MiB WAV -> deduped to 12 MiB (< 32 MiB) -> all 3 succeed!
+        let sharedDir = tempRoot.appendingPathComponent("drop-shared", isDirectory: true)
+        let sharedIrs = sharedDir.appendingPathComponent("irs", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedIrs, withIntermediateDirectories: true)
+
+        let twelveMiB = 12 * 1024 * 1024
+        let sharedWav = makeValidWav(dataBytes: twelveMiB, fillByte: 0x22)
+        let sharedMd5 = Transfer.md5Hex([UInt8](sharedWav))
+        try sharedWav.write(to: sharedIrs.appendingPathComponent("shared.wav"))
+
+        for i in 1...3 {
+            let doc = makePresetJSON(
+                name: "Shared IR \(i)",
+                cabSource: "cloud", cabMic: nil, cabPos: nil,
+                wavRef: (file: "irs/shared.wav", md5: sharedMd5)
+            )
+            try Data((doc.pretty + "\n").utf8).write(to: sharedDir.appendingPathComponent("p\(i).nano-preset.json"))
+        }
+
+        let sharedRes = try store.importFromDiskURLs([sharedDir])
+        XCTAssertEqual(sharedRes.importedCount, 3)
+        XCTAssertEqual(sharedRes.rejectedCount, 0)
+        XCTAssertTrue(sharedRes.results.allSatisfy { $0.hasLocalIr })
+
+        // Case B: 3 presets referencing 3 DIFFERENT 12 MiB WAVs (36 MiB > 32 MiB cap) -> 3rd hits wav.tooLarge!
+        let overDir = tempRoot.appendingPathComponent("drop-overcap", isDirectory: true)
+        let overIrs = overDir.appendingPathComponent("irs", isDirectory: true)
+        try FileManager.default.createDirectory(at: overIrs, withIntermediateDirectories: true)
+
+        for i in 1...3 {
+            let wav = makeValidWav(dataBytes: twelveMiB, fillByte: UInt8(0x30 + i))
+            let md5 = Transfer.md5Hex([UInt8](wav))
+            try wav.write(to: overIrs.appendingPathComponent("distinct-\(i).wav"))
+            let doc = makePresetJSON(
+                name: "Distinct IR \(i)",
+                cabSource: "cloud", cabMic: nil, cabPos: nil,
+                wavRef: (file: "irs/distinct-\(i).wav", md5: md5)
+            )
+            try Data((doc.pretty + "\n").utf8).write(to: overDir.appendingPathComponent("d\(i).nano-preset.json"))
+        }
+
+        let overRes = try store.importFromDiskURLs([overDir])
+        XCTAssertEqual(overRes.importedCount, 2)
+        XCTAssertEqual(overRes.rejectedCount, 1)
+        let rejected = try XCTUnwrap(overRes.results.first { $0.status == .rejected })
+        XCTAssertEqual(rejected.code, "wav.tooLarge")
+        XCTAssertTrue(rejected.error?.contains("32 MB") == true)
+
+        // Case C: In-memory importPayloads enforces 32 MiB cap before validation/import!
+        let w1 = makeValidWav(dataBytes: twelveMiB, fillByte: 0x51)
+        let w2 = makeValidWav(dataBytes: twelveMiB, fillByte: 0x52)
+        let w3 = makeValidWav(dataBytes: twelveMiB, fillByte: 0x53)
+        XCTAssertThrowsError(try store.importPayloads(
+            [LibraryImportPayload(name: "x.nano-preset.json", bytes: Data("{}".utf8))],
+            irAssets: ["a": w1, "b": w2, "c": w3]
+        )) { err in
+            guard case LibraryStoreError.oversizeFile = err else {
+                return XCTFail("Expected oversizeFile, got \(err)")
+            }
+        }
+    }
+
+    // MARK: - 5. Non-Destructive Export JSON & Sibling WAV Collision Safety
+
+    func testExportPresetSiblingWavCollisionSafetyAndRollback() throws {
+        let wav = makeValidWav(dataBytes: 128, fillByte: 0x77)
+        let md5 = Transfer.md5Hex([UInt8](wav))
+        let doc = makePresetJSON(
+            name: "Cloud Cab Preset",
+            cabName: "My Custom IR",
+            cabSource: "cloud", cabMic: nil, cabPos: nil,
+            wavRef: (file: "irs/my-custom-ir.wav", md5: md5)
+        )
+        let imported = try store.importPayloads([
+            LibraryImportPayload(
+                name: "cloud.nano-preset.json",
+                bytes: Data((doc.pretty + "\n").utf8),
+                irRefs: [LibraryImportIRRef(relPath: "irs/my-custom-ir.wav", inlineBytes: wav)]
+            )
+        ])
+        let presetId = try XCTUnwrap(imported.results.first?.presetId)
+        XCTAssertTrue(imported.results.first?.hasLocalIr == true)
+
+        let exportDir = tempRoot.appendingPathComponent("exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+        // 1. Default export (includeIrWav defaults to false) writes NO irs/ file
+        let outDefault = exportDir.appendingPathComponent("default.nano-preset.json")
+        let defaultRes = try store.exportPreset(id: presetId, to: outDefault)
+        XCTAssertFalse(defaultRes.includedIrWav)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exportDir.appendingPathComponent("irs").path))
+
+        // 2. Collision safety: pre-existing DIFFERENT irs/my-custom-ir.wav must NOT be clobbered!
+        let exportIrs = exportDir.appendingPathComponent("irs", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportIrs, withIntermediateDirectories: true)
+        let preExistingOtherWav = makeValidWav(dataBytes: 128, fillByte: 0x99)
+        let baseWavURL = exportIrs.appendingPathComponent("my-custom-ir.wav")
+        try preExistingOtherWav.write(to: baseWavURL)
+
+        let outColliding = exportDir.appendingPathComponent("with-ir.nano-preset.json")
+        let collRes = try store.exportPreset(id: presetId, to: outColliding, includeIrWav: true)
+        XCTAssertTrue(collRes.includedIrWav)
+        let expectedSuffixFile = "irs/my-custom-ir-\(md5.prefix(8)).wav"
+        XCTAssertEqual(collRes.irWavFile, expectedSuffixFile)
+        // Original sibling WAV untouched!
+        XCTAssertEqual(try Data(contentsOf: baseWavURL), preExistingOtherWav)
+        // Collision-free suffix written with exact WAV bytes!
+        XCTAssertEqual(try Data(contentsOf: exportDir.appendingPathComponent(expectedSuffixFile)), wav)
+
+        // 3. Rollback on JSON write failure: newly created WAV is removed, pre-existing WAV is untouched!
+        let failDir = tempRoot.appendingPathComponent("exports-fail", isDirectory: true)
+        try FileManager.default.createDirectory(at: failDir, withIntermediateDirectories: true)
+        store.onBeforePresetExportWrite = { throw LibraryStoreError.ioError("simulated disk full") }
+        defer { store.onBeforePresetExportWrite = nil }
+
+        XCTAssertThrowsError(try store.exportPreset(
+            id: presetId,
+            to: failDir.appendingPathComponent("boom.nano-preset.json"),
+            includeIrWav: true
+        ))
+        // Newly written WAV must have been cleaned up on JSON export failure!
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failDir.appendingPathComponent("irs/my-custom-ir.wav").path))
+    }
+
+    // MARK: - 6. Backup Integrity Gate (malformed digest, manifestInvalid, in_progress null-digest — incl. Extract All!)
+
+    func testBackupIntegrityFailsClosedAcrossExtractExportAndExtractAll() throws {
+        let backupBytes = try makeBackupData(usedSlots: [(1, "Clean One"), (2, "Lead Two")])
+
+        // A. Valid verified backup succeeds across inspect, extractPreset, extractAll, exportBackup
+        let okCreated = try store.createBackup()
+        var finManifest = okCreated.manifest
+        finManifest.state = .complete
+        finManifest.inProgress = false
+        finManifest.incomplete = false
+        _ = try store.saveBackup(backupId: okCreated.backupId, backupData: backupBytes, manifest: finManifest)
+
+        let okInsp = try store.inspectBackup(backupId: okCreated.backupId)
+        XCTAssertTrue(okInsp.manifestValid)
+        XCTAssertTrue(okInsp.digestVerified)
+        let extOne = try store.extractBackupPreset(backupId: okCreated.backupId, presetNumber: 1)
+        XCTAssertEqual(extOne.entry.name, "Clean One")
+        let extAll = try store.extractBackupAll(backupId: okCreated.backupId, folder: "From Backup")
+        XCTAssertEqual(extAll.extractedCount, 2)
+        let expOut = tempRoot.appendingPathComponent("exported.nano-backup.json")
+        let expRes = try store.exportBackup(backupId: okCreated.backupId, to: expOut)
+        XCTAssertGreaterThan(expRes.bytes, 0)
+
+        // B. in_progress backup with NULL digest (backup.nano-backup.json written, manifest has backupSha256: null)
+        let inProgCreated = try store.createBackup(startedAt: Date().addingTimeInterval(2))
+        let inProgDir = tempRoot.appendingPathComponent(inProgCreated.relDir)
+        try backupBytes.write(to: inProgDir.appendingPathComponent(LibraryStore.backupFileName))
+        // manifest.json created by createBackup has state: "in_progress", inProgress: true, backupSha256: null!
+        let inProgInsp = try store.inspectBackup(backupId: inProgCreated.backupId)
+        XCTAssertTrue(inProgInsp.manifestValid)
+        XCTAssertFalse(inProgInsp.digestVerified, "in_progress null-digest backup MUST NOT report digestVerified")
+        XCTAssertThrowsError(try store.extractBackupPreset(backupId: inProgCreated.backupId, presetNumber: 1))
+        XCTAssertThrowsError(try store.extractBackupAll(backupId: inProgCreated.backupId))
+        XCTAssertThrowsError(try store.exportBackup(backupId: inProgCreated.backupId, to: tempRoot.appendingPathComponent("fail-inprog.json")))
+
+        // C. Malformed backupSha256 in manifest.json -> manifestValid == false, digestVerified == false, ALL fail closed!
+        let badShaCreated = try store.createBackup(startedAt: Date().addingTimeInterval(4))
+        let badShaDir = tempRoot.appendingPathComponent(badShaCreated.relDir)
+        try backupBytes.write(to: badShaDir.appendingPathComponent(LibraryStore.backupFileName))
+        let badShaManifest = """
+        {
+          "schemaVersion": 1,
+          "backupId": "\(badShaCreated.backupId)",
+          "state": "complete",
+          "inProgress": false,
+          "backupSha256": "not-a-valid-64-hex-sha256"
+        }
+        """
+        try Data(badShaManifest.utf8).write(to: badShaDir.appendingPathComponent(LibraryStore.manifestFileName))
+
+        let badShaInsp = try store.inspectBackup(backupId: badShaCreated.backupId)
+        XCTAssertFalse(badShaInsp.manifestValid)
+        XCTAssertFalse(badShaInsp.digestVerified)
+        XCTAssertThrowsError(try store.extractBackupPreset(backupId: badShaCreated.backupId, presetNumber: 1))
+        XCTAssertThrowsError(try store.extractBackupAll(backupId: badShaCreated.backupId))
+        XCTAssertThrowsError(try store.exportBackup(backupId: badShaCreated.backupId, to: tempRoot.appendingPathComponent("fail-badsha.json")))
+
+        // D. Missing manifest.json -> manifestValid == false, ALL fail closed!
+        let missingManCreated = try store.createBackup(startedAt: Date().addingTimeInterval(6))
+        let missingManDir = tempRoot.appendingPathComponent(missingManCreated.relDir)
+        try backupBytes.write(to: missingManDir.appendingPathComponent(LibraryStore.backupFileName))
+        try FileManager.default.removeItem(at: missingManDir.appendingPathComponent(LibraryStore.manifestFileName))
+
+        let missingInsp = try store.inspectBackup(backupId: missingManCreated.backupId)
+        XCTAssertFalse(missingInsp.manifestValid)
+        XCTAssertFalse(missingInsp.digestVerified)
+        XCTAssertThrowsError(try store.extractBackupPreset(backupId: missingManCreated.backupId, presetNumber: 1))
+        XCTAssertThrowsError(try store.extractBackupAll(backupId: missingManCreated.backupId))
+        XCTAssertThrowsError(try store.exportBackup(backupId: missingManCreated.backupId, to: tempRoot.appendingPathComponent("fail-missing.json")))
+    }
+
+    // MARK: - 7. Capture-File Guard (Case-Insensitive & Symlink-Safe)
+
+    func testCaptureFileRejectionCaseInsensitiveAndSymlinkSafe() throws {
+        let dropDir = tempRoot.appendingPathComponent("drop-captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: dropDir, withIntermediateDirectories: true)
+
+        let cnsFile = dropDir.appendingPathComponent("my-amp.CNS")
+        let namFile = dropDir.appendingPathComponent("profile.nam")
+        let binFile = dropDir.appendingPathComponent("weights.BIN")
+        try Data([0xDE, 0xAD, 0xBE, 0xEF]).write(to: cnsFile)
+        try Data([0x01, 0x02, 0x03, 0x04]).write(to: namFile)
+        try Data([0x05, 0x06, 0x07, 0x08]).write(to: binFile)
+
+        // Symlink with innocent `.json` name pointing to `.CNS` capture file!
+        let sneakyLink = dropDir.appendingPathComponent("innocent.nano-preset.json")
+        try FileManager.default.createSymbolicLink(at: sneakyLink, withDestinationURL: cnsFile)
+
+        let batch = try store.importFromDiskURLs([cnsFile, namFile, binFile, sneakyLink])
+        XCTAssertEqual(batch.importedCount, 0)
+        XCTAssertEqual(batch.rejectedCount, 4)
+        for item in batch.results {
+            XCTAssertEqual(item.status, .rejected)
+            XCTAssertEqual(item.code, "capture.forbidden", "Expected capture.forbidden for \(item.name)")
+            XCTAssertEqual(item.error, LibraryCore.captureRejectMessage)
+        }
+    }
+}

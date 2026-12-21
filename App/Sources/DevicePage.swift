@@ -231,7 +231,7 @@ private struct Chips: View {
 }
 
 /// Left-to-right wrapping layout.
-private struct FlowLayout: Layout {
+struct FlowLayout: Layout {
     var spacing: CGFloat = 6
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width ?? 280
