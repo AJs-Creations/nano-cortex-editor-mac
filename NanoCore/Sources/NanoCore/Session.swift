@@ -614,6 +614,16 @@ public actor Session {
         if let i = queue.firstIndex(where: { $0.key == key }) { queue[i].key = nil }
     }
 
+    private static func isProvenUnsentWriteError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        switch error as? TransportError {
+        case .notSent, .presetChanged, .notConnected:
+            return true
+        case .cancelledAfterSubmission, .timeout, .refused, .otherAnswer, .none:
+            return false
+        }
+    }
+
     private func pump() async {
         while !queue.isEmpty {
             let job = queue.removeFirst()
@@ -698,12 +708,12 @@ public actor Session {
                         submittedCancelledWaiters.insert(r)
                     }
                     if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
-                    if let write, missing[write] ?? 0 > earlier {
-                        if case TransportError.cancelledAfterSubmission = error {
-                            // Submitted to CoreBluetooth before cancellation: pedal may still answer!
-                        } else {
-                            missing[write] = earlier > 0 ? earlier : nil
-                        }
+                    if let write, missing[write] ?? 0 > earlier, Self.isProvenUnsentWriteError(error) {
+                        // Delta Fix 1: ONLY roll back `missing[write]` when the write is PROVEN unsent
+                        // (pre-submission cancel, notSent, presetChanged, or pre-submission notConnected).
+                        // Post-submission errors (including generic CoreBluetooth didWriteValueFor errors)
+                        // MUST leave `missing[write]` incremented so a late reply cannot confirm a retry!
+                        missing[write] = earlier > 0 ? earlier : nil
                     }
                 }
             }

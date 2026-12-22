@@ -176,7 +176,19 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     private func handleWriteCallback(error: Error?) {
         guard !writeWaiters.isEmpty else { return }
         let pending = writeWaiters.removeFirst()
-        if let error { pending.finish(.failure(error)) } else { pending.finish(.success(())) }
+        if let error {
+            // Delta Fix 1: A `didWriteValueFor` callback error arrived AFTER `writeValue` submission.
+            // CoreBluetooth delivers `CBError`/`CBATTError` (`NSError`), which `Session.isProvenUnsentWriteError`
+            // treats as possibly-sent (leaving `missing[write]` intact). Translate `CancellationError` to
+            // `cancelledAfterSubmission` so it can never masquerade as pre-submission cancellation.
+            if error is CancellationError {
+                pending.finish(.failure(TransportError.cancelledAfterSubmission))
+            } else {
+                pending.finish(.failure(error))
+            }
+        } else {
+            pending.finish(.success(()))
+        }
     }
 
     func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }

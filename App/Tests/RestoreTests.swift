@@ -1577,6 +1577,202 @@ final class RestoreTests: XCTestCase {
             XCTAssertTrue(rig.store.dirty, "Ambiguous save MUST NOT clear store.dirty when an external hardware edit occurred!")
         }
     }
+
+    // MARK: - 27. Astra Delta Fix 1: Post-Submission Generic Write Error Keeps `missing[write]` So Late Reply Cannot Confirm Retry
+
+    func testDelta_1_PostSubmissionWriteErrorKeepsMissingWriteCountSoLateReplyCannotConfirmRetry() async throws {
+        let bleQueue = DispatchQueue(label: "test.delta.1.missing-write")
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _meta = 0
+            private var _saves = 0
+            func incMeta() { lock.withLock { _meta += 1 } }
+            func incSave() { lock.withLock { _saves += 1 } }
+            var meta: Int { lock.withLock { _meta } }
+            var saves: Int { lock.withLock { _saves } }
+        }
+        final class TransportBox: @unchecked Sendable { var transport: BluetoothTransport? }
+        let counter = Counter()
+        let box = TransportBox()
+        let transport = BluetoothTransport(testQueue: bleQueue) { data in
+            let t = Frame.type(of: Array(data))
+            if t == 1 {
+                counter.incMeta()
+                bleQueue.async { box.transport?.deliverTestWriteAck() }
+            } else if t == 3 {
+                counter.incSave()
+            }
+        }
+        box.transport = transport
+        let session = Session(transport: transport)
+        let connectTask = Task { _ = try? await session.connect() }
+        defer { connectTask.cancel() }
+
+        let deadline1 = Date().addingTimeInterval(2)
+        while Date() < deadline1 {
+            if await session.connected, counter.meta >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let isConn = await session.connected
+        XCTAssertTrue(isConn)
+
+        // Save #1 (preset index 40) is submitted to CoreBluetooth, then fails AFTER submission with a generic CBATTError!
+        let save1 = Task { try await session.save(index: 40, name: "Try One") }
+        let deadline2 = Date().addingTimeInterval(2)
+        while counter.saves < 1 && Date() < deadline2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(counter.saves, 1, "Save #1 must have been submitted to transport")
+        transport.deliverTestWriteAck(error: NSError(domain: "CBATTErrorDomain", code: 14, userInfo: nil))
+        do {
+            _ = try await save1.value
+            XCTFail("Save #1 failed post-submission and must throw")
+        } catch {
+            // Expected failure!
+        }
+
+        // Save #2 (same preset index 40) succeeds its write, then receives ONLY ONE type-4 reply (which could be Save #1's late reply!).
+        // Because Save #1 failed AFTER submission, `missing[write]` MUST NOT have been rolled back — so a single reply MUST throw `otherAnswer`!
+        let save2 = Task { try await session.save(index: 40, name: "Try Two") }
+        let deadline3 = Date().addingTimeInterval(2)
+        while counter.saves < 2 && Date() < deadline3 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(counter.saves, 2, "Save #2 must have been submitted to transport")
+        transport.deliverTestWriteAck(error: nil)
+        try await Task.sleep(for: .milliseconds(20))
+        let singleReplyBody = ProtoWriter().int(1, 6).int(3, 40).int(4, 1).build()
+        for chunk in Frame.chunks(body: singleReplyBody, type: 4, pad: false) {
+            transport.deliverTestNotification(chunk)
+        }
+
+        do {
+            let confirmed = try await save2.value
+            XCTFail("Single late reply after post-submission write error MUST NOT confirm retry! Got confirmed=\(confirmed)")
+        } catch TransportError.otherAnswer {
+            // Expected: `missing[write]` stayed incremented so 1 reply was held back and timed out as `otherAnswer`!
+        } catch {
+            XCTFail("Expected TransportError.otherAnswer, got \(error)")
+        }
+        await session.disconnect()
+    }
+
+    // MARK: - 28. Astra Delta Fix 2: Standalone `type-115(true)` During Held Save Cancels Save, Advances Sequence & Preserves Dirty
+
+    func testDelta_2_StandaloneType115DirtyDuringHeldSaveCancelsSaveAdvancesSequenceAndPreservesDirty() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Standalone 115 Slot", gainRaw: 96),
+            ])
+            rig.gate.forget()
+            rig.gate.hold(3)
+            let sentBeforeSave = await rig.sent()
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+
+            try await rig.until("Save type-3 reached gate") { rig.gate.arrived(3) >= 1 }
+            XCTAssertFalse(rig.store.restore.applyingPreset, "`applyingPreset` MUST be false during Save!")
+            let seqBefore = rig.store.live.edits.sequence
+
+            // Inject a STANDALONE `type 115 (dirty = true)` with ZERO live control report!
+            await rig.pedal.notify(type: 115, body: ProtoWriter().int(1, 1).int(3, 1).build())
+            try await rig.until("standalone type-115 latched external dirty edit") { rig.store.restore.flags.isExternalDirtyEdit }
+            // ZERO grace sleep: synchronous gate close must have already cancelled held Save type-3!
+            rig.gate.open(3)
+
+            let res = await task.value
+            XCTAssertGreaterThan(rig.store.live.edits.sequence, seqBefore, "Standalone type-115(true) must advance live.edits.sequence!")
+            let delivered = await rig.types(since: sentBeforeSave)
+            XCTAssertFalse(delivered.contains(3), "Held type-3 Save MUST be cancelled BEFORE delivery on standalone type-115(true)! Got: \(delivered)")
+            XCTAssertNotEqual(res.phase, .done)
+            XCTAssertEqual(res.pauseState, "dirty")
+            XCTAssertEqual(rig.store.restore.activeJournal?.pendingSlots, [1])
+            XCTAssertTrue(rig.store.dirty, "Editor store.dirty MUST remain true after standalone type-115(true)!")
+        }
+    }
+
+    // MARK: - 29. Astra Delta Fix 3: `drainSessionEvents(for:)` Explicitly Fails Closed on Disconnect or Timeout
+
+    func testDelta_3_DrainSessionEventsReturnsFalseOnDisconnectOrTimeout() async throws {
+        try await StoreRig.with { rig in
+            let session = try XCTUnwrap(rig.store.session)
+            let okLive = await rig.store.drainSessionEvents(for: session, timeout: .milliseconds(500))
+            XCTAssertTrue(okLive, "Live connected session event fence must succeed!")
+
+            // Mismatched/stale session must fail closed (false) immediately!
+            let staleSession = Session(transport: rig.pedal)
+            let okStale = await rig.store.drainSessionEvents(for: staleSession, timeout: .milliseconds(50))
+            XCTAssertFalse(okStale, "Event fence on mismatched/stale session must return false!")
+
+            // Disconnected session must fail closed (false)!
+            await rig.store.disconnect()
+            let okDisc = await rig.store.drainSessionEvents(for: session, timeout: .milliseconds(50))
+            XCTAssertFalse(okDisc, "Event fence after disconnect must return false!")
+        }
+    }
+
+    // MARK: - 30. Astra Delta Fix 4: `applyingPreset` Cleared Immediately After Apply & On Skipped Save / Early Return
+
+    func testDelta_4_ApplyingPresetClearedImmediatelyOnSkippedSaveWhileRestoreStillRunning() async throws {
+        // Part A: `applyingPreset` is ALREADY `false` while restore is still running immediately after `applyPresetPlanOnMain`
+        // (verified inside `testHookBeforeSave`, AND remains `false` if `savePresetSlotOnMain` returns early on disconnect).
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Early Return Save", gainRaw: 98),
+            ])
+            var hookRan = false
+            var runningAtHook = false
+            var applyingAtHook = true
+            rig.store.restore.testHookBeforeSave = {
+                hookRan = true
+                runningAtHook = rig.store.restore.running
+                applyingAtHook = rig.store.restore.applyingPreset
+                await rig.store.disconnect()
+            }
+            defer { rig.store.restore.testHookBeforeSave = nil }
+
+            let res = await rig.store.runMutedRestore(
+                validatedBackup: validated,
+                options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+            )
+            XCTAssertTrue(hookRan, "testHookBeforeSave must have run right after applyPresetPlanOnMain")
+            XCTAssertTrue(runningAtHook, "Restore must still be running right after applyPresetPlanOnMain!")
+            XCTAssertFalse(applyingAtHook, "`applyingPreset` MUST be cleared immediately when applyPresetPlanOnMain exits!")
+            XCTAssertNotEqual(res.phase, .done)
+            XCTAssertFalse(rig.store.restore.applyingPreset)
+        }
+
+        // Part B: When an apply step fails and Save (type 3) is skipped, `applyingPreset` is cleared immediately (not left true).
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Skipped Save Slot", gainRaw: 98),
+            ])
+            rig.gate.forget()
+            rig.gate.fail(26, 1)
+            let sentBefore = await rig.sent()
+            let res = await rig.store.runMutedRestore(
+                validatedBackup: validated,
+                options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+            )
+            let delivered = await rig.types(since: sentBefore)
+            XCTAssertFalse(delivered.contains(3), "Save (type 3) must be skipped when apply failed on slot 1!")
+            XCTAssertEqual(res.counts.failed, 1)
+            XCTAssertFalse(rig.store.restore.applyingPreset)
+            XCTAssertTrue(rig.store.dirty)
+        }
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

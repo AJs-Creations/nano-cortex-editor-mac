@@ -63,6 +63,10 @@ extension PedalStore {
                 return
             }
             if !restore.applyingPreset && d {
+                // Delta Fix 2: Standalone `type-115(true)` outside `applyPresetPlanOnMain` MUST advance
+                // `live.edits.sequence` AND latch `isExternalDirtyEdit` so held Save cancels immediately
+                // and Save can NEVER clear `dirty`!
+                live.edits.changedOnPedal()
                 restore.flags.markExternalDirtyEdit()
                 dirty = true
                 return

@@ -3043,8 +3043,11 @@ public enum RestoreRunner {
                     if let why = await canKeepGoing() { pauseState = why; break }
                     if !applyRes.ok {
                         if applyRes.aborted == "disconnected" { pauseState = "disconnected"; break }
-                        if applyRes.aborted == "mute-lost" || applyRes.aborted == "cancelled" || applyRes.aborted == "preset-switched" {
-                            pauseState = applyRes.aborted == "mute-lost" ? "mute_lost" : (applyRes.aborted == "preset-switched" ? "preset_changed_on_device" : "cancelled")
+                        if applyRes.aborted == "mute-lost" || applyRes.aborted == "cancelled" || applyRes.aborted == "preset-switched" || applyRes.aborted == "dirty" || applyRes.aborted == "event-fence-timeout" {
+                            pauseState = applyRes.aborted == "mute-lost" ? "mute_lost"
+                                : (applyRes.aborted == "preset-switched" ? "preset_changed_on_device"
+                                : (applyRes.aborted == "dirty" ? "dirty"
+                                : (applyRes.aborted == "event-fence-timeout" ? "event_fence_timeout" : "cancelled")))
                             pauseReason = applyRes.error ?? "Apply stopped."
                             break
                         }
