@@ -183,6 +183,11 @@ struct PresetLoads: Equatable {
         expected = nil
         return true
     }
+    /// Aborts an in-flight load without clearing the current dirty state or triggering a background `refreshState()`.
+    mutating func cancelPreservingCurrent(_ id: Int) {
+        guard loading, load == id else { return }
+        loading = false; expected = nil; asked = nil
+    }
     /// Disconnected.
     mutating func reset() { scope += 1; load += 1; loading = false; expected = nil; asked = nil; current = nil }
 }

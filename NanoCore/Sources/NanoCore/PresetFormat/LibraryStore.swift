@@ -40,6 +40,9 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
     case invalidPreset([PresetFormatFinding])
     case invalidBackup([PresetFormatFinding])
     case invalidManifest(String)
+    case invalidRestoreJournal(String)
+    case restoreJournalConflict(String)
+    case restoreJournalIdentityMismatch(String)
     case backupFinalized(String)
     case backupNotFound(String)
     case unresolvedRecoveryMarker(String)
@@ -78,6 +81,12 @@ public enum LibraryStoreError: Error, Equatable, Sendable, LocalizedError {
             return errors.first?.message ?? "Backup validation failed."
         case .invalidManifest(let reason):
             return "Invalid backup manifest: \(reason)"
+        case .invalidRestoreJournal(let reason):
+            return "Invalid restore journal: \(reason)"
+        case .restoreJournalConflict(let reason):
+            return reason
+        case .restoreJournalIdentityMismatch(let reason):
+            return reason
         case .backupFinalized(let id):
             return "Backup folder “\(id)” is already finalized and cannot be overwritten."
         case .backupNotFound(let id):
@@ -504,6 +513,63 @@ public struct LibraryBackupRecord: Equatable, Sendable {
     public let warnings: [PresetFormatFinding]
 }
 
+public struct LibraryRestoreJournalLookup: Equatable, Sendable {
+    public let journal: RestoreJournal?
+    public let count: Int
+    public let journalInvalid: Bool
+    public let invalidBackupId: String?
+    public let error: String?
+
+    public init(
+        journal: RestoreJournal? = nil,
+        count: Int = 0,
+        journalInvalid: Bool = false,
+        invalidBackupId: String? = nil,
+        error: String? = nil
+    ) {
+        self.journal = journal
+        self.count = count
+        self.journalInvalid = journalInvalid
+        self.invalidBackupId = invalidBackupId
+        self.error = error
+    }
+}
+
+public struct LibraryRestoreJournalVerifyResult: Equatable, Sendable {
+    public let ok: Bool
+    public let mismatch: Bool
+    public let notFound: Bool
+    public let unknownMute: Bool
+    public let journal: RestoreJournal?
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        mismatch: Bool = false,
+        notFound: Bool = false,
+        unknownMute: Bool = false,
+        journal: RestoreJournal? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.mismatch = mismatch
+        self.notFound = notFound
+        self.unknownMute = unknownMute
+        self.journal = journal
+        self.error = error
+    }
+}
+
+public struct LibraryVerifiedLocalIR: Equatable, Sendable {
+    public let info: RestoreLocalIRInfo
+    public let wavBytes: Data
+
+    public init(info: RestoreLocalIRInfo, wavBytes: Data) {
+        self.info = info
+        self.wavBytes = wavBytes
+    }
+}
+
 // MARK: - LibraryStore
 
 public final class LibraryStore: @unchecked Sendable {
@@ -519,6 +585,7 @@ public final class LibraryStore: @unchecked Sendable {
     public static let backupFileName = "backup.nano-backup.json"
     public static let manifestFileName = "manifest.json"
     public static let interruptedBackupFileName = "interrupted-backup.json"
+    public static let restoreJournalFileName = "restore-journal.json"
 
     public static let maxPresetBytes = NanoPresetChecker.maxBytesPreset // 256 KB
     public static let maxBackupBytes = NanoPresetChecker.maxBytesBackup // 4 MB
@@ -573,6 +640,10 @@ public final class LibraryStore: @unchecked Sendable {
     var onBeforeExportWavPublish: (@Sendable () throws -> Void)? = nil
     /// Test hook invoked immediately before committing `index.json` during `trashPreset` (after moving file to `.trash/`).
     var onBeforeTrashIndexWrite: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately before writing `restore-journal.json`.
+    public var onBeforeRestoreJournalWrite: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately before unlinking `restore-journal.json`.
+    public var onBeforeRestoreJournalClear: (@Sendable () throws -> Void)? = nil
 
     /// Default shared library folder:
     /// - macOS: `~/Documents/Nano Cortex Library/` (shared with Electron)
@@ -1573,6 +1644,431 @@ public final class LibraryStore: @unchecked Sendable {
                 try writeAtomicRegularFile(dirFD: dirFD, name: Self.manifestFileName, prefix: "manifest", data: encoded)
             }
         }
+    }
+
+    // MARK: - Phase D: Restore Journal, Verified Local IR WAV, and Report Export
+
+    private struct RestoreJournalScanResult {
+        var journals: [RestoreJournal]
+        var invalid: [(backupId: String, error: String)]
+    }
+
+    private func scanRestoreJournalsLocked(backupsFD: Int32) throws -> RestoreJournalScanResult {
+        let names = try listDirectoryEntryNames(dirFD: backupsFD).sorted(by: >)
+        var journals: [RestoreJournal] = []
+        var invalid: [(backupId: String, error: String)] = []
+
+        for name in names {
+            guard BackupManifestValidator.isValidBackupID(name) else { continue }
+            var dst = stat()
+            guard fstatat(backupsFD, name, &dst, AT_SYMLINK_NOFOLLOW) == 0,
+                  (dst.st_mode & S_IFMT) == S_IFDIR else { continue }
+            let dirFD = openat(backupsFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard dirFD >= 0 else { continue }
+            defer { close(dirFD) }
+
+            let relPath = "\(Self.backupsDirectoryName)/\(name)/\(Self.restoreJournalFileName)"
+            var jst = stat()
+            if fstatat(dirFD, Self.restoreJournalFileName, &jst, AT_SYMLINK_NOFOLLOW) != 0 {
+                let e = errno
+                if e == ENOENT { continue }
+                invalid.append((name, "Could not inspect restore-journal.json: \(Self.errnoMessage(e))"))
+                continue
+            }
+            // Refuse symlink or non-regular restore-journal.json immediately!
+            try Self.ensureRegularStat(jst, displayPath: relPath)
+
+            let bytes: Data
+            do {
+                (bytes, _) = try readConfinedRegularFile(
+                    dirFD: dirFD,
+                    name: Self.restoreJournalFileName,
+                    maxBytes: Self.maxManifestBytes,
+                    displayPath: relPath
+                )
+            } catch {
+                invalid.append((name, "Could not read restore-journal.json: \(error.localizedDescription)"))
+                continue
+            }
+
+            switch RestoreJournalValidator.parseStrict(from: bytes, expectedBackupId: name) {
+            case .success(let j):
+                journals.append(j)
+            case .failure(let err):
+                invalid.append((name, err.message))
+            }
+        }
+
+        journals.sort { a, b in
+            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            return a.backupId > b.backupId
+        }
+        return RestoreJournalScanResult(journals: journals, invalid: invalid)
+    }
+
+    /// Reads an active restore journal (either for a specific `backupId` or scanning all `backups/*/restore-journal.json`).
+    /// Strictly refuses symlinks, validates schema & strict booleans, and reports corrupt journals cleanly.
+    public func getRestoreJournal(backupId: String? = nil) throws -> LibraryRestoreJournalLookup {
+        if let backupId, !BackupManifestValidator.isValidBackupID(backupId) {
+            throw LibraryStoreError.invalidBackupID(backupId)
+        }
+        return try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                if let backupId {
+                    let dirFD = try openExistingSubdirectoryFD(
+                        parentFD: backupsFD,
+                        name: backupId,
+                        displayPath: "\(Self.backupsDirectoryName)/\(backupId)"
+                    )
+                    defer { close(dirFD) }
+
+                    let relPath = "\(Self.backupsDirectoryName)/\(backupId)/\(Self.restoreJournalFileName)"
+                    var jst = stat()
+                    if fstatat(dirFD, Self.restoreJournalFileName, &jst, AT_SYMLINK_NOFOLLOW) != 0 {
+                        let e = errno
+                        if e == ENOENT { return LibraryRestoreJournalLookup() }
+                        throw LibraryStoreError.ioError("Could not inspect restore-journal.json: \(Self.errnoMessage(e))")
+                    }
+                    try Self.ensureRegularStat(jst, displayPath: relPath)
+                    let (bytes, _) = try readConfinedRegularFile(
+                        dirFD: dirFD,
+                        name: Self.restoreJournalFileName,
+                        maxBytes: Self.maxManifestBytes,
+                        displayPath: relPath
+                    )
+                    switch RestoreJournalValidator.parseStrict(from: bytes, expectedBackupId: backupId) {
+                    case .success(let j):
+                        return LibraryRestoreJournalLookup(journal: j, count: 1)
+                    case .failure(let err):
+                        return LibraryRestoreJournalLookup(journal: nil, count: 0, journalInvalid: true, invalidBackupId: backupId, error: err.message)
+                    }
+                }
+
+                let scanned = try scanRestoreJournalsLocked(backupsFD: backupsFD)
+                if let first = scanned.journals.first {
+                    return LibraryRestoreJournalLookup(journal: first, count: scanned.journals.count)
+                }
+                if let bad = scanned.invalid.first {
+                    return LibraryRestoreJournalLookup(journal: nil, count: 0, journalInvalid: true, invalidBackupId: bad.backupId, error: bad.error)
+                }
+                return LibraryRestoreJournalLookup()
+            }
+        }
+    }
+
+    /// Persists `backups/<backupId>/restore-journal.json` atomically under persistent `.index.lock`.
+    /// - When `create == true`, refuses if ANY other active or corrupt restore journal exists on disk.
+    /// - When `create == false`, requires an existing valid journal with matching `(backupId, runToken)`.
+    /// - Validates strict schema, strict booleans, `pendingSlots ⊆ targetSlots ⊆ 1...64`, and privacy/capture guards.
+    @discardableResult
+    public func writeRestoreJournal(
+        backupId: String,
+        runToken: String,
+        journal: RestoreJournal,
+        create: Bool
+    ) throws -> RestoreJournal {
+        guard BackupManifestValidator.isValidBackupID(backupId) else {
+            throw LibraryStoreError.invalidBackupID(backupId)
+        }
+        guard RestoreJournalValidator.isValidRunToken(runToken) else {
+            throw LibraryStoreError.invalidRestoreJournal("runToken is not a valid restore run identifier.")
+        }
+        var normalized = journal
+        normalized.backupId = backupId
+        normalized.runToken = runToken
+        if let err = RestoreJournalValidator.validate(normalized, expectedBackupId: backupId) {
+            throw LibraryStoreError.invalidRestoreJournal(err)
+        }
+
+        let encoded: Data
+        do {
+            encoded = try RestoreJournalValidator.encodeStrict(normalized)
+        } catch {
+            throw LibraryStoreError.invalidRestoreJournal(error.localizedDescription)
+        }
+        try validateEncodedMetadataSafety(encoded)
+
+        return try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                let dirFD = try openExistingSubdirectoryFD(
+                    parentFD: backupsFD,
+                    name: backupId,
+                    displayPath: "\(Self.backupsDirectoryName)/\(backupId)"
+                )
+                defer { close(dirFD) }
+
+                let relPath = "\(Self.backupsDirectoryName)/\(backupId)/\(Self.restoreJournalFileName)"
+
+                if create {
+                    let scanned = try scanRestoreJournalsLocked(backupsFD: backupsFD)
+                    if let other = scanned.journals.first(where: { $0.backupId != backupId || $0.runToken != runToken }) {
+                        throw LibraryStoreError.restoreJournalConflict(
+                            "Another restore session (\(other.backupId)) is already paused or in progress. Resume or stop it first."
+                        )
+                    }
+                    if let bad = scanned.invalid.first {
+                        throw LibraryStoreError.restoreJournalConflict(
+                            "A corrupt restore journal exists (\(bad.backupId)). Clear or inspect it before starting a new restore."
+                        )
+                    }
+                    // Also refuse overwriting a symlink at the target path even if scan skipped it.
+                    var jst = stat()
+                    if fstatat(dirFD, Self.restoreJournalFileName, &jst, AT_SYMLINK_NOFOLLOW) == 0 {
+                        try Self.ensureRegularStat(jst, displayPath: relPath)
+                    } else if errno != ENOENT {
+                        throw LibraryStoreError.ioError("Failed to inspect restore-journal.json: \(Self.errnoMessage(errno))")
+                    }
+                } else {
+                    var jst = stat()
+                    if fstatat(dirFD, Self.restoreJournalFileName, &jst, AT_SYMLINK_NOFOLLOW) != 0 {
+                        let e = errno
+                        if e == ENOENT {
+                            throw LibraryStoreError.restoreJournalIdentityMismatch("Existing restore journal not found for update.")
+                        }
+                        throw LibraryStoreError.ioError("Failed to inspect restore-journal.json: \(Self.errnoMessage(errno))")
+                    }
+                    try Self.ensureRegularStat(jst, displayPath: relPath)
+                    let (prevBytes, _) = try readConfinedRegularFile(
+                        dirFD: dirFD,
+                        name: Self.restoreJournalFileName,
+                        maxBytes: Self.maxManifestBytes,
+                        displayPath: relPath
+                    )
+                    switch RestoreJournalValidator.parseStrict(from: prevBytes, expectedBackupId: backupId) {
+                    case .failure:
+                        throw LibraryStoreError.restoreJournalIdentityMismatch("Existing restore journal is corrupt; refusing to overwrite.")
+                    case .success(let prev):
+                        guard prev.runToken == runToken else {
+                            throw LibraryStoreError.restoreJournalIdentityMismatch(
+                                "Refused: restore journal identity (runToken) does not match; refusing to overwrite a newer journal."
+                            )
+                        }
+                    }
+                }
+
+                if let hook = onBeforeRestoreJournalWrite { try hook() }
+                try writeAtomicRegularFile(
+                    dirFD: dirFD,
+                    name: Self.restoreJournalFileName,
+                    prefix: "restore-journal",
+                    data: encoded
+                )
+                return normalized
+            }
+        }
+    }
+
+    /// Re-validates active restore journal identity `(backupId, runToken)` AND known boolean `originalMuteOutput`
+    /// inside persistent `.index.lock` BEFORE every Mute OFF attempt/retry during "Restore Mute & Stop"!
+    public func verifyRestoreJournal(
+        backupId: String,
+        runToken: String
+    ) throws -> LibraryRestoreJournalVerifyResult {
+        guard BackupManifestValidator.isValidBackupID(backupId) else {
+            return LibraryRestoreJournalVerifyResult(ok: false, mismatch: true, error: "backupId is not a valid backup folder id.")
+        }
+        guard RestoreJournalValidator.isValidRunToken(runToken) else {
+            return LibraryRestoreJournalVerifyResult(ok: false, mismatch: true, error: "runToken is required to verify a restore journal.")
+        }
+        return try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                let scanned = try scanRestoreJournalsLocked(backupsFD: backupsFD)
+                guard let active = scanned.journals.first else {
+                    return LibraryRestoreJournalVerifyResult(
+                        ok: false,
+                        mismatch: true,
+                        notFound: true,
+                        error: "No active restore journal exists on disk; no Mute write was sent."
+                    )
+                }
+                guard active.backupId == backupId && active.runToken == runToken else {
+                    return LibraryRestoreJournalVerifyResult(
+                        ok: false,
+                        mismatch: true,
+                        journal: active,
+                        error: "Refused: a newer or different restore journal is active on disk; no Mute write was sent."
+                    )
+                }
+                guard active.originalMuteOutput != nil else {
+                    return LibraryRestoreJournalVerifyResult(
+                        ok: false,
+                        unknownMute: true,
+                        journal: active,
+                        error: "Refused: original Mute Guitar Output state in the restore journal is unknown; no Mute write was sent."
+                    )
+                }
+                return LibraryRestoreJournalVerifyResult(ok: true, journal: active)
+            }
+        }
+    }
+
+    /// Identity-checked removal of `backups/<backupId>/restore-journal.json` inside persistent `.index.lock`.
+    /// Refuses clearing if `(backupId, runToken)` does not match or if the file is a symlink/corrupt.
+    @discardableResult
+    public func clearRestoreJournal(backupId: String, runToken: String) throws -> Bool {
+        guard BackupManifestValidator.isValidBackupID(backupId) else {
+            throw LibraryStoreError.invalidBackupID(backupId)
+        }
+        guard RestoreJournalValidator.isValidRunToken(runToken) else {
+            throw LibraryStoreError.invalidRestoreJournal("runToken is required to clear a restore journal.")
+        }
+        return try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                let backupsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.backupsDirectoryName)
+                defer { close(backupsFD) }
+
+                let dirFD = try openExistingSubdirectoryFD(
+                    parentFD: backupsFD,
+                    name: backupId,
+                    displayPath: "\(Self.backupsDirectoryName)/\(backupId)"
+                )
+                defer { close(dirFD) }
+
+                let relPath = "\(Self.backupsDirectoryName)/\(backupId)/\(Self.restoreJournalFileName)"
+                var jst = stat()
+                if fstatat(dirFD, Self.restoreJournalFileName, &jst, AT_SYMLINK_NOFOLLOW) != 0 {
+                    let e = errno
+                    if e == ENOENT { return false }
+                    throw LibraryStoreError.ioError("Failed to inspect restore-journal.json: \(Self.errnoMessage(e))")
+                }
+                try Self.ensureRegularStat(jst, displayPath: relPath)
+                let (bytes, _) = try readConfinedRegularFile(
+                    dirFD: dirFD,
+                    name: Self.restoreJournalFileName,
+                    maxBytes: Self.maxManifestBytes,
+                    displayPath: relPath
+                )
+                switch RestoreJournalValidator.parseStrict(from: bytes, expectedBackupId: backupId) {
+                case .failure:
+                    throw LibraryStoreError.restoreJournalIdentityMismatch("Restore journal is corrupt; refusing identity-mismatched clear.")
+                case .success(let parsed):
+                    guard parsed.backupId == backupId && parsed.runToken == runToken else {
+                        throw LibraryStoreError.restoreJournalIdentityMismatch(
+                            "Refused: restore journal identity (backupId/runToken) does not match; preserving newer restore journal."
+                        )
+                    }
+                }
+                if let hook = onBeforeRestoreJournalClear { try hook() }
+                try unlinkConfinedRegularFileIfPresent(
+                    dirFD: dirFD,
+                    name: Self.restoreJournalFileName,
+                    displayPath: relPath
+                )
+                return true
+            }
+        }
+    }
+
+    /// Looks up and validates a cached local IR WAV inside `irs/<md5>.wav` under `.index.lock`.
+    /// Requires regular file (no symlink), size <= 1 MB (`IRTransfer.maxBytes`), exact MD5 match,
+    /// AND full RIFF/WAVE chunk validation via `WAVCheck.check`.
+    public func readVerifiedLocalIR(md5: String? = nil, name: String? = nil) throws -> LibraryVerifiedLocalIR? {
+        try withLock {
+            try ensureLayoutLocked()
+            let rootFD = try openRootDirectoryFD()
+            defer { close(rootFD) }
+            return try withFileLock(rootFD: rootFD) {
+                var targetMd5 = RestorePlan.normalizeMD5(md5)
+                let suggestedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if targetMd5 == nil, let suggestedName, !suggestedName.isEmpty {
+                    let index = try loadOrRebuildIndexAlreadyFileLocked(rootFD: rootFD)
+                    let want = suggestedName.lowercased()
+                    for entry in index.entries.values {
+                        guard let irMd5 = RestorePlan.normalizeMD5(entry.irMd5),
+                              let cabName = entry.summary.cabName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                              cabName == want else { continue }
+                        targetMd5 = irMd5
+                        break
+                    }
+                }
+                guard let resolvedMd5 = targetMd5 else { return nil }
+
+                let irsFD = try openSubdirectoryFD(parentFD: rootFD, name: Self.irsDirectoryName)
+                defer { close(irsFD) }
+
+                let fileName = "\(resolvedMd5).wav"
+                let relPath = "\(Self.irsDirectoryName)/\(fileName)"
+                var st = stat()
+                if fstatat(irsFD, fileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+                    let e = errno
+                    if e == ENOENT { return nil }
+                    throw LibraryStoreError.ioError("Could not inspect cached IR WAV \(relPath): \(Self.errnoMessage(e))")
+                }
+                try Self.ensureRegularStat(st, displayPath: relPath)
+                let (data, _) = try readConfinedRegularFile(
+                    dirFD: irsFD,
+                    name: fileName,
+                    maxBytes: IRTransfer.maxBytes,
+                    displayPath: relPath
+                )
+                let bytes = [UInt8](data)
+                let actualMd5 = Transfer.md5Hex(bytes)
+                guard actualMd5 == resolvedMd5 else {
+                    throw LibraryStoreError.integrityMismatch("Local IR WAV \(fileName) MD5 mismatch (expected \(resolvedMd5), got \(actualMd5)).")
+                }
+                let fmt = try Self.validateIrWav(data)
+                let outFilename = IRTransfer.filename(for: suggestedName?.isEmpty == false ? suggestedName! : resolvedMd5)
+                let info = RestoreLocalIRInfo(md5: resolvedMd5, filename: outFilename, bytes: data.count, format: fmt)
+                return LibraryVerifiedLocalIR(info: info, wavBytes: data)
+            }
+        }
+    }
+
+    public func findVerifiedLocalIR(md5: String? = nil, name: String? = nil) -> RestoreLocalIRInfo? {
+        try? readVerifiedLocalIR(md5: md5, name: name)?.info
+    }
+
+    /// Exports a plain-text restore report atomically to `destinationURL` without following symlinks.
+    @discardableResult
+    public func exportRestoreReport(text: String, to destinationURL: URL) throws -> Int {
+        let data = Data(text.utf8)
+        guard data.count <= RestorePlan.maxReportBytes else {
+            throw LibraryStoreError.oversizeFile(bytes: data.count, limit: RestorePlan.maxReportBytes)
+        }
+        let parentURL = destinationURL.deletingLastPathComponent()
+        let fileName = destinationURL.lastPathComponent
+        guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
+            throw LibraryStoreError.invalidPath(destinationURL.path)
+        }
+        try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+        let dirFD = open(parentURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else {
+            let e = errno
+            if e == ELOOP { throw LibraryStoreError.symlinkRejected(parentURL.path) }
+            throw LibraryStoreError.ioError("Failed to open destination directory: \(Self.errnoMessage(e))")
+        }
+        defer { close(dirFD) }
+
+        var st = stat()
+        if fstatat(dirFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            try Self.ensureRegularStat(st, displayPath: destinationURL.path)
+        } else if errno != ENOENT {
+            throw LibraryStoreError.ioError("Failed to inspect destination file: \(Self.errnoMessage(errno))")
+        }
+        try writeAtomicRegularFile(dirFD: dirFD, name: fileName, prefix: "restore-report", data: data)
+        return data.count
     }
 
     // MARK: - Internal locking & layout

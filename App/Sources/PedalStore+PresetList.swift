@@ -234,6 +234,7 @@ extension PedalStore {
             metronome?.pedalTabChanged()   // a 2.3+ pedal adds the metronome window's Pedal tab
             await readMonitoring()   // the header's Mute needs the pedal's settings
             refreshBackupRecoveryBanner()
+            refreshRestoreRecoveryBanner()
         } catch {
             append("Sync failed: \(error)")
             guard rawSession === s else { return }
@@ -253,6 +254,8 @@ extension PedalStore {
         case .timeout?: "It did not answer in time."
         case .notConnected?: "The connection was lost."
         case .notSent?, .presetChanged?: "The question did not reach it."
+        case .cancelledAfterSubmission?: "The write was cancelled after submission, so its outcome is uncertain."
+        case .disconnectedAfterSubmission?: "The connection dropped after sending, so its outcome is uncertain."
         case .refused(let what)?: "Its answer could not be used: \(what)."
         case .otherAnswer?: "Its answer was not clear."
         case nil: "\(e)"

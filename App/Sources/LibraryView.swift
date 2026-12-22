@@ -1076,6 +1076,14 @@ private struct LibraryInspectorPane: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.lineSoft))
 
                     HStack(spacing: 8) {
+                        Button("Restore…") {
+                            Task { _ = await store.requestRestoreBackup(backupId: insp.backupId) }
+                        }
+                        .buttonStyle(ThemedButton(kind: .primary, small: true))
+                        .disabled(blocked || store.restore.running || store.backup.running)
+                        .help(blocked ? "Restore is blocked until backup SHA-256 integrity is verified." : "Preview & restore this backup to your Nano Cortex")
+                        .accessibilityIdentifier("lib-backup-restore")
+
                         if !usedSlots.isEmpty {
                             Button("Extract All (\(usedSlots.count))") {
                                 Task {
@@ -1087,7 +1095,7 @@ private struct LibraryInspectorPane: View {
                                     }
                                 }
                             }
-                            .buttonStyle(ThemedButton(kind: .primary, small: true))
+                            .buttonStyle(ThemedButton(small: true))
                             .disabled(blocked)
                             .accessibilityIdentifier("lib-backup-extract-all")
                         }

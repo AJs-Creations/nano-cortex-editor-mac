@@ -56,6 +56,22 @@ extension PedalStore {
     func applyDirtyReport(_ d: Bool) {
         live.edits.pedalReported(at: Date())
         if reorder.awaitingMove { append("Ignoring transient preset-dirty notification during preset reorder."); return }
+        if restore.running {
+            // Never let any type-115(false) wipe a detected external dirty edit during restore!
+            if restore.flags.isExternalDirtyEdit {
+                dirty = true
+                return
+            }
+            if !restore.applyingPreset && d {
+                // Delta Fix 2: Standalone `type-115(true)` outside `applyPresetPlanOnMain` MUST advance
+                // `live.edits.sequence` AND latch `isExternalDirtyEdit` so held Save cancels immediately
+                // and Save can NEVER clear `dirty`!
+                live.edits.changedOnPedal()
+                restore.flags.markExternalDirtyEdit()
+                dirty = true
+                return
+            }
+        }
         dirty = d
     }
 
@@ -217,7 +233,15 @@ extension PedalStore {
     /// control is held, when the report isn't shown yet: it is read again (`read`) once the control is let go. True when it is held.
     private func turned(_ key: String, differs: Bool, read: (() -> Void)? = nil) -> Bool { turned(differs: differs, held: { self.held(key) }, read: read) }
     private func turned(differs: Bool, held: @escaping () -> Bool, read: (() -> Void)? = nil) -> Bool {
-        if differs { live.edits.changedOnPedal() }
+        if differs {
+            live.edits.changedOnPedal()
+            // Hardware knob turns on the pedal are NEVER echoes of editor writes: immediately latch
+            // external dirty edit during restore so held switches, deletes, or saves cancel BEFORE delivery!
+            if restore.running {
+                restore.flags.markExternalDirtyEdit()
+                dirty = true
+            }
+        }
         guard held() else { return false }
         if differs { Task { while held() { try? await Task.sleep(for: .milliseconds(50)) }; if let read { read() } else { scheduleStateRefresh(keepModels: true) } } }
         return true

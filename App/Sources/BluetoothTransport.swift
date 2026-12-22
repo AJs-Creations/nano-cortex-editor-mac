@@ -23,6 +23,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Void, Error>?
         private var cancelled = false
+        private var submitted = false
         private var finished: Result<Void, Error>?
 
         /// Installs the caller's continuation. Returns `true` if still active and should be enqueued,
@@ -50,17 +51,21 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
 
         func cancel() {
             let toResume: CheckedContinuation<Void, Error>?
+            let err: Error
             lock.lock()
             cancelled = true
+            // Round-3 P0 (1): Distinguish pre-submission cancel (`CancellationError`, proven unsent)
+            // from post-submission/pre-ack cancel (`TransportError.cancelledAfterSubmission`, possibly sent!).
+            err = submitted ? TransportError.cancelledAfterSubmission : CancellationError()
             if finished == nil {
-                finished = .failure(CancellationError())
+                finished = .failure(err)
                 toResume = continuation
                 continuation = nil
             } else {
                 toResume = nil
             }
             lock.unlock()
-            toResume?.resume(throwing: CancellationError())
+            toResume?.resume(throwing: err)
         }
 
         /// Atomically checks cancellation and runs `submit` while holding `lock`, so `cancel()`
@@ -75,6 +80,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
                 lock.unlock()
                 return false
             }
+            submitted = true
             submit()
             lock.unlock()
             return true
@@ -170,7 +176,19 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
     private func handleWriteCallback(error: Error?) {
         guard !writeWaiters.isEmpty else { return }
         let pending = writeWaiters.removeFirst()
-        if let error { pending.finish(.failure(error)) } else { pending.finish(.success(())) }
+        if let error {
+            // Delta Fix 1: A `didWriteValueFor` callback error arrived AFTER `writeValue` submission.
+            // CoreBluetooth delivers `CBError`/`CBATTError` (`NSError`), which `Session.isProvenUnsentWriteError`
+            // treats as possibly-sent (leaving `missing[write]` intact). Translate `CancellationError` to
+            // `cancelledAfterSubmission` so it can never masquerade as pre-submission cancellation.
+            if error is CancellationError {
+                pending.finish(.failure(TransportError.cancelledAfterSubmission))
+            } else {
+                pending.finish(.failure(error))
+            }
+        } else {
+            pending.finish(.success(()))
+        }
     }
 
     func subscribe() -> AsyncStream<[UInt8]> { hub.subscribe() }
@@ -232,8 +250,10 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
             if let p = self.peripheral { self.central?.cancelPeripheralConnection(p) }
             self.setPhase(.off)
             self.failReady(LinkError.cancelled)   // a connect() still waiting (Cancel, Stop waiting) ends here
+            // Delta-2 P1 (1): Every waiter in `writeWaiters` was already submitted via `writeValue`, so a disconnect
+            // is post-submission (possibly sent) — never report pre-submission `notConnected`!
             let w = self.writeWaiters; self.writeWaiters = []
-            w.forEach { $0.finish(.failure(TransportError.notConnected)) }
+            w.forEach { $0.finish(.failure(TransportError.disconnectedAfterSubmission)) }
             self.hub.finishAll()
         }
     }
@@ -422,8 +442,9 @@ extension BluetoothTransport: CBCentralManagerDelegate {
     private func linkEnded(_ p: CBPeripheral, byBluetoothOff: Bool) {
         writeChar = nil; notifyChar = nil
         setupToken += 1
+        // Delta-2 P1 (1): Waiters in `writeWaiters` were already submitted before link loss — use `disconnectedAfterSubmission`!
         let w = writeWaiters; writeWaiters = []
-        w.forEach { $0.finish(.failure(TransportError.notConnected)) }
+        w.forEach { $0.finish(.failure(TransportError.disconnectedAfterSubmission)) }
         let lost = byBluetoothOff ? life.bluetoothOff(wantConnection: wantConnection) : life.ended(wantConnection: wantConnection)
         if lost { onLinkLost?() }   // a dropped setup had no session to end
         setPhase(wantConnection ? .reconnecting(p.name ?? "pedal") : .off)

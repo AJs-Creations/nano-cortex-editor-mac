@@ -47,6 +47,8 @@ extension PedalStore {
         connected
             && deviceSettings != nil
             && !backup.running
+            && !restore.running
+            && !restore.restoringMute
             && !backup.restoringMute
             && backup.interruptedMarker?.originalMuteOutput != nil
     }
@@ -69,6 +71,8 @@ extension PedalStore {
               connected,
               deviceSettings != nil,
               !backup.running,
+              !restore.running,
+              !restore.restoringMute,
               !backup.restoringMute else {
             return false
         }
@@ -102,6 +106,8 @@ extension PedalStore {
 
     var backupBusyReason: String? {
         if backup.running { return "A pedal backup is already in progress." }
+        if restore.running { return "A pedal restore is in progress. Wait for it to finish." }
+        if restore.restoringMute || backup.restoringMute { return "Wait for Mute Guitar Output restoration to finish." }
         if importingPreset { return "A preset import is already running. Wait for it to finish." }
         if saving || uploading || scanning != nil || reorder.moving || auditions.capture.busy || auditions.ir.busy {
             return "Wait for the current pedal operation to finish before starting a backup."
@@ -250,7 +256,8 @@ extension PedalStore {
         timeout: TimeInterval = 3.0,
         retries: Int = 1,
         expectedPresetForUnmute: Int? = nil,
-        allowDirtyForUnmute: Bool = false
+        allowDirtyForUnmute: Bool = false,
+        guardBeforeWrite: (@Sendable () async -> String?)? = nil
     ) async -> BackupMuteReadResult {
         let wantRaw: UInt64 = want ? 1 : 0
         guard let activeSession = session, connected, deviceSettings != nil else {
@@ -283,6 +290,16 @@ extension PedalStore {
                         fresh: false,
                         confirmed: false,
                         error: "Connection lost while setting Mute Guitar Output."
+                    )
+                }
+
+                // Dynamic pre-write guard checked on EVERY attempt AND retry (e.g., `.index.lock` journal identity check or cancel/dirty guard)!
+                if let guardBeforeWrite, let guardErr = await guardBeforeWrite() {
+                    return BackupMuteReadResult(
+                        ok: false,
+                        fresh: false,
+                        confirmed: false,
+                        error: guardErr
                     )
                 }
 
@@ -365,6 +382,16 @@ extension PedalStore {
                             error: "Could not confirm active preset state before restoring Mute OFF (\(error)); kept Mute ON for safety."
                         )
                     }
+                }
+
+                // Re-check dynamic guard immediately before sending the type-67 frame!
+                if let guardBeforeWrite, let guardErr = await guardBeforeWrite() {
+                    return BackupMuteReadResult(
+                        ok: false,
+                        fresh: false,
+                        confirmed: false,
+                        error: guardErr
+                    )
                 }
 
                 // 1. Write type 67 field 13 = (want ? 1 : 0) and wait for write completion / type 68 ack.
