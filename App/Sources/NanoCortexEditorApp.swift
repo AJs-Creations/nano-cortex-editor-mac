@@ -22,7 +22,7 @@ struct NanoCortexEditorApp: App {
     init() {
         let store = PedalStore(), cloud = CloudController(), metro = Metronome()
         _store = State(initialValue: store); _cloud = State(initialValue: cloud); _metro = State(initialValue: metro)
-        let agent = AgentServer(bridge: AgentBridge(store: store, cloud: cloud))   // listens only while Settings → AI assistants is on
+        let agent = AgentServer(bridge: AgentBridge(store: store, cloud: cloud, library: store.libraryStore))   // listens only while Settings → AI assistants is on
         _agent = State(initialValue: agent)
         AppDelegate.store = store
         AppDelegate.agent = agent
@@ -118,7 +118,8 @@ struct NanoCortexEditorApp: App {
             }
             CommandMenu("View") {
                 Button("Editor") { store.tab = .editor }.keyboardShortcut("1")
-                Button("Cortex Cloud") { store.tab = .cloud }.keyboardShortcut("2")
+                Button("Library") { store.tab = .library }.keyboardShortcut("2")
+                Button("Cortex Cloud") { store.tab = .cloud }.keyboardShortcut("3")
                 Divider()
                 if devTools { Button("Activity Log") { if settings.devTools { store.showLog.toggle() } }.keyboardShortcut("l") }   // Developer tools only
                 Button("Keyboard Shortcuts") { store.shortcutsOpen = true }

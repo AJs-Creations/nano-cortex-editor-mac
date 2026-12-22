@@ -473,6 +473,27 @@ public struct LibraryBackupListItem: Equatable, Sendable {
     public let manifest: BackupManifest?
     public let manifestValid: Bool
     public let manifestError: String?
+    public let digestVerified: Bool
+
+    public init(
+        backupId: String,
+        relDir: String,
+        hasBackupFile: Bool,
+        backupBytes: Int,
+        manifest: BackupManifest?,
+        manifestValid: Bool,
+        manifestError: String?,
+        digestVerified: Bool = false
+    ) {
+        self.backupId = backupId
+        self.relDir = relDir
+        self.hasBackupFile = hasBackupFile
+        self.backupBytes = backupBytes
+        self.manifest = manifest
+        self.manifestValid = manifestValid
+        self.manifestError = manifestError
+        self.digestVerified = digestVerified
+    }
 }
 
 public struct LibraryBackupRecord: Equatable, Sendable {
@@ -503,6 +524,10 @@ public final class LibraryStore: @unchecked Sendable {
     public static let maxBackupBytes = NanoPresetChecker.maxBytesBackup // 4 MB
     public static let maxManifestBytes = 1 * 1024 * 1024                // 1 MB
     public static let maxIndexBytes = 16 * 1024 * 1024
+    public static let maxWavBytes = 16 * 1024 * 1024                    // 16 MiB per IR WAV
+    public static let maxImportTotalWavBytes = 32 * 1024 * 1024         // 32 MiB cumulative WAV cap per batch
+    public static let maxImportBatch = 200
+    public static let maxDropDepth = 4
 
     public static let maxTags = 20
     public static let maxTagLength = 40
@@ -535,13 +560,19 @@ public final class LibraryStore: @unchecked Sendable {
     public let rootURL: URL
     public let checker: NanoPresetChecker
     public let maxIndexBytes: Int
-    private let lock = NSLock()
-    private let clock: @Sendable () -> Date
+    internal let lock = NSLock()
+    internal let clock: @Sendable () -> Date
     private let idHexGenerator: @Sendable () -> String
     /// Test hook invoked immediately before `renameat` commits `manifest.json` during `saveBackup`.
     var onBeforeBackupManifestRename: (@Sendable () throws -> Void)? = nil
     /// Test hook invoked immediately before rollback `renameat` restores `backup.nano-backup.json` after a failed manifest rename.
     var onBeforeBackupRollbackRename: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately before committing exported preset JSON in `exportPreset` (after staging private temp files).
+    var onBeforePresetExportWrite: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately after committing exported preset JSON and before non-clobbering `linkat` publishes the staged IR WAV.
+    var onBeforeExportWavPublish: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately before committing `index.json` during `trashPreset` (after moving file to `.trash/`).
+    var onBeforeTrashIndexWrite: (@Sendable () throws -> Void)? = nil
 
     /// Default shared library folder:
     /// - macOS: `~/Documents/Nano Cortex Library/` (shared with Electron)
@@ -875,7 +906,8 @@ public final class LibraryStore: @unchecked Sendable {
         tags: [String]? = nil,
         folder: String?? = nil,
         notes: String?? = nil,
-        favorite: Bool? = nil
+        favorite: Bool? = nil,
+        requireExistingFolder: Bool = false
     ) throws -> LibraryIndexEntry {
         try withLock {
             guard Self.isValidPresetID(id) else {
@@ -897,10 +929,18 @@ public final class LibraryStore: @unchecked Sendable {
                 }
                 if let folderUpdate = folder {
                     let normalized = try Self.validatedFolder(folderUpdate)
-                    entry.folder = normalized
-                    if let normalized, !index.folders.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
-                        index.folders.append(normalized)
-                        index.folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                    if let normalized {
+                        if let existing = index.folders.first(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
+                            entry.folder = existing
+                        } else if requireExistingFolder {
+                            throw LibraryStoreError.invalidMetadata("Folder “\(normalized)” no longer exists.")
+                        } else {
+                            entry.folder = normalized
+                            index.folders.append(normalized)
+                            index.folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+                        }
+                    } else {
+                        entry.folder = nil
                     }
                 }
                 if let notesUpdate = notes {
@@ -943,13 +983,24 @@ public final class LibraryStore: @unchecked Sendable {
 
                 // Refuse to move symlinks or non-regular files.
                 var st = stat()
+                let fileExistsInPresets: Bool
                 if fstatat(presetsFD, fileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
                     let e = errno
                     if e != ENOENT {
                         throw LibraryStoreError.ioError("Failed to stat \(entry.file): \(Self.errnoMessage(e))")
                     }
+                    fileExistsInPresets = false
                 } else {
                     try Self.ensureRegularStat(st, displayPath: entry.file)
+                    fileExistsInPresets = true
+                }
+
+                // Pre-flight index encoding & size check BEFORE moving the preset file to `.trash/`.
+                index.entries.removeValue(forKey: id)
+                index.updatedAt = Self.formatISO8601(clock())
+                let encodedIndex = try encodeIndex(index)
+                guard encodedIndex.count <= maxIndexBytes else {
+                    throw LibraryStoreError.oversizeFile(bytes: encodedIndex.count, limit: maxIndexBytes)
                 }
 
                 let stamp = Self.compactTimestamp(clock())
@@ -961,15 +1012,39 @@ public final class LibraryStore: @unchecked Sendable {
                     trashName = "\(stamp)-\(attempt)-\(id)-\(fileName)"
                 }
 
-                if fstatat(presetsFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                var movedToTrash = false
+                if fileExistsInPresets {
                     if renameat(presetsFD, fileName, trashFD, trashName) != 0 {
                         throw LibraryStoreError.ioError("Failed to move \(entry.file) to trash: \(Self.errnoMessage(errno))")
                     }
+                    movedToTrash = true
                 }
 
-                index.entries.removeValue(forKey: id)
-                index.updatedAt = Self.formatISO8601(clock())
-                try writeIndexAtomically(rootFD: rootFD, index: index)
+                do {
+                    if let hook = onBeforeTrashIndexWrite { try hook() }
+                    try writeEncodedIndexAtomically(rootFD: rootFD, data: encodedIndex)
+                } catch {
+                    // Non-clobbering rollback: `linkat` fails with EEXIST if a concurrent replacement
+                    // appeared at `presets/<fileName>`, so it NEVER overwrites a replacement file!
+                    if movedToTrash {
+                        if linkat(trashFD, trashName, presetsFD, fileName, 0) != 0 {
+                            let linkErr = errno
+                            let detail = linkErr == EEXIST
+                                ? "a replacement file already exists at \(entry.file)"
+                                : Self.errnoMessage(linkErr)
+                            throw LibraryStoreError.ioError(
+                                "Failed to update index.json (\(error.localizedDescription)); rollback of \(entry.file) from \(Self.trashDirectoryName)/\(trashName) failed (\(detail)). The original file remains preserved in \(Self.trashDirectoryName)/\(trashName)."
+                            )
+                        }
+                        if unlinkat(trashFD, trashName, 0) != 0 {
+                            let unlinkErr = errno
+                            throw LibraryStoreError.ioError(
+                                "Failed to update index.json (\(error.localizedDescription)); restored \(entry.file) but could not remove temporary copy \(Self.trashDirectoryName)/\(trashName) (\(Self.errnoMessage(unlinkErr)))."
+                            )
+                        }
+                    }
+                    throw error
+                }
                 return LibraryTrashResult(id: id, trashedFile: "\(Self.trashDirectoryName)/\(trashName)")
             }
         }
@@ -1271,6 +1346,32 @@ public final class LibraryStore: @unchecked Sendable {
                         hasBackupFile = true
                         backupBytes = Int(min(bst.st_size, Int64(Int.max)))
                     }
+                    // Finalized backups without a valid backupSha256 are flagged invalid.
+                    if let m = manifest, !m.inProgress, !BackupManifestValidator.isValidSHA256(m.backupSha256) {
+                        manifest = nil
+                        manifestValid = false
+                        manifestError = "manifest.json is missing a valid backupSha256 digest; integrity cannot be verified."
+                    }
+                    // Verify actual SHA-256 of backup.nano-backup.json bytes against manifest.backupSha256
+                    // (never report digestVerified=true based solely on hex syntax).
+                    var digestVerified = false
+                    if manifestValid,
+                       hasBackupFile,
+                       let expectedSha = manifest?.backupSha256,
+                       BackupManifestValidator.isValidSHA256(expectedSha) {
+                        let relBackup = "\(Self.backupsDirectoryName)/\(name)/\(Self.backupFileName)"
+                        if let (bytes, _) = try? readConfinedRegularFile(
+                            dirFD: dirFD,
+                            name: Self.backupFileName,
+                            maxBytes: Self.maxBackupBytes,
+                            displayPath: relBackup
+                        ), Self.sha256Hex(bytes) == expectedSha {
+                            digestVerified = true
+                        } else {
+                            digestVerified = false
+                            manifestError = "Stored backup failed SHA-256 integrity verification."
+                        }
+                    }
 
                     items.append(LibraryBackupListItem(
                         backupId: name,
@@ -1279,7 +1380,8 @@ public final class LibraryStore: @unchecked Sendable {
                         backupBytes: backupBytes,
                         manifest: manifest,
                         manifestValid: manifestValid,
-                        manifestError: manifestError
+                        manifestError: manifestError,
+                        digestVerified: digestVerified
                     ))
                 }
                 return items
@@ -1475,13 +1577,13 @@ public final class LibraryStore: @unchecked Sendable {
 
     // MARK: - Internal locking & layout
 
-    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+    internal func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
         return try body()
     }
 
-    private func ensureLayoutLocked() throws {
+    internal func ensureLayoutLocked() throws {
         let fm = FileManager.default
         let rootPath = rootURL.path
 
@@ -1537,7 +1639,7 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    private func openRootDirectoryFD() throws -> Int32 {
+    internal func openRootDirectoryFD() throws -> Int32 {
         let path = rootURL.path
         var st = stat()
         if lstat(path, &st) != 0 {
@@ -1562,7 +1664,7 @@ public final class LibraryStore: @unchecked Sendable {
         return fd
     }
 
-    private func openSubdirectoryFD(parentFD: Int32, name: String) throws -> Int32 {
+    internal func openSubdirectoryFD(parentFD: Int32, name: String) throws -> Int32 {
         let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         if fd < 0 {
             let e = errno
@@ -1589,7 +1691,7 @@ public final class LibraryStore: @unchecked Sendable {
         return fd
     }
 
-    private func withFileLock<T>(rootFD: Int32, _ body: () throws -> T) throws -> T {
+    internal func withFileLock<T>(rootFD: Int32, _ body: () throws -> T) throws -> T {
         // On Darwin/APFS, concurrent `openat(O_CREAT | O_NOFOLLOW)` can spuriously return ENOENT.
         // Use O_CREAT | O_EXCL first and fall back to opening existing on EEXIST.
         var fd: Int32 = -1
@@ -1641,7 +1743,7 @@ public final class LibraryStore: @unchecked Sendable {
         return try loadOrRebuildIndexLocked(rootFD: rootFD)
     }
 
-    private func loadOrRebuildIndexLocked(rootFD: Int32) throws -> LibraryIndex {
+    internal func loadOrRebuildIndexLocked(rootFD: Int32) throws -> LibraryIndex {
         switch try readIndexState(rootFD: rootFD) {
         case .valid(let existing):
             return existing
@@ -1654,7 +1756,7 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    private func loadOrRebuildIndexAlreadyFileLocked(rootFD: Int32) throws -> LibraryIndex {
+    internal func loadOrRebuildIndexAlreadyFileLocked(rootFD: Int32) throws -> LibraryIndex {
         switch try readIndexState(rootFD: rootFD) {
         case .valid(let existing):
             return existing
@@ -1910,7 +2012,7 @@ public final class LibraryStore: @unchecked Sendable {
 
     // MARK: - POSIX confined file I/O
 
-    private func listDirectoryEntryNames(dirFD: Int32) throws -> [String] {
+    internal func listDirectoryEntryNames(dirFD: Int32) throws -> [String] {
         let dupFD = dup(dirFD)
         guard dupFD >= 0 else {
             throw LibraryStoreError.ioError("Failed to duplicate directory descriptor: \(Self.errnoMessage(errno))")
@@ -1941,7 +2043,7 @@ public final class LibraryStore: @unchecked Sendable {
         return result
     }
 
-    private func readConfinedRegularFile(
+    internal func readConfinedRegularFile(
         dirFD: Int32,
         name: String,
         maxBytes: Int,
@@ -1986,7 +2088,7 @@ public final class LibraryStore: @unchecked Sendable {
         return (data, Self.mtimeMilliseconds(from: st))
     }
 
-    private func writeTempFile(dirFD: Int32, prefix: String, data: Data) throws -> (String, Int64) {
+    internal func writeTempFile(dirFD: Int32, prefix: String, data: Data) throws -> (String, Int64) {
         let nonce = Self.randomHex(byteCount: 6)
         let tmpName = ".\(prefix).\(nonce).tmp"
         let fd = openat(dirFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
@@ -2023,7 +2125,7 @@ public final class LibraryStore: @unchecked Sendable {
         return (tmpName, Self.mtimeMilliseconds(from: st))
     }
 
-    private func writeNewRegularFileNoOverwrite(dirFD: Int32, name: String, data: Data) throws -> Int64 {
+    internal func writeNewRegularFileNoOverwrite(dirFD: Int32, name: String, data: Data) throws -> Int64 {
         try Self.validateSingleComponent(name)
         let (tmpName, mtimeMs) = try writeTempFile(dirFD: dirFD, prefix: "preset", data: data)
         defer { unlinkat(dirFD, tmpName, 0) }
@@ -2037,7 +2139,7 @@ public final class LibraryStore: @unchecked Sendable {
         return mtimeMs
     }
 
-    private func encodeIndex(_ index: LibraryIndex) throws -> Data {
+    internal func encodeIndex(_ index: LibraryIndex) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(index)
@@ -2045,7 +2147,7 @@ public final class LibraryStore: @unchecked Sendable {
         return data
     }
 
-    private func writeIndexAtomically(rootFD: Int32, index: LibraryIndex) throws {
+    internal func writeIndexAtomically(rootFD: Int32, index: LibraryIndex) throws {
         let data = try encodeIndex(index)
         guard data.count <= maxIndexBytes else {
             throw LibraryStoreError.oversizeFile(bytes: data.count, limit: maxIndexBytes)
@@ -2066,7 +2168,7 @@ public final class LibraryStore: @unchecked Sendable {
 
     // MARK: - Backup POSIX & validation helpers
 
-    private func allocateBackupDirectory(backupsFD: Int32, startedAt: Date) throws -> (String, Int32) {
+    internal func allocateBackupDirectory(backupsFD: Int32, startedAt: Date) throws -> (String, Int32) {
         let base = BackupManifestValidator.formatBackupID(date: startedAt)
         for i in 0...99 {
             let candidate = i == 0 ? base : "\(base)-\(String(format: "%02d", i))"
@@ -2087,7 +2189,7 @@ public final class LibraryStore: @unchecked Sendable {
         throw LibraryStoreError.ioError("Could not allocate a unique backup folder name.")
     }
 
-    private func openExistingSubdirectoryFD(parentFD: Int32, name: String, displayPath: String) throws -> Int32 {
+    internal func openExistingSubdirectoryFD(parentFD: Int32, name: String, displayPath: String) throws -> Int32 {
         try Self.validateSingleComponent(name)
         var st = stat()
         if fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
@@ -2109,7 +2211,7 @@ public final class LibraryStore: @unchecked Sendable {
         return fd
     }
 
-    private func readValidatedExistingManifestIfPresent(backupDirFD: Int32, backupId: String) throws -> BackupManifest? {
+    internal func readValidatedExistingManifestIfPresent(backupDirFD: Int32, backupId: String) throws -> BackupManifest? {
         let display = "\(Self.backupsDirectoryName)/\(backupId)/\(Self.manifestFileName)"
         var st = stat()
         if fstatat(backupDirFD, Self.manifestFileName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
@@ -2136,7 +2238,7 @@ public final class LibraryStore: @unchecked Sendable {
         return manifest
     }
 
-    private func writeAtomicRegularFile(dirFD: Int32, name: String, prefix: String, data: Data) throws {
+    internal func writeAtomicRegularFile(dirFD: Int32, name: String, prefix: String, data: Data) throws {
         try Self.validateSingleComponent(name)
         var st = stat()
         if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -2281,7 +2383,7 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    private func encodeJSONModel<T: Encodable>(_ model: T, maxBytes: Int) throws -> Data {
+    internal func encodeJSONModel<T: Encodable>(_ model: T, maxBytes: Int) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(model)
@@ -2297,7 +2399,7 @@ public final class LibraryStore: @unchecked Sendable {
         try Self.inspectValueForForbiddenContent(parsed, path: "")
     }
 
-    private func validateBackupPayload(_ data: Data) throws -> PresetFormatCheckResult {
+    internal func validateBackupPayload(_ data: Data) throws -> PresetFormatCheckResult {
         guard data.count <= Self.maxBackupBytes else {
             throw LibraryStoreError.oversizeFile(bytes: data.count, limit: Self.maxBackupBytes)
         }
@@ -2330,7 +2432,7 @@ public final class LibraryStore: @unchecked Sendable {
         return checked
     }
 
-    private static func ensureRegularStat(_ st: stat, displayPath: String) throws {
+    internal static func ensureRegularStat(_ st: stat, displayPath: String) throws {
         let kind = st.st_mode & S_IFMT
         if kind == S_IFLNK {
             throw LibraryStoreError.symlinkRejected(displayPath)
@@ -2351,13 +2453,13 @@ public final class LibraryStore: @unchecked Sendable {
         return sec * 1000 + nsec / 1_000_000
     }
 
-    private static func errnoMessage(_ code: Int32) -> String {
+    internal static func errnoMessage(_ code: Int32) -> String {
         String(cString: strerror(code))
     }
 
     // MARK: - Path & safety validation
 
-    private static func validateSingleComponent(_ name: String) throws {
+    internal static func validateSingleComponent(_ name: String) throws {
         if name.isEmpty || name == "." || name == ".." || name.hasPrefix(".") {
             throw LibraryStoreError.invalidPath(name)
         }
@@ -2366,7 +2468,7 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    private static func validatePresetRelativePath(_ rel: String) throws -> String {
+    internal static func validatePresetRelativePath(_ rel: String) throws -> String {
         guard !rel.isEmpty, !rel.hasPrefix("/"), !rel.hasSuffix("/"),
               !rel.contains("\\"), !rel.contains("\0") else {
             throw LibraryStoreError.invalidPath(rel)
@@ -2398,7 +2500,43 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    /// Returns true if a valid local RIFF/WAVE IR cache file exists for `md5` inside `irs/`.
+    /// Validates a RIFF/WAVE IR buffer strictly: size bounds, consistent RIFF chunk length,
+    /// `fmt ` / `data` chunk structure (PCM 16/24/32-bit or IEEE float 32/64-bit, 1–2 ch, 8–192 kHz,
+    /// non-empty data), and whole sample-frame alignment. Rejects non-audio payloads even if MD5 matches!
+    public static func validateIrWav(_ data: Data) throws -> WAVFormat {
+        guard data.count >= 44 else {
+            throw LibraryStoreError.invalidMetadata("IR file is not a valid RIFF/WAVE (.wav) file.")
+        }
+        guard data.count <= maxWavBytes else {
+            throw LibraryStoreError.oversizeFile(bytes: data.count, limit: maxWavBytes)
+        }
+        let bytes = [UInt8](data)
+        guard Array(bytes[0..<4]) == Array("RIFF".utf8),
+              Array(bytes[8..<12]) == Array("WAVE".utf8) else {
+            throw LibraryStoreError.invalidMetadata("IR file is not a valid RIFF/WAVE (.wav) file.")
+        }
+        let riffSize = Int(LE.u32(bytes, 4))
+        guard riffSize >= 36, 8 + riffSize <= bytes.count, bytes.count - (8 + riffSize) <= 1 else {
+            throw LibraryStoreError.invalidMetadata("IR WAV header size does not match file length.")
+        }
+        let bounded = Array(bytes[0..<(8 + riffSize)])
+        let info: WAVFormat
+        do {
+            info = try WAVCheck.check(bounded)
+        } catch let err as IRError {
+            throw LibraryStoreError.invalidMetadata(err.message)
+        } catch {
+            throw LibraryStoreError.invalidMetadata("IR WAV chunk validation failed.")
+        }
+        let frameBytes = info.channels * (info.bits / 8)
+        guard frameBytes > 0, (info.dataBytes % frameBytes) == 0 else {
+            throw LibraryStoreError.invalidMetadata("IR WAV audio data is not aligned to whole sample frames.")
+        }
+        return info
+    }
+
+    /// Returns true if a valid local RIFF/WAVE IR cache file exists for `md5` inside `irs/`
+    /// with valid chunk structure and matching MD5 digest.
     public func hasLocalIR(md5: String?) -> Bool {
         guard let raw = md5?.lowercased(), raw.count == 32,
               raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else {
@@ -2413,11 +2551,11 @@ public final class LibraryStore: @unchecked Sendable {
             let (data, _) = try readConfinedRegularFile(
                 dirFD: irsFD,
                 name: "\(raw).wav",
-                maxBytes: 16 * 1024 * 1024,
+                maxBytes: Self.maxWavBytes,
                 displayPath: "\(Self.irsDirectoryName)/\(raw).wav"
             )
-            guard data.count >= 12 else { return false }
-            return Array(data[0..<4]) == Array("RIFF".utf8) && Array(data[8..<12]) == Array("WAVE".utf8)
+            _ = try Self.validateIrWav(data)
+            return Transfer.md5Hex([UInt8](data)) == raw
         }) ?? false
     }
 
@@ -2487,7 +2625,7 @@ public final class LibraryStore: @unchecked Sendable {
         return String(s.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
-    private static func validatePresetContentSafety(_ root: JSONValue, warnings: [PresetFormatFinding] = []) throws {
+    internal static func validatePresetContentSafety(_ root: JSONValue, warnings: [PresetFormatFinding] = []) throws {
         // Explicit dot-segment check for cab.wav.file (in addition to NanoPresetChecker.isSafeWavPath).
         if let wavFile = root["preset"]?["cab"]?["wav"]?["file"]?.stringValue {
             let parts = wavFile.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
@@ -2579,7 +2717,7 @@ public final class LibraryStore: @unchecked Sendable {
         return result
     }
 
-    private static func validatedFolder(_ raw: String?) throws -> String? {
+    internal static func validatedFolder(_ raw: String?) throws -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
@@ -2601,7 +2739,7 @@ public final class LibraryStore: @unchecked Sendable {
 
     // MARK: - Summaries, IDs, sorting, hashing
 
-    private static func extractSummary(from root: JSONValue) -> LibraryEntrySummary {
+    internal static func extractSummary(from root: JSONValue) -> LibraryEntrySummary {
         let formatVersion = root["formatVersion"]?.stringValue ?? NanoPresetChecker.version
         let preset = root["preset"]
         let tempoBpm = preset?["tempo"]?["value"]?.numberValue
@@ -2667,7 +2805,7 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    private static func slugify(_ name: String) -> String {
+    internal static func slugify(_ name: String) -> String {
         var out = ""
         var lastWasDash = false
         for scalar in name.lowercased().unicodeScalars {
@@ -2687,7 +2825,7 @@ public final class LibraryStore: @unchecked Sendable {
         return out.isEmpty ? "preset" : out
     }
 
-    private func generateUniqueID(
+    internal func generateUniqueID(
         existingIDs: Set<String>,
         existingFileNames: Set<String>
     ) -> (id: String, short8: String) {
@@ -2723,11 +2861,11 @@ public final class LibraryStore: @unchecked Sendable {
         return hex
     }
 
-    private static func sha256Hex(_ data: Data) -> String {
+    internal static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func formatISO8601(_ date: Date) -> String {
+    internal static func formatISO8601(_ date: Date) -> String {
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime]
         fmt.timeZone = TimeZone(secondsFromGMT: 0)

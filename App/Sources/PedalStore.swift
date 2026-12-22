@@ -62,6 +62,8 @@ final class PedalStore {
     let monitor = MonitoringState()
     let reorder = ReorderState()
     let backup: BackupState
+    let localLibrary: LibraryController
+    var libraryStore: LibraryStore { backup.libraryStore }
     var library: Library?
     /// The current preset's tempo (state field 56, the pedal's 145 echo, or our own writes); nil until read. Whole BPM
     /// before NanOS 2.3; on 2.3+ one decimal is kept (40–240, `Tempo23`).
@@ -126,6 +128,9 @@ final class PedalStore {
     var saving = false
     /// Single-preset JSON import in flight (PedalStore+PresetFile.swift).
     var importingPreset = false
+    /// Library Send to Pedal preparation in flight (PedalStore+Library.swift; claimed synchronously before async lookup).
+    var librarySendPreparing = false
+    var librarySendConfirmation: LibrarySendConfirmation? = nil
     var presetImportReport: PresetImportReport? = nil
     @ObservationIgnored var lastImportReport: PresetImportReport? = nil
     @ObservationIgnored var importSettleMs: Int = 120
@@ -133,7 +138,7 @@ final class PedalStore {
     @ObservationIgnored var importFXCapture: ((Slot, [Float]) -> Void)? = nil
     @ObservationIgnored var importCabCapture: ((CabSettings) -> Void)? = nil
     var slotChooser: SlotChoice?           // library item waiting for a slot
-    enum Tab { case editor, cloud }
+    enum Tab { case editor, library, cloud }
     var tab: Tab = .editor
     var pendingSend: CaptureBundle?        // Cloud capture waiting for "Send?"
     var uploading = false
@@ -277,6 +282,7 @@ final class PedalStore {
     init(logFile: URL = PedalStore.logFile, libraryStore: LibraryStore = LibraryStore()) {
         logWriter = RotatingLogFile(url: logFile)
         backup = BackupState(libraryStore: libraryStore)
+        localLibrary = LibraryController(libraryStore: libraryStore)
     }
     private var noticeTask: Task<Void, Never>?
     func toast(_ text: String) {

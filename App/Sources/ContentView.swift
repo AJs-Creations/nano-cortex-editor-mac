@@ -38,6 +38,8 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     if store.tab == .cloud {
                         CloudTab()
+                    } else if store.tab == .library {
+                        LibraryView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if store.state != nil {
                         ChainView().frame(maxWidth: .infinity)
                         Rectangle().fill(Theme.line).frame(height: 1)
@@ -338,13 +340,14 @@ struct Kbd: View {
     var body: some View { Text(text).font(Theme.font(11)).opacity(0.65) }
 }
 
-/// The Editor / Cortex Cloud pill group (toolbar.html `.tabs`): #181818, 3-point padding, radius 9.
+/// The Editor / Library / Cortex Cloud pill group (toolbar.html `.tabs`): #181818, 3-point padding, radius 9.
 struct TabSwitch: View {
     @Environment(PedalStore.self) private var store
     var body: some View {
         HStack(spacing: 2) {
-            Button("Editor") { store.tab = .editor }.buttonStyle(BarButton(selected: store.tab == .editor))
-            Button("Cortex Cloud") { store.tab = .cloud }.buttonStyle(BarButton(selected: store.tab == .cloud))
+            Button("Editor") { store.tab = .editor }.buttonStyle(BarButton(selected: store.tab == .editor)).accessibilityIdentifier("tab-editor")
+            Button("Library") { store.tab = .library }.buttonStyle(BarButton(selected: store.tab == .library)).accessibilityIdentifier("tab-library")
+            Button("Cortex Cloud") { store.tab = .cloud }.buttonStyle(BarButton(selected: store.tab == .cloud)).accessibilityIdentifier("tab-cloud")
         }
         .padding(3).background(Theme.panel, in: RoundedRectangle(cornerRadius: 9))
     }
@@ -841,7 +844,7 @@ struct ShortcutsSheet: View {
         ("Right-click", "A preset: load, rename, save here, delete. A node: bypass, change effect, clear. A slot: load, put a library item here"),
         ("⇧⌘R", "Re-read everything from the pedal"),
         ("⌘K", "Connect or disconnect"),
-        ("⌘1  /  ⌘2", "Editor / Cortex Cloud"),
+        ("⌘1 / ⌘2 / ⌘3", "Editor / Library / Cortex Cloud"),
         ("⌘L", "Show Bluetooth activity"),
         ("Record", "In the status bar: record every packet, then save it as JSON"),
         ("⌘T", "Tuner (Esc closes it)"),
