@@ -966,48 +966,51 @@ final class LibraryPhaseCTests: XCTestCase {
         XCTAssertTrue(desc.contains("rollback") || desc.contains(".trash"), "Error must report rollback failure: \(desc)")
     }
 
-    /// Round-2 P2 (4): Export rollback must NEVER delete a sibling WAV that was rewritten in-place (same inode, modified bytes).
-    func testExportRollbackDoesNotDeleteInPlaceRewrittenWav() throws {
+    /// Round-2/3 P2: Non-clobbering WAV publish must NEVER overwrite or unlink a concurrent public WAV
+    /// that appears between JSON commit and WAV linkat, while still cleaning up its own private temp file.
+    func testExportWavPublishNeverOverwritesOrUnlinksConcurrentPublicWav() throws {
         let wav = makeValidWav(dataBytes: 128, fillByte: 0x62)
         let md5 = Transfer.md5Hex([UInt8](wav))
         let doc = makePresetJSON(
-            name: "InPlace Rewrite",
-            cabName: "InPlace IR",
+            name: "Concurrent Publish",
+            cabName: "Concurrent IR",
             cabSource: "cloud", cabMic: nil, cabPos: nil,
-            wavRef: (file: "irs/inplace-ir.wav", md5: md5)
+            wavRef: (file: "irs/concurrent-ir.wav", md5: md5)
         )
         let imp = try store.importPayloads([
             LibraryImportPayload(
-                name: "inplace.nano-preset.json",
+                name: "concurrent.nano-preset.json",
                 bytes: Data((doc.pretty + "\n").utf8),
-                irRefs: [LibraryImportIRRef(relPath: "irs/inplace-ir.wav", inlineBytes: wav)]
+                irRefs: [LibraryImportIRRef(relPath: "irs/concurrent-ir.wav", inlineBytes: wav)]
             )
         ])
         let presetId = try XCTUnwrap(imp.results.first?.presetId)
-        let outDir = tempRoot.appendingPathComponent("export-inplace", isDirectory: true)
+        let outDir = tempRoot.appendingPathComponent("export-concurrent-publish", isDirectory: true)
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        let wavDst = outDir.appendingPathComponent("irs/inplace-ir.wav")
-        let rewrittenBytes = makeValidWav(dataBytes: 128, fillByte: 0xDD)
+        let irsDir = outDir.appendingPathComponent("irs", isDirectory: true)
+        let wavDst = irsDir.appendingPathComponent("concurrent-ir.wav")
+        let concurrentBytes = makeValidWav(dataBytes: 128, fillByte: 0xDD)
 
-        store.onBeforePresetExportWrite = {
-            // Rewrite the SAME inode in-place using O_WRONLY | O_TRUNC (dev+ino unchanged, bytes changed!)
-            let fd = open(wavDst.path, O_WRONLY | O_TRUNC)
-            XCTAssertGreaterThanOrEqual(fd, 0)
-            rewrittenBytes.withUnsafeBytes { raw in
-                _ = write(fd, raw.baseAddress, raw.count)
-            }
-            close(fd)
-            throw LibraryStoreError.ioError("simulated json write failure")
+        store.onBeforeExportWavPublish = {
+            // Concurrent process creates a file at the public WAV path right before non-clobbering linkat!
+            try concurrentBytes.write(to: wavDst)
         }
-        defer { store.onBeforePresetExportWrite = nil }
+        defer { store.onBeforeExportWavPublish = nil }
 
         XCTAssertThrowsError(try store.exportPreset(
             id: presetId,
             to: outDir.appendingPathComponent("out.nano-preset.json"),
             includeIrWav: true
-        ))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: wavDst.path), "Rollback must NEVER delete an in-place rewritten WAV")
-        XCTAssertEqual(try? Data(contentsOf: wavDst), rewrittenBytes)
+        )) { err in
+            guard case LibraryStoreError.alreadyExists = err else {
+                return XCTFail("Expected alreadyExists on concurrent WAV collision, got \(err)")
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wavDst.path), "Non-clobbering publish must NEVER delete or overwrite concurrent WAV")
+        XCTAssertEqual(try? Data(contentsOf: wavDst), concurrentBytes)
+        // Verify our private staged temp file was cleaned up!
+        let irsEntries = try FileManager.default.contentsOfDirectory(atPath: irsDir.path)
+        XCTAssertEqual(irsEntries, ["concurrent-ir.wav"], "Private staged WAV temp file must be cleaned up")
     }
 
     /// Round-2 P1 (3): Disk import with requireExistingFolder=true must fall back to folder=nil (All Presets)
@@ -1027,5 +1030,81 @@ final class LibraryPhaseCTests: XCTestCase {
         XCTAssertFalse(browse.folders.contains("DoomedFolder"), "Deleted selected folder must NOT be recreated by a pending disk import")
         let entry = try XCTUnwrap(browse.presets.first { $0.name == "Orphan Safe" })
         XCTAssertNil(entry.folder, "Preset must import safely into All Presets (folder: nil)")
+    }
+
+    // MARK: - Astra Round-3 Regression Tests (1 P1 + 1 P2)
+
+    /// Round-3 P1: If a managed backup subdirectory cannot be listed (e.g. chmod 000), inventory is incomplete
+    /// and importFromDiskURLs MUST fail closed for multiply-linked external candidates (st_nlink > 1).
+    func testUnreadableManagedBackupSubdirFailsClosedForExternalHardLink() throws {
+        let backupBytes = try makeBackupData(usedSlots: [(1, "Unreadable Subdir Backup")])
+        let inProg = try store.createBackup()
+        let backupSubdir = tempRoot.appendingPathComponent(inProg.relDir, isDirectory: true)
+        let managedBackupURL = backupSubdir.appendingPathComponent(LibraryStore.backupFileName)
+        try backupBytes.write(to: managedBackupURL)
+
+        let externalDir = tempRoot.appendingPathComponent("external-unreadable-alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        let hardLinkURL = externalDir.appendingPathComponent("sneaky-unreadable.nano-backup.json")
+        XCTAssertEqual(link(managedBackupURL.path, hardLinkURL.path), 0, "Expected POSIX link() to succeed")
+
+        // Make the managed backup subdirectory unreadable so enumeration cannot list its contents!
+        XCTAssertEqual(chmod(backupSubdir.path, 0), 0, "Expected chmod 000 to succeed")
+        defer { _ = chmod(backupSubdir.path, 0o700) }
+
+        let res = try store.importFromDiskURLs([hardLinkURL])
+        XCTAssertEqual(res.backupCount, 0, "External hard link to unreadable managed backup subdir must fail closed")
+        XCTAssertEqual(res.importedCount, 0)
+        XCTAssertEqual(res.rejectedCount, 1)
+        XCTAssertEqual(res.results.first?.code, "backup.managed")
+    }
+
+    /// Round-3 P2: Export must stage WAV in a private temp file and NEVER publish or unlink a public WAV path
+    /// before JSON commits, eliminating the fstatat->unlinkat TOCTOU race completely.
+    func testExportPresetStagesPrivateTempAndNeverUnlinksPublicWav() throws {
+        let wav = makeValidWav(dataBytes: 128, fillByte: 0x64)
+        let md5 = Transfer.md5Hex([UInt8](wav))
+        let doc = makePresetJSON(
+            name: "Staged Export",
+            cabName: "Staged IR",
+            cabSource: "cloud", cabMic: nil, cabPos: nil,
+            wavRef: (file: "irs/staged-ir.wav", md5: md5)
+        )
+        let imp = try store.importPayloads([
+            LibraryImportPayload(
+                name: "staged.nano-preset.json",
+                bytes: Data((doc.pretty + "\n").utf8),
+                irRefs: [LibraryImportIRRef(relPath: "irs/staged-ir.wav", inlineBytes: wav)]
+            )
+        ])
+        let presetId = try XCTUnwrap(imp.results.first?.presetId)
+        let outDir = tempRoot.appendingPathComponent("export-staged", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let irsDir = outDir.appendingPathComponent("irs", isDirectory: true)
+        let wavDst = irsDir.appendingPathComponent("staged-ir.wav")
+        let concurrentBytes = makeValidWav(dataBytes: 128, fillByte: 0xAB)
+
+        store.onBeforePresetExportWrite = {
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: wavDst.path),
+                "Public WAV path must NOT be published before JSON commit"
+            )
+            // Concurrent process writes its own file at the public WAV path right as JSON export fails!
+            try concurrentBytes.write(to: wavDst)
+            throw LibraryStoreError.ioError("simulated json write failure")
+        }
+        defer { store.onBeforePresetExportWrite = nil }
+
+        XCTAssertThrowsError(try store.exportPreset(
+            id: presetId,
+            to: outDir.appendingPathComponent("out.nano-preset.json"),
+            includeIrWav: true
+        ))
+        XCTAssertEqual(try? Data(contentsOf: wavDst), concurrentBytes, "Concurrent public WAV must NEVER be unlinked on failure")
+        // Verify no stray hidden temp files remain in irs/ or export dir!
+        let irsEntries = try FileManager.default.contentsOfDirectory(atPath: irsDir.path)
+        XCTAssertEqual(irsEntries, ["staged-ir.wav"], "Private staged WAV temp file must be cleaned up without touching public WAV")
+        let rootEntries = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
+        XCTAssertEqual(rootEntries, ["irs"], "Private staged JSON temp file must be cleaned up")
     }
 }

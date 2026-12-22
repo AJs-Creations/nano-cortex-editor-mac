@@ -567,8 +567,10 @@ public final class LibraryStore: @unchecked Sendable {
     var onBeforeBackupManifestRename: (@Sendable () throws -> Void)? = nil
     /// Test hook invoked immediately before rollback `renameat` restores `backup.nano-backup.json` after a failed manifest rename.
     var onBeforeBackupRollbackRename: (@Sendable () throws -> Void)? = nil
-    /// Test hook invoked immediately before writing exported preset JSON in `exportPreset` (after sibling WAV creation).
+    /// Test hook invoked immediately before committing exported preset JSON in `exportPreset` (after staging private temp files).
     var onBeforePresetExportWrite: (@Sendable () throws -> Void)? = nil
+    /// Test hook invoked immediately after committing exported preset JSON and before non-clobbering `linkat` publishes the staged IR WAV.
+    var onBeforeExportWavPublish: (@Sendable () throws -> Void)? = nil
     /// Test hook invoked immediately before committing `index.json` during `trashPreset` (after moving file to `.trash/`).
     var onBeforeTrashIndexWrite: (@Sendable () throws -> Void)? = nil
 
@@ -2123,31 +2125,10 @@ public final class LibraryStore: @unchecked Sendable {
         return (tmpName, Self.mtimeMilliseconds(from: st))
     }
 
-    internal struct WrittenFileIdentity {
-        let mtimeMs: Int64
-        let dev: dev_t
-        let ino: ino_t
-        let size: Int64
-        let mtimeSec: Int
-        let mtimeNsec: Int
-    }
-
     internal func writeNewRegularFileNoOverwrite(dirFD: Int32, name: String, data: Data) throws -> Int64 {
-        try writeNewRegularFileNoOverwriteWithIdentity(dirFD: dirFD, name: name, data: data).mtimeMs
-    }
-
-    internal func writeNewRegularFileNoOverwriteWithIdentity(
-        dirFD: Int32,
-        name: String,
-        data: Data
-    ) throws -> WrittenFileIdentity {
         try Self.validateSingleComponent(name)
         let (tmpName, mtimeMs) = try writeTempFile(dirFD: dirFD, prefix: "preset", data: data)
         defer { unlinkat(dirFD, tmpName, 0) }
-        var tmpStat = stat()
-        guard fstatat(dirFD, tmpName, &tmpStat, AT_SYMLINK_NOFOLLOW) == 0 else {
-            throw LibraryStoreError.ioError("Failed to stat temp file \(tmpName): \(Self.errnoMessage(errno))")
-        }
         if linkat(dirFD, tmpName, dirFD, name, 0) != 0 {
             let e = errno
             if e == EEXIST {
@@ -2155,21 +2136,7 @@ public final class LibraryStore: @unchecked Sendable {
             }
             throw LibraryStoreError.ioError("Failed to commit \(name): \(Self.errnoMessage(e))")
         }
-        #if canImport(Darwin)
-        let mSec = tmpStat.st_mtimespec.tv_sec
-        let mNsec = tmpStat.st_mtimespec.tv_nsec
-        #else
-        let mSec = tmpStat.st_mtim.tv_sec
-        let mNsec = tmpStat.st_mtim.tv_nsec
-        #endif
-        return WrittenFileIdentity(
-            mtimeMs: mtimeMs,
-            dev: tmpStat.st_dev,
-            ino: tmpStat.st_ino,
-            size: tmpStat.st_size,
-            mtimeSec: mSec,
-            mtimeNsec: mNsec
-        )
+        return mtimeMs
     }
 
     internal func encodeIndex(_ index: LibraryIndex) throws -> Data {

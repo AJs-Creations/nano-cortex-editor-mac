@@ -832,45 +832,61 @@ extension LibraryStore {
 
                 try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-                var createdWavIdentity: (dirFD: Int32, name: String, identity: WrittenFileIdentity, sha256: String)? = nil
+                // Stage private temp files first; NEVER publish or unlink any public WAV path before JSON commits.
+                // This eliminates any TOCTOU window between stat and unlink on public paths.
+                var stagedWav: (dirFD: Int32, tmpName: String, publicName: String)? = nil
                 defer {
-                    if let created = createdWavIdentity { close(created.dirFD) }
+                    if let staged = stagedWav {
+                        _ = unlinkat(staged.dirFD, staged.tmpName, 0)
+                        close(staged.dirFD)
+                    }
                 }
                 if includedIrWav, let dstURL = irDstURL, let wavBytes = irWavBytes, !irAlreadyIdentical {
                     let irsDir = dstURL.deletingLastPathComponent()
                     try FileManager.default.createDirectory(at: irsDir, withIntermediateDirectories: true)
                     let irsDirFD = try Self.openExternalDirectoryFD(irsDir)
                     do {
-                        let identity = try writeNewRegularFileNoOverwriteWithIdentity(
-                            dirFD: irsDirFD,
-                            name: dstURL.lastPathComponent,
-                            data: wavBytes
-                        )
-                        createdWavIdentity = (irsDirFD, dstURL.lastPathComponent, identity, Self.sha256Hex(wavBytes))
+                        let publicName = dstURL.lastPathComponent
+                        try Self.validateSingleComponent(publicName)
+                        let (tmpName, _) = try writeTempFile(dirFD: irsDirFD, prefix: "preset-ir", data: wavBytes)
+                        stagedWav = (irsDirFD, tmpName, publicName)
                     } catch {
                         close(irsDirFD)
                         throw error
                     }
                 }
 
-                do {
-                    if let hook = onBeforePresetExportWrite { try hook() }
-                    let targetDirFD = try Self.openExternalDirectoryFD(targetURL.deletingLastPathComponent())
-                    defer { close(targetDirFD) }
-                    try writeAtomicRegularFile(dirFD: targetDirFD, name: targetURL.lastPathComponent, prefix: "preset-export", data: outData)
-                } catch {
-                    // Roll back ONLY if the exact file we created is still present AND unmodified
-                    // (matching dev, ino, size, mtime, AND full SHA-256 content hash). Never deletes
-                    // an in-place rewrite or concurrent replacement WAV!
-                    if let created = createdWavIdentity {
-                        Self.unlinkOwnedFileIfUnchanged(
-                            dirFD: created.dirFD,
-                            name: created.name,
-                            expected: created.identity,
-                            expectedSha256: created.sha256
+                let targetDirFD = try Self.openExternalDirectoryFD(targetURL.deletingLastPathComponent())
+                defer { close(targetDirFD) }
+                let targetName = targetURL.lastPathComponent
+                try Self.validateSingleComponent(targetName)
+                let (jsonTmpName, _) = try writeTempFile(dirFD: targetDirFD, prefix: "preset-export", data: outData)
+                var jsonCommitted = false
+                defer {
+                    if !jsonCommitted {
+                        _ = unlinkat(targetDirFD, jsonTmpName, 0)
+                    }
+                }
+
+                if let hook = onBeforePresetExportWrite { try hook() }
+                if renameat(targetDirFD, jsonTmpName, targetDirFD, targetName) != 0 {
+                    throw LibraryStoreError.ioError("Failed to commit \(targetName): \(Self.errnoMessage(errno))")
+                }
+                jsonCommitted = true
+
+                if let staged = stagedWav {
+                    if let hook = onBeforeExportWavPublish { try hook() }
+                    if linkat(staged.dirFD, staged.tmpName, staged.dirFD, staged.publicName, 0) != 0 {
+                        let e = errno
+                        if e == EEXIST {
+                            throw LibraryStoreError.alreadyExists(
+                                "Exported \(targetName), but irs/\(staged.publicName) already exists on disk; left the existing WAV untouched."
+                            )
+                        }
+                        throw LibraryStoreError.ioError(
+                            "Exported \(targetName), but failed to publish irs/\(staged.publicName): \(Self.errnoMessage(e))"
                         )
                     }
-                    throw error
                 }
 
                 return LibraryPresetExportResult(
@@ -914,36 +930,70 @@ extension LibraryStore {
             let std = backupsURL.standardizedFileURL.path
             return std.hasSuffix("/") ? String(std.dropLast()) : std
         }()
-        let managedBackupInodes: Set<FileIdentity> = {
+        struct ManagedBackupInventory {
+            let inodes: Set<FileIdentity>
+            let complete: Bool
+        }
+        let managedBackupInventory: ManagedBackupInventory = {
             var set = Set<FileIdentity>()
+            var complete = true
             let backupsPath = rootURL.appendingPathComponent(Self.backupsDirectoryName, isDirectory: true).path
             let backupsFD = open(backupsPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-            guard backupsFD >= 0 else { return set }
+            if backupsFD < 0 {
+                // ENOENT means no backups/ directory exists yet (empty & complete);
+                // any other error (EACCES, ELOOP, etc.) marks inventory incomplete -> fail closed!
+                return ManagedBackupInventory(inodes: set, complete: errno == ENOENT)
+            }
             defer { close(backupsFD) }
-            guard let topNames = try? listDirectoryEntryNames(dirFD: backupsFD) else { return set }
-            for top in topNames {
-                var st = stat()
-                guard fstatat(backupsFD, top, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
-                let kind = st.st_mode & S_IFMT
-                if kind == S_IFREG {
-                    set.insert(FileIdentity(dev: UInt64(st.st_dev), ino: UInt64(st.st_ino)))
-                } else if kind == S_IFDIR {
-                    let subFD = openat(backupsFD, top, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                    guard subFD >= 0 else { continue }
-                    defer { close(subFD) }
-                    if let childNames = try? listDirectoryEntryNames(dirFD: subFD) {
-                        for child in childNames {
-                            var cst = stat()
-                            if fstatat(subFD, child, &cst, AT_SYMLINK_NOFOLLOW) == 0,
-                               (cst.st_mode & S_IFMT) == S_IFREG {
-                                set.insert(FileIdentity(dev: UInt64(cst.st_dev), ino: UInt64(cst.st_ino)))
-                            }
+
+            func walk(dirFD: Int32, depth: Int) {
+                if depth > 16 {
+                    complete = false
+                    return
+                }
+                guard let names = try? listDirectoryEntryNames(dirFD: dirFD) else {
+                    complete = false
+                    return
+                }
+                for name in names {
+                    var st = stat()
+                    guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        complete = false
+                        continue
+                    }
+                    let kind = st.st_mode & S_IFMT
+                    if kind == S_IFREG {
+                        set.insert(FileIdentity(dev: UInt64(st.st_dev), ino: UInt64(st.st_ino)))
+                    } else if kind == S_IFDIR {
+                        let subFD = openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                        guard subFD >= 0 else {
+                            complete = false
+                            continue
                         }
+                        defer { close(subFD) }
+                        walk(dirFD: subFD, depth: depth + 1)
+                    } else if kind == S_IFLNK {
+                        complete = false
                     }
                 }
             }
-            return set
+
+            walk(dirFD: backupsFD, depth: 0)
+            return ManagedBackupInventory(inodes: set, complete: complete)
         }()
+
+        func isManagedOrUnverifiableHardLink(_ st: stat) -> Bool {
+            let ident = FileIdentity(dev: UInt64(st.st_dev), ino: UInt64(st.st_ino))
+            if managedBackupInventory.inodes.contains(ident) {
+                return true
+            }
+            // Fail closed: if backups/ inventory enumeration was incomplete (e.g. an unreadable
+            // backup subdirectory), reject any multiply-linked external candidate (st_nlink > 1).
+            if !managedBackupInventory.complete && st.st_nlink > 1 {
+                return true
+            }
+            return false
+        }
 
         let managedBackupRejectMessage =
             "Files inside or linked to the managed Nano Cortex Library/backups/ folder cannot be re-imported as external files. Open them under Pedal Backups to inspect or extract after integrity verification."
@@ -1042,8 +1092,7 @@ extension LibraryStore {
                 return
             }
             if kind == S_IFREG {
-                let ident = FileIdentity(dev: UInt64(st.st_dev), ino: UInt64(st.st_ino))
-                if managedBackupInodes.contains(ident) {
+                if isManagedOrUnverifiableHardLink(st) {
                     preRejected.append(LibraryImportPayload(
                         name: displayName,
                         preRejectedCode: "backup.managed",
@@ -1112,8 +1161,8 @@ extension LibraryStore {
                 ))
                 continue
             }
-            // Re-verify post-open fd inode against managed backups to eliminate TOCTOU hard-link swaps.
-            if managedBackupInodes.contains(FileIdentity(dev: UInt64(fst.st_dev), ino: UInt64(fst.st_ino))) {
+            // Re-verify post-open fd inode & link count against managed backups to eliminate TOCTOU hard-link swaps.
+            if isManagedOrUnverifiableHardLink(fst) {
                 close(fd)
                 payloads.append(LibraryImportPayload(
                     name: displayName,
@@ -1778,50 +1827,6 @@ extension LibraryStore {
         } else if errno != ENOENT {
             throw LibraryStoreError.ioError("Failed to inspect folder \(dirURL.lastPathComponent): \(errnoMessage(errno))")
         }
-    }
-
-    /// Unlinks `name` inside `dirFD` ONLY if the file currently at that entry still has the exact
-    /// `(dev, ino, size, mtime)` AND exact SHA-256 bytes that this export wrote.
-    /// Prevents rollback from ever deleting a concurrent replacement OR an in-place rewrite!
-    private static func unlinkOwnedFileIfUnchanged(
-        dirFD: Int32,
-        name: String,
-        expected: WrittenFileIdentity,
-        expectedSha256: String
-    ) {
-        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
-        defer { _ = flock(fd, LOCK_UN) }
-
-        func matchesIdentity(_ st: stat) -> Bool {
-            #if canImport(Darwin)
-            let mSec = st.st_mtimespec.tv_sec
-            let mNsec = st.st_mtimespec.tv_nsec
-            #else
-            let mSec = st.st_mtim.tv_sec
-            let mNsec = st.st_mtim.tv_nsec
-            #endif
-            return (st.st_mode & S_IFMT) == S_IFREG
-                && st.st_dev == expected.dev
-                && st.st_ino == expected.ino
-                && st.st_size == expected.size
-                && mSec == expected.mtimeSec
-                && mNsec == expected.mtimeNsec
-        }
-
-        var fdStat = stat()
-        guard fstat(fd, &fdStat) == 0, matchesIdentity(fdStat) else { return }
-        guard let actualBytes = readBoundedFD(fd, maxBytes: Int(min(expected.size, Int64(Self.maxWavBytes)))),
-              Int64(actualBytes.count) == expected.size,
-              Self.sha256Hex(actualBytes) == expectedSha256 else { return }
-
-        var dirStat = stat()
-        guard fstatat(dirFD, name, &dirStat, AT_SYMLINK_NOFOLLOW) == 0,
-              matchesIdentity(dirStat) else { return }
-        _ = unlinkat(dirFD, name, 0)
     }
 
     private static func openExternalDirectoryFD(_ dirURL: URL) throws -> Int32 {
