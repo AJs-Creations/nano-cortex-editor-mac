@@ -895,7 +895,7 @@ extension PedalStore {
         // and cleanup clears ONLY this run's token (never a subsequent run's gate!).
         let gateToken = await activeSession.setMutatingWriteGate { flags.canTransmitMutatingWrite }
         flags.setOnGateClosed {
-            Task { await activeSession.cancelGatedWrites() }
+            Task { await activeSession.cancelGatedWrites(token: gateToken) }
         }
 
         let env = StoreRestoreEnvironment(store: self, session: activeSession)
@@ -922,6 +922,9 @@ extension PedalStore {
         )
 
         flags.setOnGateClosed(nil)
+        // Round-3 P0 (3) + P1 (4): Cancel any lingering/timed-out held gated writes (including automatic Mute OFF)
+        // scoped strictly to `gateToken` BEFORE uninstalling this run's gate!
+        await activeSession.cancelGatedWrites(token: gateToken)
         await activeSession.clearMutatingWriteGate(token: gateToken)
         releaseRestoreOwnershipSync()
         restore.phase = result.phase
@@ -1299,6 +1302,13 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                     return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "mute_lost", error: "Switch to Preset \(number) cancelled before delivery due to Mute loss.")
                 }
                 return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "not_sent", error: "Switch to Preset \(number) was not sent to the pedal.")
+            } catch TransportError.cancelledAfterSubmission {
+                // Round-3 P0 (1): Submitted to underlying transport before cancellation — pedal MAY have switched!
+                // Never unlock stale old preset; mark state unknown and report sentSwitch = true.
+                sentAny = true
+                if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit { store.dirty = true }
+                store.reorder.knowledge.readFailed()
+                return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: "cancelled_after_submit", error: "Switch to Preset \(number) was cancelled after submission; pedal state must be re-synced.")
             } catch {
                 // Uncertain outcome (frame may have reached the pedal!) — do NOT unlock stale old preset!
                 sentAny = true
@@ -1414,10 +1424,8 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             return RestoreDeleteEmptyResult(ok: false, aborted: true, sentDelete: false, error: "Restore cancelled before deleting Preset \(number).")
         }
 
-        // Leave `applyingPreset` active through `saveForRestore` and clear on exit so buffered pre-save
-        // `type-115(true)` notifications from our own apply writes never trip `isExternalDirtyEdit`.
-        store.restore.applyingPreset = true
-        defer { store.restore.applyingPreset = false }
+        // Round-3 P0 (2): Never suppress external dirty cancellation during type-50 delete!
+        store.restore.applyingPreset = false
         let change = store.changeBegins()
         store.usage = nil
         let load = (index == store.presetIndex) ? store.shiftBegins() : nil
@@ -1432,6 +1440,11 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             store.changeUnsure(change)
             if let load { store.loads.cancelPreservingCurrent(load) }
             return RestoreDeleteEmptyResult(ok: false, aborted: true, sentDelete: false, error: "Delete of Preset \(number) was cancelled before reaching the pedal.")
+        } catch TransportError.cancelledAfterSubmission {
+            // Round-3 P0 (1): Submitted before cancellation — pedal MAY have deleted it!
+            store.changeUnsure(change)
+            if let load { store.reorder.knowledge.readFailed() }
+            return RestoreDeleteEmptyResult(ok: false, aborted: true, sentDelete: true, error: "Delete of Preset \(number) was cancelled after submission; pedal state must be re-synced.")
         } catch {
             store.changeUnsure(change)
             if let load { _ = await store.shiftEnds(load) }
@@ -1502,8 +1515,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         let generation = expectedGeneration ?? liveGen
         let settle = Duration.milliseconds(store.restore.settleMs)
         store.restore.applyingPreset = true
-        var keepApplyingForSave = false
-        defer { if !keepApplyingForSave { store.restore.applyingPreset = false } }
+        defer { store.restore.applyingPreset = false }
 
         // Synchronous @MainActor guard (ZERO await) called immediately before every write AND after every actor hop!
         func syncAbortReason() -> String? {
@@ -1608,10 +1620,21 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 _ = await sendStep("Cab low pass") { await session.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
 
                 // Optional factory cab mic/pos write ONLY if user opted in (`applyCabMic == true`):
-                // Require fresh correlated cab identity read-back first; only write if mic/pos differs!
-                // Check mic write return AND correlated read-back confirmation; abort immediately on failure or mute loss!
+                // Round-3 P1 (6): Require a FRESH metadata list read + correlated post-write cab identity read-back
+                // BEFORE any persistent mic write (matching the shared cab slot path)!
                 if applyCabMic, isFactory, let mic, let pos = position {
                     if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped before cab mic check (\(r)).") }
+                    let listed = await store.readTheList()
+                    if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped after metadata refresh before cab mic check (\(r)).") }
+                    guard listed else {
+                        failedSteps.append("Cab mic/position (fresh metadata read failed)")
+                        return RestoreApplyResult(ok: false, failedSteps: failedSteps, error: "Could not read fresh metadata list before verifying cab slot \(slot); skipped persistent mic write.")
+                    }
+                    let slotCabName = (store.metadata?.irNames.indices.contains(slot - 1) == true) ? store.metadata?.irNames[slot - 1] : nil
+                    guard RestorePlan.sameName(slotCabName, name) else {
+                        failedSteps.append("Cab mic/position (slot \(slot) does not match \(name))")
+                        return RestoreApplyResult(ok: false, failedSteps: failedSteps, error: "Cab slot \(slot) holds “\(slotCabName ?? "(empty)")” instead of “\(name)”; skipped persistent mic write.")
+                    }
                     guard let currentCab = await fetchFreshCabSettings(store: store, slot: slot, expectedCabName: name) else {
                         failedSteps.append("Cab mic/position (could not verify current cab identity)")
                         return RestoreApplyResult(ok: false, failedSteps: failedSteps, error: "Could not verify current cab identity for “\(name)” on slot \(slot); skipped persistent mic write.")
@@ -1734,7 +1757,13 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             if !busy && !store.live.edits.waiting && !store.tempoBusy { break }
             try? await Task.sleep(for: .milliseconds(15))
         }
+        // Let buffered `type-115(true)` echoes from our own apply writes drain while `applyingPreset == true`,
+        // BEFORE releasing `applyingPreset = false` ahead of Save (so hardware edits during Save are NEVER suppressed!).
+        try? await Task.sleep(for: .milliseconds(15))
         if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped before save (\(r)).") }
+        if store.restore.flags.isExternalDirtyEdit {
+            return RestoreApplyResult(ok: false, aborted: "dirty", failedSteps: failedSteps, error: "Hardware edit arrived during apply of Preset \(slotNum).")
+        }
 
         if !failedSteps.isEmpty {
             store.dirty = true
@@ -1745,7 +1774,6 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 error: "Apply had \(failedSteps.count) failed step\(failedSteps.count == 1 ? "" : "s"): \(failedSteps.joined(separator: ", "))."
             )
         }
-        keepApplyingForSave = true
         return RestoreApplyResult(ok: true, pinnedGeneration: generation)
     }
 
@@ -1793,7 +1821,8 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
               store.monitor.reportedOutputsRaw == 1,
               !store.restore.flags.isCancelled,
               !store.restore.flags.isUnmuteAborted,
-              !store.restore.flags.isExternalPresetChanged else {
+              !store.restore.flags.isExternalPresetChanged,
+              !store.restore.flags.isExternalDirtyEdit else {
             store.dirty = true
             return RestoreSaveResult(ok: false, error: "Restore safety guard closed before saving Preset \(number); dirty state preserved.")
         }
@@ -1803,10 +1832,10 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         let padded = nonEmpty.count >= 4 ? nonEmpty : String((nonEmpty + "    ").prefix(4))
         let finalName = RestorePlan.trimUtf8Bytes(padded, maxBytes: 64)
 
-        // Leave `applyingPreset` active through `saveForRestore` and clear on exit so buffered pre-save
-        // `type-115(true)` notifications from our own apply writes never trip `isExternalDirtyEdit`.
-        store.restore.applyingPreset = true
-        defer { store.restore.applyingPreset = false }
+        // Round-3 P0 (2): NEVER set `applyingPreset = true` during Save — hardware edits arriving while type-3
+        // Save is held MUST latch `isExternalDirtyEdit`, cancel the held Save, and NEVER have `dirty` erased!
+        store.restore.applyingPreset = false
+        let seqBeforeSave = store.live.edits.sequence
         let change = store.changeBegins()
         store.usage = nil
 
@@ -1823,8 +1852,11 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 return RestoreSaveResult(ok: false, error: "The pedal refused saving Preset \(number).")
             }
             store.changeConfirmed(change, preset: index, name: finalName)
-            // Let any buffered pre-save `.dirty(true)` event from our own apply writes drain while `applyingPreset == true`.
-            await Task.yield()
+            // NEVER unconditionally erase `dirty`: if any external hardware edit arrived during Save, preserve `dirty = true`!
+            if store.restore.flags.isExternalDirtyEdit || store.live.edits.sequence != seqBeforeSave {
+                store.dirty = true
+                return RestoreSaveResult(ok: false, error: "Hardware edit arrived while saving Preset \(number); dirty state preserved.")
+            }
             store.dirty = false
             return RestoreSaveResult(ok: true)
         } catch TransportError.otherAnswer {
@@ -1908,14 +1940,13 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         let freshName = store.presetIsEmpty(index) ? "" : (store.storedName(index) ?? "")
 
         // 3. Reload preset from flash (re-checking switch safety!)
+        // Round-3 P1 (6): NEVER accept uncorrelated type-96 cab replies! Only accept explicit post-write correlated `reloadCabToken`.
         var freshFX: [Slot: [Float]] = [:]
         var freshCab: CabSettings? = nil
         var reloadCabToken: Int? = nil
         store.restore.fxCapture = { slot, floats in freshFX[slot] = floats }
         store.restore.cabCapture = { settings, asked in
-            if let tok = reloadCabToken {
-                if asked == tok { freshCab = settings }
-            } else {
+            if let tok = reloadCabToken, asked == tok {
                 freshCab = settings
             }
         }
@@ -1972,6 +2003,10 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             if keepDirty { store.dirty = true }
             store.loads.cancelPreservingCurrent(load)
             return RestoreReadBackResult(ok: false, aborted: true, code: keepDirty ? "dirty" : "cancelled", error: "Reload of Preset \(number) cancelled before delivery.")
+        } catch TransportError.cancelledAfterSubmission {
+            if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit { store.dirty = true }
+            store.reorder.knowledge.readFailed()
+            return RestoreReadBackResult(ok: false, aborted: true, code: "cancelled_after_submit", error: "Reload of Preset \(number) cancelled after submission; pedal state must be re-synced.")
         } catch {
             store.finishLoad(load)
             return RestoreReadBackResult(ok: false, error: "Could not reload Preset \(number) after saving: \(error)")
@@ -1981,19 +2016,19 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             return RestoreReadBackResult(ok: false, aborted: true, code: abortCode, error: "Read-back of Preset \(number) aborted (\(abortCode)).")
         }
 
-        // 4. Fresh cab tone (type 95 -> 96) if cab is on & slot-based (strict post-write confirmation!)
+        // 4. ALWAYS request a fresh post-write correlated cab refresh (type 95 -> 96, requireWriteComplete: true)
+        // when cab is on & slot-based (NEVER relying on an earlier uncorrelated type-96 reply!).
         if expectCabTone && readState.cabOn && !readState.cabFromLibrary && readState.cabSlot > 0 {
-            if freshCab == nil {
-                store.restore.nextCabAskedToken += 1
-                let tok = store.restore.nextCabAskedToken
-                reloadCabToken = tok
-                await session.refreshCab(slot: readState.cabSlot, asked: tok, requireWriteComplete: true)
-                let cabDeadline = Date().addingTimeInterval(min(2.0, timeout))
-                while freshCab == nil && Date() < cabDeadline {
-                    guard store.connected, store.session === session else { break }
-                    if store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted || !store.restore.flags.isMuteConfirmedOn { break }
-                    try? await Task.sleep(for: .milliseconds(15))
-                }
+            freshCab = nil
+            store.restore.nextCabAskedToken += 1
+            let tok = store.restore.nextCabAskedToken
+            reloadCabToken = tok
+            await session.refreshCab(slot: readState.cabSlot, asked: tok, requireWriteComplete: true)
+            let cabDeadline = Date().addingTimeInterval(min(2.0, timeout))
+            while freshCab == nil && Date() < cabDeadline {
+                guard store.connected, store.session === session else { break }
+                if store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted || store.restore.flags.isExternalPresetChanged || store.restore.flags.isExternalDirtyEdit || !store.restore.flags.isMuteConfirmedOn { break }
+                try? await Task.sleep(for: .milliseconds(15))
             }
         }
         if let abortCode = await canSwitch() {
@@ -2251,7 +2286,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         let deadline = Date().addingTimeInterval(1.6)
         while matchedCab == nil && !wrongIdentity && Date() < deadline {
             guard store.connected, store.session === session else { break }
-            if store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted || store.restore.flags.isExternalPresetChanged || !store.restore.flags.isMuteConfirmedOn { break }
+            if store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted || store.restore.flags.isExternalPresetChanged || store.restore.flags.isExternalDirtyEdit || !store.restore.flags.isMuteConfirmedOn { break }
             try? await Task.sleep(for: .milliseconds(15))
         }
         return wrongIdentity ? nil : matchedCab
@@ -2276,9 +2311,15 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 && !store.restore.flags.isCancelled
                 && !store.restore.flags.isUnmuteAborted
                 && !store.restore.flags.isExternalPresetChanged
+                && !store.restore.flags.isExternalDirtyEdit
         }
         guard syncMicGuard() else {
             return (false, "Mute Guitar Output ON was lost or restore was cancelled before cab mic write.")
+        }
+        // Round-3 P1 (6): Always require a FRESH metadata list read before any persistent cab mic write!
+        let listed = await store.readTheList()
+        guard listed, syncMicGuard() else {
+            return (false, "Could not confirm fresh metadata list before persistent cab mic write for “\(cabName)”.")
         }
         let slotCabName = (store.metadata?.irNames.indices.contains(slot - 1) == true) ? store.metadata?.irNames[slot - 1] : nil
         guard RestorePlan.sameName(slotCabName, cabName) else {

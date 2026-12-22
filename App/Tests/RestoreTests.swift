@@ -767,6 +767,13 @@ final class RestoreTests: XCTestCase {
             XCTAssertTrue(pedalState.dirty, "FakePedal dirty flag MUST remain true!")
             XCTAssertTrue(rig.store.dirty, "Editor store.dirty MUST remain true!")
             XCTAssertEqual(rig.store.presetIndex, 1, "Editor must still agree with FakePedal on Preset 2!")
+
+            // Round-3 P1 (5): Proven-unsent switch MUST NOT leave `presetUnread == true` — subsequent edits must still work!
+            let session = try XCTUnwrap(rig.store.session)
+            let followUpOk = await session.setAmp(.gain, 215)
+            XCTAssertTrue(followUpOk, "Subsequent edit after truly unsent switch MUST succeed (presetUnread restored)!")
+            let updatedGain = await rig.pedal.state.amp[.gain]
+            XCTAssertEqual(updatedGain, 215)
         }
     }
 
@@ -995,6 +1002,288 @@ final class RestoreTests: XCTestCase {
                 return ProtoFields.parse(body).message(3) != nil
             }
             XCTAssertEqual(micWrites.count, 0, "ZERO persistent cab mic writes allowed when post-write type-96 did not arrive!")
+        }
+    }
+
+    // MARK: - 18. Astra Round-3 P0 (1): Post-Submission Cancel Throws cancelledAfterSubmission (Never Unsent!)
+
+    func testR3_P0_1_PostSubmissionCancellationThrowsCancelledAfterSubmissionNeverUnsent() async throws {
+        // Part A: BluetoothTransport.PendingWrite distinguishes pre-submission vs post-submission cancel!
+        let pre = BluetoothTransport.PendingWrite()
+        let preTask = Task {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { c in
+                    _ = pre.install(c)
+                }
+            } onCancel: {
+                pre.cancel()
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+        preTask.cancel()
+        do {
+            try await preTask.value
+            XCTFail("Expected pre-submission cancel to throw CancellationError")
+        } catch is CancellationError {
+            // Expected: proven unsent!
+        } catch {
+            XCTFail("Expected CancellationError for pre-submission cancel, got \(error)")
+        }
+
+        let post = BluetoothTransport.PendingWrite()
+        let postTask = Task {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { c in
+                    if post.install(c) {
+                        // Simulate writeValue already submitted to CoreBluetooth, waiting for didWriteValueFor ack!
+                        post.transmitIfNotCancelled { }
+                    }
+                }
+            } onCancel: {
+                post.cancel()
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+        postTask.cancel()
+        do {
+            try await postTask.value
+            XCTFail("Expected post-submission cancel to throw TransportError.cancelledAfterSubmission")
+        } catch TransportError.cancelledAfterSubmission {
+            // Expected: possibly sent!
+        } catch {
+            XCTFail("Expected TransportError.cancelledAfterSubmission, got \(error)")
+        }
+
+        // Part B: Session propagates TransportError.cancelledAfterSubmission (NOT .notSent) on post-submission cancel!
+        try await StoreRig.with { rig in
+            let session = try XCTUnwrap(rig.store.session)
+            await rig.pedal.setWriteGate { bytes in
+                if Frame.type(of: bytes) == 29 {
+                    throw TransportError.cancelledAfterSubmission
+                }
+            }
+            do {
+                _ = try await session.selectPreset(index: 0)
+                XCTFail("Expected TransportError.cancelledAfterSubmission from selectPreset")
+            } catch TransportError.cancelledAfterSubmission {
+                // Expected!
+            } catch {
+                XCTFail("Expected TransportError.cancelledAfterSubmission (NOT notSent!), got \(error)")
+            }
+            await rig.pedal.setWriteGate(nil)
+        }
+    }
+
+    // MARK: - 19. Astra Round-3 P0 (2): Hardware Edits During Held Type 50 Delete & Held Type 3 Save
+
+    func testR3_P0_2_HardwareEditDuringHeldDeleteAndHeldSaveCancelsBeforeDeliveryAndPreservesDirty() async throws {
+        // Part A: Hardware knob edit during held type-50 delete cancels type-50 BEFORE delivery & preserves edit!
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            // Backup has Preset 3 empty (currently used on DemoState).
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Slot One", gainRaw: 90),
+                2: makePresetJSON(name: "Origin Two", gainRaw: 120),
+            ])
+            rig.gate.forget()
+            rig.gate.hold(50)
+            let sentBeforeDelete = await rig.sent()
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [3], restoreSlots: false, restoreFootswitches: false, ensureEmptyCleared: true)
+                )
+            }
+            try await rig.until("type 50 delete held at gate") { rig.gate.arrived(50) >= 1 }
+
+            // User turns hardware amp gain knob to 222 while type-50 delete is held!
+            await rig.pedal.turnOnPedal(.amp(.gain), raw: 222)
+            try await rig.until("store saw dirty edit during held delete") { rig.store.dirty }
+            try? await Task.sleep(for: .milliseconds(30))
+            rig.gate.open(50)
+
+            let res = await task.value
+            XCTAssertNotEqual(res.phase, .done, "Restore must abort when hardware edit arrived during held delete!")
+            let delivered = await rig.types(since: sentBeforeDelete)
+            XCTAssertFalse(delivered.contains(50), "Held type-50 delete MUST be cancelled BEFORE delivery! Got: \(delivered)")
+            let pedalState = await rig.pedal.state
+            XCTAssertFalse(rig.store.presetIsEmpty(2), "Preset 3 must NOT have been deleted!")
+            XCTAssertEqual(pedalState.amp[.gain], 222, "Hardware edit gain=222 MUST be preserved on pedal!")
+            XCTAssertTrue(pedalState.dirty)
+            XCTAssertTrue(rig.store.dirty, "Editor store.dirty MUST remain true!")
+        }
+
+        // Part B: Hardware knob edit during held type-3 Save cancels type-3 BEFORE delivery & NEVER erases dirty!
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Held Save Slot", gainRaw: 90),
+            ])
+            rig.gate.forget()
+            rig.gate.hold(3)
+            let sentBeforeSave = await rig.sent()
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+            try await rig.until("type 3 save held at gate") { rig.gate.arrived(3) >= 1 }
+
+            // User turns hardware amp gain knob to 233 while type-3 Save is held!
+            await rig.pedal.turnOnPedal(.amp(.gain), raw: 233)
+            try? await Task.sleep(for: .milliseconds(40))
+            rig.gate.open(3)
+
+            let res = await task.value
+            XCTAssertNotEqual(res.phase, .done, "Restore must fail/abort when hardware edit arrived during held Save!")
+            let delivered = await rig.types(since: sentBeforeSave)
+            XCTAssertFalse(delivered.contains(3), "Held type-3 Save MUST be cancelled BEFORE delivery! Got: \(delivered)")
+            let pedalState = await rig.pedal.state
+            XCTAssertEqual(pedalState.amp[.gain], 233, "Hardware edit gain=233 MUST be preserved on pedal!")
+            XCTAssertTrue(pedalState.dirty, "FakePedal dirty flag MUST remain true!")
+            XCTAssertTrue(rig.store.dirty, "Editor store.dirty MUST NEVER be erased!")
+        }
+    }
+
+    // MARK: - 20. Astra Round-3 P0 (3): Timed-Out Held Automatic Mute OFF Cancelled & Never Lands After Exit
+
+    func testR3_P0_3_TimedOutHeldAutomaticMuteOffCancelledAndNeverLandsAfterRestoreExits() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            // Short mute timeout so held final automatic OFF times out quickly!
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 0.35, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Timeout Off Slot", gainRaw: 95),
+            ])
+
+            // Let Mute ON succeed, then hold the FINAL automatic Mute OFF (type 67) past timeout!
+            rig.gate.forget()
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+            try await rig.until("Mute ON confirmed on pedal") { await rig.pedal.state.muteOutputs == true }
+            rig.gate.forget()
+            rig.gate.hold(67)
+
+            // Wait for `runMutedRestore` to time out and EXIT COMPLETELY while type-67 OFF is held!
+            let res = await task.value
+            XCTAssertFalse(res.muteRestored, "Timed-out automatic Mute OFF must NOT report muteRestored = true!")
+            XCTAssertFalse(rig.store.restore.running)
+            let sentAtExit = await rig.sent()
+
+            // Now release the gate AFTER restore has exited and torn down its write gate!
+            rig.gate.open(67)
+            try? await Task.sleep(for: .milliseconds(80))
+
+            let deliveredAfterExit = await rig.types(since: sentAtExit)
+            XCTAssertFalse(
+                deliveredAfterExit.contains(67),
+                "Timed-out held automatic Mute OFF MUST be cancelled before exit and NEVER land later! Got: \(deliveredAfterExit)"
+            )
+            let stillMuted = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(stillMuted, "Pedal MUST remain safely muted ON after restore exited with timed-out OFF!")
+        }
+    }
+
+    // MARK: - 21. Astra Round-3 P1 (4): Scoped Cancellation Does Not Cancel Subsequent Run's Writes
+
+    func testR3_P1_4_ScopedCancellationDoesNotCancelSubsequentRunWrites() async throws {
+        try await StoreRig.with { rig in
+            let session = try XCTUnwrap(rig.store.session)
+            let token1 = await session.setMutatingWriteGate { true }
+            let token2 = await session.setMutatingWriteGate { true }
+
+            rig.gate.forget()
+            rig.gate.hold(26) // Amp gain frame type
+            let writeTask = Task { await session.setAmp(.gain, 177) }
+            try await rig.until("amp write held under token2") { rig.gate.arrived(26) >= 1 }
+
+            // Stale cancellation for token1 MUST NOT cancel token2's in-flight write!
+            await session.cancelGatedWrites(token: token1)
+            try? await Task.sleep(for: .milliseconds(20))
+            rig.gate.open(26)
+
+            let ok = await writeTask.value
+            XCTAssertTrue(ok, "Stale cancelGatedWrites(token: token1) MUST NOT cancel token2's write!")
+            await session.clearMutatingWriteGate(token: token2)
+        }
+    }
+
+    // MARK: - 22. Astra Round-3 P1 (6): Per-Preset Readback Ignores Uncorrelated Cab Reply & Uses Fresh Correlated Read
+
+    func testR3_P1_6_PerPresetReadbackIgnoresUncorrelatedCabReplyAndUsesFreshCorrelatedRead() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            // Selected-preset restore (restoreSlots: false) with factory cab slot 1 ("412 V30").
+            let validated = try makeBackupOnDisk(
+                rig: rig,
+                usedPresets: [1: makePresetJSON(name: "Correlated Cab Readback", gainRaw: 112)]
+            )
+
+            // Hold Save (type 3) so we can engage the type-95 hold strictly for reloadAndReadBackOnMain!
+            rig.gate.forget()
+            rig.gate.hold(3)
+
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+
+            try await rig.until("Save type-3 reached gate") { rig.gate.arrived(3) >= 1 }
+            rig.gate.hold(95)
+            rig.gate.open(3)
+
+            try await rig.until("readback issued explicit type-95 cab refresh") { rig.gate.arrived(95) >= 1 }
+
+            // Inject bogus uncorrelated type-96 (wrong cab/mic!) while type-95 is held before transmission completes.
+            // If reloadAndReadBackOnMain accepted uncorrelated replies, it would finish immediately with this bogus
+            // cab and fail verification; instead it MUST ignore it and wait for its own post-write correlated reply!
+            let bogusRec = ProtoWriter()
+                .int(1, 0)
+                .string(2, "Bogus Uncorrelated Cab")
+                .int(3, 1)
+                .string(4, "Condenser 414")
+                .string(5, "Bogus/Condenser 414/1")
+            let bogusBody = ProtoWriter().int(1, 6).int(3, 1).message(5, bogusRec).build()
+            await rig.pedal.notify(type: 96, body: bogusBody)
+            try? await Task.sleep(for: .milliseconds(50))
+
+            // Release the held type-95 so the real post-write correlated reply arrives!
+            rig.gate.open(95)
+
+            let res = await task.value
+            XCTAssertEqual(res.phase, .done, "Per-preset read-back must ignore uncorrelated type-96 and verify via fresh correlated type-95 -> 96! Got: \(res)")
+            let p1 = try XCTUnwrap(res.slotOutcomes.first { $0.number == 1 })
+            XCTAssertTrue(
+                p1.outcome.status == .verified || p1.outcome.status == .verifiedWithWarnings,
+                "Expected verified or verifiedWithWarnings, got \(p1.outcome)"
+            )
+            XCTAssertEqual(p1.outcome.diffs, [], "Must have ZERO read-back diffs after ignoring uncorrelated bogus type-96!")
+            XCTAssertEqual(p1.outcome.retries, 0, "Must verify on first pass without retrying due to bogus type-96!")
+            XCTAssertFalse(
+                p1.outcome.warnings.contains { $0.contains("Bogus") || $0.contains("414") },
+                "Uncorrelated bogus type-96 must never leak into read-back warnings: \(p1.outcome.warnings)"
+            )
+            XCTAssertEqual(res.counts.mismatch, 0)
+            XCTAssertEqual(res.counts.failed, 0)
+            XCTAssertEqual(res.muteRestored, true)
         }
     }
 }

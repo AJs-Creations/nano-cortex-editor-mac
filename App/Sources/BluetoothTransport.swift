@@ -23,6 +23,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Void, Error>?
         private var cancelled = false
+        private var submitted = false
         private var finished: Result<Void, Error>?
 
         /// Installs the caller's continuation. Returns `true` if still active and should be enqueued,
@@ -50,17 +51,21 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
 
         func cancel() {
             let toResume: CheckedContinuation<Void, Error>?
+            let err: Error
             lock.lock()
             cancelled = true
+            // Round-3 P0 (1): Distinguish pre-submission cancel (`CancellationError`, proven unsent)
+            // from post-submission/pre-ack cancel (`TransportError.cancelledAfterSubmission`, possibly sent!).
+            err = submitted ? TransportError.cancelledAfterSubmission : CancellationError()
             if finished == nil {
-                finished = .failure(CancellationError())
+                finished = .failure(err)
                 toResume = continuation
                 continuation = nil
             } else {
                 toResume = nil
             }
             lock.unlock()
-            toResume?.resume(throwing: CancellationError())
+            toResume?.resume(throwing: err)
         }
 
         /// Atomically checks cancellation and runs `submit` while holding `lock`, so `cancel()`
@@ -75,6 +80,7 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
                 lock.unlock()
                 return false
             }
+            submitted = true
             submit()
             lock.unlock()
             return true

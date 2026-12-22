@@ -781,9 +781,9 @@ final class PresetFileTests: XCTestCase {
         write1.cancel()
         do {
             try await write1.value
-            XCTFail("Write 1 cancelled after submission before ack must throw CancellationError")
-        } catch is CancellationError {
-            // Expected!
+            XCTFail("Write 1 cancelled after submission before ack must throw TransportError.cancelledAfterSubmission")
+        } catch TransportError.cancelledAfterSubmission {
+            // Expected: writeValue submission had already begun, so Session must NOT treat it as proven unsent!
         }
         XCTAssertTrue(state.firstSubmitFinished, "Cancellation must not complete before in-progress waiter registration + writeValue submission finishes")
 

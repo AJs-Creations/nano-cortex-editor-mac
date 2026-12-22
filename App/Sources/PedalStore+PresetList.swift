@@ -254,6 +254,7 @@ extension PedalStore {
         case .timeout?: "It did not answer in time."
         case .notConnected?: "The connection was lost."
         case .notSent?, .presetChanged?: "The question did not reach it."
+        case .cancelledAfterSubmission?: "The write was cancelled after submission, so its outcome is uncertain."
         case .refused(let what)?: "Its answer could not be used: \(what)."
         case .otherAnswer?: "Its answer was not clear."
         case nil: "\(e)"

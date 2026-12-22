@@ -15,6 +15,9 @@ public protocol NanoTransport: Sendable {
 public enum TransportError: Error, Sendable { case notConnected, timeout(String), refused(String)
     /// It never went out, so it changed nothing. With the others the pedal may have got it.
     case notSent(String)
+    /// Submitted to the underlying transport (e.g. CoreBluetooth `writeValue`), then cancelled before ack:
+    /// the pedal MAY have received it, so callers MUST treat it as possibly sent (never unlock stale state!).
+    case cancelledAfterSubmission
     /// The same, because the pedal went to another preset than the one it was meant for.
     case presetChanged
     /// No answer that counts: it names another preset than the one asked for, or none, or an earlier one to the same question is still
