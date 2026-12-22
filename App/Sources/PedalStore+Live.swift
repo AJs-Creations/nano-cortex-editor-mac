@@ -56,6 +56,18 @@ extension PedalStore {
     func applyDirtyReport(_ d: Bool) {
         live.edits.pedalReported(at: Date())
         if reorder.awaitingMove { append("Ignoring transient preset-dirty notification during preset reorder."); return }
+        if restore.running && !restore.applyingPreset {
+            if d {
+                restore.flags.markExternalDirtyEdit()
+                dirty = true
+                return
+            }
+            // Never let a clean load's type-115(false) wipe a detected external dirty edit during restore!
+            if restore.flags.isExternalDirtyEdit {
+                dirty = true
+                return
+            }
+        }
         dirty = d
     }
 

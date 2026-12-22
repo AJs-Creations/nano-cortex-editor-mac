@@ -776,6 +776,136 @@ final class RestorePlanTests: XCTestCase {
         XCTAssertEqual(written, Data(text.utf8).count)
         XCTAssertEqual(try String(contentsOf: outURL, encoding: .utf8), text)
     }
+
+    // MARK: - Astra Round-1 Regression Tests (P1 #5, P1 #6)
+
+    func testP1_5_SwitchedAnyNotPrematureAndExternalFootswitchChangePreventsOriginOverwrite() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let created = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1766318400))
+        let bkId = created.backupId
+        // Backup has Preset 1 (ok) and Preset 2 (empty). Origin is Preset 1.
+        let p1 = makeMinimalPresetJSON(name: "Keep One", gainRaw: 100)
+        let bk = makeBackupDocument(usedPresets: [1: p1])
+        let saved = try store.saveBackup(
+            backupId: bkId, backupData: bk.data,
+            manifest: makeValidManifest(backupId: bkId, sha256: bk.sha256)
+        )
+        let validated = try RestorePlan.validateBackupForRestore(
+            backupId: bkId, backup: bk.json, rawBackupData: bk.data,
+            manifest: saved.manifest, manifestValid: true, digestVerified: true
+        ).get()
+
+        // Part A: Deleting an INACTIVE slot (Preset 2 while origin is Preset 1) MUST NOT set switchedAny = true!
+        let mockInactiveDel = MockRestoreEnv(libraryStore: store)
+        mockInactiveDel.currentSlot = 1
+        let resDel = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockInactiveDel,
+            options: RestoreOptions(mode: .selected, selectedSlots: [2], ensureEmptyCleared: true)
+        )
+        XCTAssertEqual(resDel.phase, .done)
+        XCTAssertFalse(resDel.switchedAny, "Deleting an inactive slot must NOT mark switchedAny = true!")
+
+        // Part B: Restoring ONLY the already-active origin slot (Preset 1) MUST NOT mark switchedAny = true,
+        // AND if an external footswitch changed the pedal to Preset 5 right before cleanup, cleanup MUST NOT
+        // overwrite the footswitch selection with origin Preset 1 (zero origin switch + zero Mute OFF)!
+        let mockFootswitch = MockRestoreEnv(libraryStore: store)
+        mockFootswitch.currentSlot = 1
+        mockFootswitch.footswitchJumpAfterSlot = (slot: 1, toPreset: 5)
+        let resFs = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockFootswitch,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1])
+        )
+        XCTAssertFalse(resFs.switchedAny, "Restoring only the already-active slot must NOT mark switchedAny = true!")
+        XCTAssertEqual(mockFootswitch.originReturnAttempts, 0, "Must NOT send an origin switch overwriting an external footswitch change!")
+        XCTAssertFalse(resFs.originVerified)
+        XCTAssertFalse(resFs.muteRestored)
+        XCTAssertEqual(mockFootswitch.muteOffAttempts, 0)
+    }
+
+    func testP1_6_FailedMuteOnFreshOffClearsJournalAndPropagatesJournalErrors() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let created = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1766318400))
+        let bkId = created.backupId
+        let p1 = makeMinimalPresetJSON(name: "Slot One", gainRaw: 100)
+        let bk = makeBackupDocument(usedPresets: [1: p1])
+        let saved = try store.saveBackup(
+            backupId: bkId, backupData: bk.data,
+            manifest: makeValidManifest(backupId: bkId, sha256: bk.sha256)
+        )
+        let validated = try RestorePlan.validateBackupForRestore(
+            backupId: bkId, backup: bk.json, rawBackupData: bk.data,
+            manifest: saved.manifest, manifestValid: true, digestVerified: true
+        ).get()
+
+        // Case A: setAndConfirmMuteOutput(true) fails with ok=false, fresh=true, reportedRaw=0 (pedal confirmed still OFF!):
+        // MUST recognize fresh confirmed OFF via isFreshConfirmedOff (NOT isFreshExactMute requiring ok==true) and clear fresh journal!
+        let mockFreshOff = MockRestoreEnv(libraryStore: store)
+        mockFreshOff.muteOnResultOverride = BackupMuteReadResult(
+            ok: false, fresh: true, confirmed: false, reportedRaw: 0, reportedBool: false,
+            error: "Pedal refused Mute ON and freshly confirmed OFF (raw 0)."
+        )
+        let resA = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockFreshOff,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1])
+        )
+        XCTAssertEqual(resA.phase, .failed)
+        XCTAssertEqual(resA.code, "mute_unconfirmed")
+        XCTAssertTrue(resA.journalCleared, "Fresh confirmed OFF (ok=false, fresh=true, raw=0) MUST clear the fresh journal!")
+        XCTAssertNil(try store.getRestoreJournal().journal, "Journal must be cleared when Mute ON failed with fresh OFF readback!")
+
+        // Case B: Same fresh-OFF failure, but clearRestoreJournal FAILS -> error MUST be propagated (NOT discarded)!
+        let mockClearFail = MockRestoreEnv(libraryStore: store)
+        mockClearFail.muteOnResultOverride = BackupMuteReadResult(
+            ok: false, fresh: true, confirmed: false, reportedRaw: 0, reportedBool: false,
+            error: "Pedal refused Mute ON and freshly confirmed OFF (raw 0)."
+        )
+        store.onBeforeRestoreJournalClear = { throw LibraryStoreError.ioError("Simulated clear EIO") }
+        let resB = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockClearFail,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1])
+        )
+        store.onBeforeRestoreJournalClear = nil
+        XCTAssertEqual(resB.phase, .failed)
+        XCTAssertFalse(resB.journalCleared)
+        XCTAssertTrue(resB.error?.contains("Simulated clear EIO") == true, "Journal clear error MUST be propagated, got: \(resB.error ?? "nil")")
+        // Clean up for Case C
+        if let j = try store.getRestoreJournal().journal {
+            _ = try store.clearRestoreJournal(backupId: j.backupId, runToken: j.runToken)
+        }
+
+        // Case C: Mute ON fails without fresh OFF (ambiguous/timeout) AND persisting mute_unrestored journal FAILS ->
+        // journal write error MUST be propagated in result.error!
+        let mockWriteFail = MockRestoreEnv(libraryStore: store)
+        mockWriteFail.muteOnResultOverride = BackupMuteReadResult(
+            ok: false, fresh: false, confirmed: false, reportedRaw: nil, reportedBool: nil,
+            error: "Timed out waiting for Mute ON."
+        )
+        final class WriteCounter: @unchecked Sendable {
+            let lock = NSLock()
+            var n = 0
+            func next() -> Int { lock.withLock { n += 1; return n } }
+        }
+        let counter = WriteCounter()
+        store.onBeforeRestoreJournalWrite = {
+            if counter.next() >= 2 { throw LibraryStoreError.ioError("Simulated write ENOSPC") }
+        }
+        let resC = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockWriteFail,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1])
+        )
+        store.onBeforeRestoreJournalWrite = nil
+        XCTAssertEqual(resC.phase, .failed)
+        XCTAssertTrue(resC.error?.contains("Simulated write ENOSPC") == true, "Journal write error MUST be propagated, got: \(resC.error ?? "nil")")
+    }
 }
 
 // MARK: - Headless MockRestoreEnv
@@ -795,6 +925,9 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
     var cancelled = false
     var savedSlots: [Int] = []
     var muteOffAttempts = 0
+    var originReturnAttempts = 0
+    var footswitchJumpAfterSlot: (slot: Int, toPreset: Int)? = nil
+    var muteOnResultOverride: BackupMuteReadResult? = nil
     var appliedPlans: [Int: PresetImportPlan] = [:]
 
     init(
@@ -822,6 +955,8 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
     func markMuteConfirmedOn(_ on: Bool) async { lock.withLock { muteConfirmed = on } }
     func isDirty() async -> Bool { false }
     func currentPresetNumber() async -> Int { lock.withLock { currentSlot } }
+    func currentPresetGeneration() async -> UInt64? { 1 }
+    func externalPresetChangeDetected() async -> Bool { false }
     func isPresetEmpty(_ number: Int) async -> Bool { number > 2 }
     func presetName(_ number: Int) async -> String? { number <= 2 ? "Initial \(number)" : nil }
     func captureSlotName(_ slot: Int) async -> String? { slot == 1 ? (failCaptureSlot ? "Different Cap" : "Silver Jubilee Ch1") : "" }
@@ -853,6 +988,9 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
         _ on: Bool, timeout: TimeInterval, retries: Int, expectedPresetForUnmute: Int?,
         guardBeforeWrite: (@Sendable () async -> String?)?
     ) async -> BackupMuteReadResult {
+        if on, let override = muteOnResultOverride {
+            return override
+        }
         if let g = guardBeforeWrite, let err = await g() {
             return BackupMuteReadResult(ok: false, fresh: false, confirmed: false, error: err)
         }
@@ -864,25 +1002,28 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
         return BackupMuteReadResult(ok: true, fresh: true, confirmed: true, reportedRaw: on ? 1 : 0, reportedBool: on)
     }
     func loadAndSettlePreset(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool, canSwitch: @Sendable () async -> String?) async -> RestoreSwitchResult {
-        if let why = await canSwitch() { return RestoreSwitchResult(ok: false, aborted: true, code: why) }
-        lock.withLock { currentSlot = number }
-        return RestoreSwitchResult(ok: true)
+        if let why = await canSwitch() { return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: false, code: why) }
+        lock.withLock {
+            if originRestore { originReturnAttempts += 1 }
+            currentSlot = number
+        }
+        return RestoreSwitchResult(ok: true, sentSwitch: true, pinnedGeneration: 1)
     }
     func verifyFreshOriginState(_ originPreset: Int, timeout: TimeInterval) async -> RestoreOriginVerifyResult {
         if failOriginVerify { return RestoreOriginVerifyResult(ok: false, reason: "origin_changed") }
         return RestoreOriginVerifyResult(ok: true)
     }
     func deleteAndVerifyEmptyPreset(_ number: Int, timeout: TimeInterval) async -> RestoreDeleteEmptyResult {
-        RestoreDeleteEmptyResult(ok: true, verifiedEmpty: true)
+        RestoreDeleteEmptyResult(ok: true, verifiedEmpty: true, sentDelete: true)
     }
-    func applyPresetPlan(slotNum: Int, plan: PresetImportPlan, applyCabMic: Bool, applyExpression: Bool) async -> RestoreApplyResult {
+    func applyPresetPlan(slotNum: Int, plan: PresetImportPlan, applyCabMic: Bool, applyExpression: Bool, expectedGeneration: UInt64?) async -> RestoreApplyResult {
         if failApplySlots.contains(slotNum) {
-            return RestoreApplyResult(ok: false, failedSteps: ["Amp gain"], error: "Simulated write failure")
+            return RestoreApplyResult(ok: false, failedSteps: ["Amp gain"], pinnedGeneration: expectedGeneration, error: "Simulated write failure")
         }
         lock.withLock { appliedPlans[slotNum] = plan }
-        return RestoreApplyResult(ok: true)
+        return RestoreApplyResult(ok: true, pinnedGeneration: expectedGeneration)
     }
-    func savePresetSlot(_ number: Int, name: String, timeout: TimeInterval) async -> RestoreSaveResult {
+    func savePresetSlot(_ number: Int, name: String, timeout: TimeInterval, expectedGeneration: UInt64?) async -> RestoreSaveResult {
         lock.withLock {
             savedSlots.append(number)
             if cancelAfterSaveSlot == number { cancelled = true }
@@ -925,6 +1066,9 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
             name: plan.presetName, state: dump, cab: cab,
             activeFXWireFloats: [.pre1: [0.5, 0.5, 0.5]], tempo: plan.tempoBpm
         )
+        if let jump = footswitchJumpAfterSlot, jump.slot == number {
+            lock.withLock { currentSlot = jump.toPreset }
+        }
         return RestoreReadBackResult(ok: true, actual: actual)
     }
     func restoreCaptureSlot(slot: Int, name: String, hash: String?) async -> RestoreSharedSlotResult {

@@ -16,7 +16,9 @@ final class RestoreTests: XCTestCase {
 
     private func makeBackupOnDisk(
         rig: StoreRig,
-        usedPresets: [Int: JSONValue]
+        usedPresets: [Int: JSONValue],
+        cabSlot1Mic: String = "Dynamic 57",
+        cabSlot1Pos: Int = 3
     ) throws -> RestoreValidatedBackup {
         var entries: [JSONValue] = []
         for n in 1...64 {
@@ -67,8 +69,8 @@ final class RestoreTests: XCTestCase {
                         "source": .string("factory"),
                         "name": .string("412 V30"),
                         "cloudId": .null,
-                        "mic": .string("Dynamic 57"),
-                        "position": .number(3),
+                        "mic": .string(cabSlot1Mic),
+                        "position": .number(Double(cabSlot1Pos)),
                     ]),
                 ]),
             ]),
@@ -439,7 +441,7 @@ final class RestoreTests: XCTestCase {
         }
     }
 
-    // MARK: - 6. Automatic Mute OFF Bound to expectedGeneration (Cancels on Footswitch Switch!)
+    // MARK: - 6. Automatic Mute OFF Bound to expectedGeneration (Cancels on Footswitch Switch! — P2 #8)
 
     func testMuteOffBoundToExpectedGenerationCancelsOnPresetSwitch() async throws {
         try await StoreRig.with { rig in
@@ -447,25 +449,41 @@ final class RestoreTests: XCTestCase {
             _ = await rig.store.readFreshMuteOutput()
 
             // Hold type-67 writes at the transport boundary so a footswitch switch arrives before transmission!
+            rig.gate.forget()
             rig.gate.hold(67)
             let muteTask = Task {
                 await rig.store.setAndConfirmMuteOutput(
                     false,
                     timeout: 2.0,
-                    retries: 0,
+                    retries: 1,
                     expectedPresetForUnmute: rig.store.presetIndex + 1,
                     allowDirtyForUnmute: false
                 )
             }
-            try await rig.until("type 67 reached write gate") { rig.gate.arrived(67) > 0 }
-            // Pedal switches preset via footswitch -> cancels queued/held type-67 write with presetChanged!
+            try await rig.until("type 67 reached write gate") { rig.gate.arrived(67) >= 1 }
+            let sentBeforeOff = await rig.sent()
+
+            // Pedal switches preset via footswitch -> cancels queued/held type-67 write with TransportError.presetChanged!
             await rig.pedal.pressFootswitch(to: 5, report: true)
             try await rig.until("store saw reported footswitch change") { rig.store.loads.loading || rig.store.presetIndex == 5 }
             try? await Task.sleep(for: .milliseconds(30))
             rig.gate.open(67)
 
             let res = await muteTask.value
+            XCTAssertFalse(res.ok)
             XCTAssertFalse(res.confirmed)
+            // Assert exact TransportError.presetChanged cancellation path (NOT a generic timeout/failure)!
+            XCTAssertTrue(
+                res.error?.contains("cancelled OFF write") == true,
+                "Expected exact TransportError.presetChanged cancellation error, got: \(res.error ?? "nil")"
+            )
+            // Assert EXACT transmitted frame count: ZERO type-67 OFF frames delivered (attempt 0 cancelled AND retry 1 suppressed)!
+            let deliveredAfterHold = await rig.types(since: sentBeforeOff)
+            XCTAssertEqual(
+                deliveredAfterHold.filter { $0 == 67 }.count,
+                0,
+                "ZERO type-67 OFF frames may be transmitted after presetChanged (attempt 0 + retry 1)! Got: \(deliveredAfterHold)"
+            )
             let stillMuted = await rig.pedal.state.muteOutputs
             XCTAssertTrue(stillMuted, "Cancelled Mute OFF write MUST keep Mute Guitar Output ON!")
         }
@@ -535,6 +553,253 @@ final class RestoreTests: XCTestCase {
             XCTAssertFalse(openedTampered)
             XCTAssertNil(rig.store.restore.reviewSession)
             XCTAssertNotNil(rig.store.restore.blockedMessage)
+        }
+    }
+
+    // MARK: - 9. Astra Round-1 P0 (1): Resume/Stop Overlap Blocked & Synchronous Ownership Claim
+
+    func testP0_1_ResumeStopOverlapBlockedAndOwnershipClaimedSynchronously() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Overlap Slot 1", gainRaw: 95),
+            ])
+            let tok = "r_aabbccddeeff001122334455"
+            let journal = RestoreJournal(
+                backupId: validated.backupId,
+                runToken: tok,
+                backupSha256: validated.backupSha256,
+                status: .pausedDisconnected,
+                mode: .selected,
+                startedAt: "2026-12-21T12:00:00Z",
+                updatedAt: "2026-12-21T12:01:00Z",
+                originPreset: 2,
+                originalMuteOutput: false,
+                muteWasForcedOn: true,
+                targetSlots: [1],
+                pendingSlots: [1]
+            )
+            _ = try rig.library.writeRestoreJournal(backupId: validated.backupId, runToken: tok, journal: journal, create: true)
+            rig.store.refreshRestoreRecoveryBanner()
+
+            // Part A: While restoringMute == true, busy checks MUST block Resume AND runMutedRestore!
+            rig.store.restore.restoringMute = true
+            XCTAssertFalse(rig.store.canResumePausedRestore, "canResumePausedRestore must be false while restoringMute!")
+            XCTAssertNotNil(rig.store.restoreBusyReason, "restoreBusyReason must include restoringMute!")
+            let blockedRes = await rig.store.runMutedRestore(
+                validatedBackup: validated,
+                options: RestoreOptions(mode: .selected, selectedSlots: [1]),
+                resumeJournal: journal
+            )
+            XCTAssertFalse(blockedRes.ok)
+            XCTAssertEqual(blockedRes.code, "busy")
+            rig.store.restore.restoringMute = false
+
+            // Part B: Calling resumePausedRestore() MUST claim restore.running SYNCHRONOUSLY before Task executes,
+            // so an immediate restorePausedMuteAndStop() returns false with ZERO Mute OFF writes!
+            await rig.pedal.mutate { $0.muteOutputs = true }
+            _ = await rig.store.readFreshMuteOutput()
+            rig.gate.forget()
+            rig.gate.hold(1) // Hold readAll inside resumed restore so we can verify Stop is locked out!
+            let sentBeforeResume = await rig.sent()
+
+            rig.store.resumePausedRestore(allowUnexpectedChanges: true)
+            XCTAssertTrue(rig.store.restore.running, "resumePausedRestore MUST claim restore.running synchronously!")
+            XCTAssertFalse(rig.store.canRestorePausedMute, "canRestorePausedMute must flip false immediately on Resume!")
+
+            let stopDuringResume = await rig.store.restorePausedMuteAndStop()
+            XCTAssertFalse(stopDuringResume, "Restore Mute & Stop MUST be refused while Resume owns the run!")
+            let typesSent = await rig.types(since: sentBeforeResume)
+            XCTAssertFalse(typesSent.contains(67), "Refused Stop MUST send ZERO type-67 Mute OFF frames!")
+
+            // Let resumed restore finish cleanly
+            rig.gate.open(1)
+            try await rig.until("resumed restore finished") { !rig.store.restore.running }
+        }
+    }
+
+    // MARK: - 10. Astra Round-1 P0 (2): Session Write Gate Blocks Actor-Hop Writes & Save Never Re-Samples Generation
+
+    func testP0_2_SessionWriteGateBlocksActorHopWritesAndSaveNeverResamplesGeneration() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            // Part A: Session.setMutatingWriteGate synchronously blocks mutating BLE frames across actor hops!
+            let session = try XCTUnwrap(rig.store.session)
+            await session.setMutatingWriteGate { false }
+            let sentBeforeGate = await rig.sent()
+            let ampOk = await session.setAmp(.gain, 200)
+            XCTAssertFalse(ampOk, "Mutating write must be blocked when restore write gate is closed!")
+            let deliveredGated = await rig.types(since: sentBeforeGate)
+            XCTAssertTrue(deliveredGated.isEmpty, "ZERO BLE frames may be transmitted when restore write gate is closed! Got: \(deliveredGated)")
+            await session.setMutatingWriteGate(nil)
+
+            // Part B: If presetGeneration advances between applyPresetPlan and savePresetSlot
+            // (even if pedal switches away AND back to the SAME target slot!), Save MUST use the originally
+            // pinned expectedGeneration (NEVER re-sampling!), preserve dirty, and transmit ZERO type-3 Save frames!
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Pinned Gen Slot", gainRaw: 111),
+            ])
+            var sentBeforeHook = 0
+            rig.store.restore.testHookBeforeSave = {
+                sentBeforeHook = await rig.sent()
+                // Bounce preset via footswitch away (slot 5) and right back to slot 0 (Preset 1):
+                // state.presetIndex returns to 0, but Session.presetGeneration has strictly incremented!
+                await rig.pedal.pressFootswitch(to: 4, report: true)
+                try? await Task.sleep(for: .milliseconds(30))
+                await rig.pedal.pressFootswitch(to: 0, report: true)
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            let res = await rig.store.runMutedRestore(
+                validatedBackup: validated,
+                options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+            )
+            rig.store.restore.testHookBeforeSave = nil
+
+            XCTAssertNotEqual(res.phase, .done, "Save must fail closed when presetGeneration advanced before Save!")
+            let framesAfterHook = await rig.types(since: sentBeforeHook)
+            XCTAssertFalse(framesAfterHook.contains(3), "ZERO type-3 Save frames may be transmitted after pinned generation changed! Got: \(framesAfterHook)")
+        }
+    }
+
+    // MARK: - 11. Astra Round-1 P0 (3): Persistent Mic Write Blocked on Missing or Wrong-Cab Type-96 Reply
+
+    func testP0_3_PersistentMicWriteBlockedOnMissingOrWrongCabReply() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            // Backup wants factory cab slot 1 ("412 V30") to have Ribbon 121 pos 2 (pedal starts at Dynamic 57 pos 3).
+            let validated = try makeBackupOnDisk(
+                rig: rig,
+                usedPresets: [1: makePresetJSON(name: "Cab Slot Test", gainRaw: 100)],
+                cabSlot1Mic: "Ribbon 121",
+                cabSlot1Pos: 2
+            )
+
+            // Hold type-95 cab refresh AND inject an UNRELATED wrong-cab type-96 reply with matching mic/pos!
+            // Missing correlated reply + wrong-cab reply MUST both be rejected -> ZERO type-94 mic writes sent!
+            rig.gate.forget()
+            rig.gate.hold(95)
+            let sentBefore = await rig.sent()
+
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: true, restoreFootswitches: false)
+                )
+            }
+            try await rig.until("type 95 cab refresh reached gate") { rig.gate.arrived(95) >= 1 }
+            // Inject an unrelated unsolicited type-96 reply naming a DIFFERENT cab ("Wrong Cab") with matching mic/pos!
+            let wrongRec = ProtoWriter()
+                .int(1, 0)
+                .string(2, "Wrong Cab")
+                .int(3, 1)
+                .string(4, "Ribbon 121")
+                .string(5, "Wrong Cab/Ribbon 121/1")
+            let wrongBody = ProtoWriter().int(1, 6).int(3, 1).message(5, wrongRec).build()
+            await rig.pedal.notify(type: 96, body: wrongBody)
+
+            // Let fetchFreshCabSettings time out (1.6s) without releasing type 95, then release type 95 for preset read-back.
+            try? await Task.sleep(for: .milliseconds(1750))
+            rig.gate.open(95)
+
+            let res = await task.value
+            // Shared cab slot restore MUST fail closed (ok == false) and send ZERO persistent cab-mic (type 94 field 3) writes!
+            let cabSlotResult = res.slotResults.first { $0.kind == .cab && $0.slot == 1 }
+            XCTAssertNotNil(cabSlotResult)
+            XCTAssertEqual(cabSlotResult?.ok, false, "Missing/wrong cab reply MUST fail closed on shared cab slot mic check!")
+            let laterWrites = await rig.pedal.writes.dropFirst(sentBefore)
+            let micWrites = laterWrites.filter { bytes in
+                guard Frame.type(of: bytes) == 94, let body = Frame.body(of: bytes) else { return false }
+                return ProtoFields.parse(body).message(3) != nil
+            }
+            XCTAssertEqual(micWrites.count, 0, "ZERO persistent cab mic (type 94 field 3) writes may be sent on missing/wrong cab reply!")
+        }
+    }
+
+    // MARK: - 12. Astra Round-1 P0 (4): Clean Load Reply Never Wipes Dirty Edit
+
+    func testP0_4_CleanLoadReplyNeverWipesDirtyOrCancelState() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Target Slot 1", gainRaw: 90),
+            ])
+            // Pedal starts on Preset 2 (index 1). Hold type-29 preset switch to Preset 1 at the transport gate.
+            rig.gate.forget()
+            rig.gate.hold(29)
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+            try await rig.until("type 29 preset switch held at gate") { rig.gate.arrived(29) >= 1 }
+
+            // User makes a hardware knob edit (dirty!) while the clean preset-load switch is in flight!
+            await rig.pedal.turnOnPedal(.amp(.gain), raw: 210)
+            try await rig.until("store saw dirty edit") { rig.store.dirty }
+            rig.gate.open(29)
+
+            let res = await task.value
+            XCTAssertNotEqual(res.phase, .done, "Restore must abort when dirty edit arrived during preset load!")
+            XCTAssertTrue(rig.store.dirty, "Clean load reply MUST NOT wipe store.dirty before checking dirty/cancel!")
+        }
+    }
+
+    // MARK: - 13. Astra Round-1 P1 (7): Zero-Pending Unknown-Mute Journal Can Be Safely Dismissed
+
+    func testP1_7_ZeroPendingUnknownMuteJournalCanBeSafelyDismissedWithZeroMuteWrites() async throws {
+        try await StoreRig.with { rig in
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Done Slot 1", gainRaw: 95),
+            ])
+            let tok = "r_999988887777666655554444"
+            let stuckJournal = RestoreJournal(
+                backupId: validated.backupId,
+                runToken: tok,
+                backupSha256: validated.backupSha256,
+                status: .muteUnrestored,
+                mode: .selected,
+                startedAt: "2026-12-21T12:00:00Z",
+                updatedAt: "2026-12-21T12:01:00Z",
+                originPreset: 2,
+                originalMuteOutput: nil,
+                muteWasForcedOn: true,
+                targetSlots: [1],
+                pendingSlots: []
+            )
+            _ = try rig.library.writeRestoreJournal(backupId: validated.backupId, runToken: tok, journal: stuckJournal, create: true)
+            rig.store.refreshRestoreRecoveryBanner()
+            XCTAssertNotNil(rig.store.restore.activeJournal)
+            XCTAssertFalse(rig.store.canRestorePausedMute, "Restore Mute & Stop must remain disabled when originalMuteOutput is nil!")
+
+            // Clear failure MUST be surfaced and keep the banner intact!
+            rig.library.onBeforeRestoreJournalClear = { throw LibraryStoreError.ioError("Simulated EIO on dismiss") }
+            let writesBeforeFail = await rig.pedal.writes.count
+            XCTAssertFalse(rig.store.dismissUnknownMuteRestoreJournal(), "Dismiss must return false when clear fails!")
+            let writesAfterFail = await rig.pedal.writes.count
+            XCTAssertEqual(writesAfterFail, writesBeforeFail, "Dismiss must send ZERO mute writes!")
+            XCTAssertNotNil(rig.store.restore.activeJournal, "Banner must remain visible when journal clear fails!")
+            rig.library.onBeforeRestoreJournalClear = nil
+
+            // Now dismiss succeeds with ZERO mute writes and clears the journal on disk!
+            let writesBeforeOk = await rig.pedal.writes.count
+            XCTAssertTrue(rig.store.dismissUnknownMuteRestoreJournal(), "Zero-pending unknown-mute journal must be dismissible!")
+            let writesAfterOk = await rig.pedal.writes.count
+            XCTAssertEqual(writesAfterOk, writesBeforeOk, "Dismiss must send ZERO mute writes!")
+            XCTAssertNil(try rig.library.getRestoreJournal().journal)
+            XCTAssertNil(rig.store.restore.activeJournal)
         }
     }
 }

@@ -48,6 +48,7 @@ extension PedalStore {
             && deviceSettings != nil
             && !backup.running
             && !restore.running
+            && !restore.restoringMute
             && !backup.restoringMute
             && backup.interruptedMarker?.originalMuteOutput != nil
     }
@@ -71,6 +72,7 @@ extension PedalStore {
               deviceSettings != nil,
               !backup.running,
               !restore.running,
+              !restore.restoringMute,
               !backup.restoringMute else {
             return false
         }
@@ -105,6 +107,7 @@ extension PedalStore {
     var backupBusyReason: String? {
         if backup.running { return "A pedal backup is already in progress." }
         if restore.running { return "A pedal restore is in progress. Wait for it to finish." }
+        if restore.restoringMute || backup.restoringMute { return "Wait for Mute Guitar Output restoration to finish." }
         if importingPreset { return "A preset import is already running. Wait for it to finish." }
         if saving || uploading || scanning != nil || reorder.moving || auditions.capture.busy || auditions.ir.busy {
             return "Wait for the current pedal operation to finish before starting a backup."

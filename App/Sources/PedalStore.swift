@@ -540,7 +540,9 @@ final class PedalStore {
             if case .failed = firstRead { return }   // without the lists it would pass for a synced pedal
             await applyState(s, presetLoad: false, asked: 0)
         case .dirty(let d): applyDirtyReport(d)
-        case .presetChangedOnDevice(let i, let slots): append("Preset changed on the pedal: \(i + 1)"); abandonTempo(); livePresetChangedOnDevice(); pedalChangedPreset(to: i); state?.footswitch = slots; endAuditionsAfterPedalPresetChange()
+        case .presetChangedOnDevice(let i, let slots):
+            if restore.running { restore.flags.markExternalPresetChange() }
+            append("Preset changed on the pedal: \(i + 1)"); abandonTempo(); livePresetChangedOnDevice(); pedalChangedPreset(to: i); state?.footswitch = slots; endAuditionsAfterPedalPresetChange()
         case .library(let l): library = l
         case .effectReadsStopped(let stopped):
             effectReadsStopped = stopped
@@ -557,7 +559,7 @@ final class PedalStore {
             importFXCapture?(slot, floats)
             restore.fxCapture?(slot, floats)
         case .cab(let c, let asked):
-            restore.cabCapture?(c)
+            restore.cabCapture?(c, asked)
             applyCab(c, asked: asked)
         case .tempo(let bpm):
             if tempo23 {   // the open's answer, or the pedal's own change

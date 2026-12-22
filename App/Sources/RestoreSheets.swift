@@ -23,6 +23,9 @@ struct RestoreRecoveryBanner: View {
         let total = journal.targetSlots.count
         let done = journal.completedSlots.count
         let slotText = journal.currentSlot.map { " at Preset \($0)" } ?? ""
+        if !hasKnownOriginalMute {
+            return "Restore stopped\(slotText) (\(done) of \(total) done). Original Mute Guitar Output state was unknown — check Settings → Device → Monitoring before playing."
+        }
         return "Restore paused\(slotText) (\(done) of \(total) done). \(RestorePlan.pausedBannerText)"
     }
 
@@ -53,13 +56,23 @@ struct RestoreRecoveryBanner: View {
                 .disabled(!store.canResumePausedRestore)
                 .accessibilityIdentifier("restoreRecoveryResume")
             }
-            Button(stopButtonLabel) {
-                guard hasKnownOriginalMute, store.canRestorePausedMute else { return }
-                Task { _ = await store.restorePausedMuteAndStop() }
+            if hasKnownOriginalMute {
+                Button(stopButtonLabel) {
+                    guard store.canRestorePausedMute else { return }
+                    Task { _ = await store.restorePausedMuteAndStop() }
+                }
+                .buttonStyle(ThemedButton(kind: .ghost, small: true))
+                .disabled(!store.canRestorePausedMute)
+                .accessibilityIdentifier("restoreRecoveryStop")
+            } else {
+                // Unknown originalMuteOutput: ZERO mute writes allowed; provide safe explicit Dismiss after user checks Settings!
+                Button("I Checked Mute — Dismiss") {
+                    _ = store.dismissUnknownMuteRestoreJournal()
+                }
+                .buttonStyle(ThemedButton(kind: .ghost, small: true))
+                .disabled(store.restore.running || store.restore.restoringMute || store.backup.running)
+                .accessibilityIdentifier("restoreRecoveryDismissUnknownMute")
             }
-            .buttonStyle(ThemedButton(kind: .ghost, small: true))
-            .disabled(!hasKnownOriginalMute || !store.canRestorePausedMute)
-            .accessibilityIdentifier("restoreRecoveryStop")
         }
         .padding(.leading, 16)
         .padding(.trailing, 12)

@@ -2013,12 +2013,23 @@ public struct RestoreListAndLibraryResult: Sendable {
 public struct RestoreSwitchResult: Sendable {
     public var ok: Bool
     public var aborted: Bool
+    public var sentSwitch: Bool
+    public var pinnedGeneration: UInt64?
     public var code: String?
     public var error: String?
 
-    public init(ok: Bool, aborted: Bool = false, code: String? = nil, error: String? = nil) {
+    public init(
+        ok: Bool,
+        aborted: Bool = false,
+        sentSwitch: Bool = false,
+        pinnedGeneration: UInt64? = nil,
+        code: String? = nil,
+        error: String? = nil
+    ) {
         self.ok = ok
         self.aborted = aborted
+        self.sentSwitch = sentSwitch
+        self.pinnedGeneration = pinnedGeneration
         self.code = code
         self.error = error
     }
@@ -2028,12 +2039,14 @@ public struct RestoreDeleteEmptyResult: Sendable {
     public var ok: Bool
     public var verifiedEmpty: Bool
     public var aborted: Bool
+    public var sentDelete: Bool
     public var error: String?
 
-    public init(ok: Bool, verifiedEmpty: Bool = false, aborted: Bool = false, error: String? = nil) {
+    public init(ok: Bool, verifiedEmpty: Bool = false, aborted: Bool = false, sentDelete: Bool = false, error: String? = nil) {
         self.ok = ok
         self.verifiedEmpty = verifiedEmpty
         self.aborted = aborted
+        self.sentDelete = sentDelete
         self.error = error
     }
 }
@@ -2042,12 +2055,14 @@ public struct RestoreApplyResult: Sendable {
     public var ok: Bool
     public var aborted: String?      // "disconnected" | "mute-lost" | "cancelled" | "preset-switched"
     public var failedSteps: [String]
+    public var pinnedGeneration: UInt64?
     public var error: String?
 
-    public init(ok: Bool, aborted: String? = nil, failedSteps: [String] = [], error: String? = nil) {
+    public init(ok: Bool, aborted: String? = nil, failedSteps: [String] = [], pinnedGeneration: UInt64? = nil, error: String? = nil) {
         self.ok = ok
         self.aborted = aborted
         self.failedSteps = failedSteps
+        self.pinnedGeneration = pinnedGeneration
         self.error = error
     }
 }
@@ -2112,6 +2127,8 @@ public protocol RestoreEnvironment: Sendable {
     func markMuteConfirmedOn(_ on: Bool) async
     func isDirty() async -> Bool
     func currentPresetNumber() async -> Int
+    func currentPresetGeneration() async -> UInt64?
+    func externalPresetChangeDetected() async -> Bool
     func isPresetEmpty(_ number: Int) async -> Bool
     func presetName(_ number: Int) async -> String?
     func captureSlotName(_ slot: Int) async -> String?
@@ -2140,8 +2157,8 @@ public protocol RestoreEnvironment: Sendable {
 
     func verifyFreshOriginState(_ originPreset: Int, timeout: TimeInterval) async -> RestoreOriginVerifyResult
     func deleteAndVerifyEmptyPreset(_ number: Int, timeout: TimeInterval) async -> RestoreDeleteEmptyResult
-    func applyPresetPlan(slotNum: Int, plan: PresetImportPlan, applyCabMic: Bool, applyExpression: Bool) async -> RestoreApplyResult
-    func savePresetSlot(_ number: Int, name: String, timeout: TimeInterval) async -> RestoreSaveResult
+    func applyPresetPlan(slotNum: Int, plan: PresetImportPlan, applyCabMic: Bool, applyExpression: Bool, expectedGeneration: UInt64?) async -> RestoreApplyResult
+    func savePresetSlot(_ number: Int, name: String, timeout: TimeInterval, expectedGeneration: UInt64?) async -> RestoreSaveResult
     func reloadAndReadBackPreset(
         _ number: Int,
         timeout: TimeInterval,
@@ -2544,18 +2561,21 @@ public enum RestoreRunner {
             let connNow = await env.isStillConnected()
             if !stillOn || !connNow || isCancelRequested() || isUnmuteAborted() {
                 runnerFlags.muteConfirmedOn = false
-                let errMsg = isUnmuteAborted()
+                var errMsg = isUnmuteAborted()
                     ? "Restore aborted because Mute Guitar Output unmute was attempted."
                     : isCancelRequested()
                     ? "Restore cancelled before writing to the pedal."
                     : "Mute Guitar Output left confirmed ON before restore could begin. Nothing was written or switched."
                 let failJournal = await makeJournal(status: .muteUnrestored, reason: errMsg)
-                _ = await env.writeRestoreJournal(backupId: backupId, runToken: runToken, journal: failJournal, create: false)
+                let jWr = await env.writeRestoreJournal(backupId: backupId, runToken: runToken, journal: failJournal, create: false)
+                if !jWr.ok {
+                    errMsg += " Also failed to update restore-journal.json: \(jWr.error ?? "storage error")."
+                }
                 await emitState(.failed)
                 return RestoreRunResult(
                     ok: false,
                     phase: .failed,
-                    code: "mute_unconfirmed",
+                    code: jWr.ok ? "mute_unconfirmed" : "journal_write_failed",
                     error: errMsg,
                     backupId: backupId,
                     runToken: runToken,
@@ -2591,21 +2611,34 @@ public enum RestoreRunner {
                 }
             )
             if !muteRes.confirmed || !BackupPlan.isFreshExactMute(muteRes, wantOn: true) {
-                let errMsg = muteRes.error ?? "Could not confirm Mute Guitar Output ON (type 66 field 16 === 1). Nothing was written or switched."
+                var errMsg = muteRes.error ?? "Could not confirm Mute Guitar Output ON (type 66 field 16 === 1). Nothing was written or switched."
                 let stillConn = await env.isStillConnected()
-                let freshConfirmedOff = stillConn && BackupPlan.isFreshExactMute(muteRes, wantOn: false)
+                // Use `isFreshConfirmedOff` (NOT `isFreshExactMute` which requires `ok == true`!).
+                let freshConfirmedOff = stillConn && BackupPlan.isFreshConfirmedOff(muteRes)
+                var clearedOnFail = false
+                var failCode = "mute_unconfirmed"
                 if freshConfirmedOff && resumeJournal == nil {
-                    _ = await env.clearRestoreJournal(backupId: backupId, runToken: runToken)
+                    let clr = await env.clearRestoreJournal(backupId: backupId, runToken: runToken)
+                    if clr.ok {
+                        clearedOnFail = true
+                    } else {
+                        failCode = "journal_clear_failed"
+                        errMsg += " Also failed to clear restore-journal.json: \(clr.error ?? "storage error")."
+                    }
                 } else {
                     muteWasForcedOn = true
                     let failJournal = await makeJournal(status: .muteUnrestored, reason: errMsg)
-                    _ = await env.writeRestoreJournal(backupId: backupId, runToken: runToken, journal: failJournal, create: false)
+                    let jWr = await env.writeRestoreJournal(backupId: backupId, runToken: runToken, journal: failJournal, create: false)
+                    if !jWr.ok {
+                        failCode = "journal_write_failed"
+                        errMsg += " Also failed to update restore-journal.json: \(jWr.error ?? "storage error")."
+                    }
                 }
                 await emitState(.failed)
                 return RestoreRunResult(
                     ok: false,
                     phase: .failed,
-                    code: "mute_unconfirmed",
+                    code: failCode,
                     error: errMsg,
                     backupId: backupId,
                     runToken: runToken,
@@ -2616,7 +2649,8 @@ public enum RestoreRunner {
                     originPreset: originPreset,
                     originalMuteOutput: originalMuteOutput,
                     muteConfirmedOn: false,
-                    muteWasForcedOn: muteWasForcedOn
+                    muteWasForcedOn: muteWasForcedOn,
+                    journalCleared: clearedOnFail
                 )
             }
             runnerFlags.muteConfirmedOn = true
@@ -2639,9 +2673,13 @@ public enum RestoreRunner {
             if isCancelRequested() { return "cancelled" }
             if !(await env.isStillConnected()) { return "disconnected" }
             if !(await isLiveMuteConfirmedOn()) { return "mute_lost" }
+            if await env.externalPresetChangeDetected() { return "preset_changed_on_device" }
             if !(await env.isListStillValid(token: listToken)) { return "list_changed" }
             return nil
         }
+
+        var lastExpectedActivePreset = await env.currentPresetNumber()
+        if lastExpectedActivePreset <= 0 { lastExpectedActivePreset = originPreset }
 
         var pauseState: String? = nil
         var pauseReason: String? = nil
@@ -2808,8 +2846,14 @@ public enum RestoreRunner {
                         message: "Clearing empty Preset \(slotNum)…",
                         muteStatus: "Mute Guitar Output: ON (confirmed)"
                     ))
-                    switchedAny = true
+                    let deletingActiveSlot = (slotNum == curPresetBefore)
                     let delRes = await env.deleteAndVerifyEmptyPreset(slotNum, timeout: timing.listTimeoutSeconds)
+                    // Only mark switchedAny if deleting the ACTIVE slot actually went out (deleting an inactive slot does NOT switch presets!)
+                    if deletingActiveSlot && (delRes.sentDelete || delRes.ok) {
+                        switchedAny = true
+                        let afterDel = await env.currentPresetNumber()
+                        if afterDel > 0 { lastExpectedActivePreset = afterDel }
+                    }
                     if let why = await canKeepGoing() { pauseState = why; break }
                     if delRes.aborted {
                         pauseState = "cancelled"
@@ -2928,6 +2972,7 @@ public enum RestoreRunner {
 
                     // 1. Load target slot (guarding switch AND retry on live Mute ON + !dirty + !cancelled!)
                     let curNow = await env.currentPresetNumber()
+                    var pinnedGen: UInt64? = nil
                     if curNow != slotNum {
                         let muteOk = await isLiveMuteConfirmedOn()
                         let dirtyNow = await env.isDirty()
@@ -2936,7 +2981,6 @@ public enum RestoreRunner {
                             pauseReason = "Refused to switch to Preset \(slotNum) while dirty or unmuted."
                             break
                         }
-                        switchedAny = true
                         let ld = await env.loadAndSettlePreset(
                             slotNum,
                             timeout: timing.presetTimeoutSeconds,
@@ -2948,6 +2992,12 @@ public enum RestoreRunner {
                                 return nil
                             }
                         )
+                        // Set switchedAny ONLY when a preset switch was actually transmitted (never on pre-send abort!)
+                        if ld.sentSwitch || ld.ok {
+                            switchedAny = true
+                            lastExpectedActivePreset = slotNum
+                        }
+                        pinnedGen = ld.pinnedGeneration
                         if let why = await canKeepGoing() { pauseState = why; break }
                         if ld.aborted {
                             pauseState = ld.code ?? "cancelled"
@@ -2963,7 +3013,8 @@ public enum RestoreRunner {
                             break
                         }
                     } else {
-                        switchedAny = true
+                        // Already on slotNum — do NOT falsely mark switchedAny!
+                        pinnedGen = await env.currentPresetGeneration()
                     }
 
                     // 2. Plan & apply via shared PresetImportPlan (ZERO type-137 reads for bypassed FX!)
@@ -2976,13 +3027,14 @@ public enum RestoreRunner {
                         slotNum: slotNum,
                         plan: plan,
                         applyCabMic: restoreSlots,
-                        applyExpression: applyExpression
+                        applyExpression: applyExpression,
+                        expectedGeneration: pinnedGen
                     )
                     if let why = await canKeepGoing() { pauseState = why; break }
                     if !applyRes.ok {
                         if applyRes.aborted == "disconnected" { pauseState = "disconnected"; break }
-                        if applyRes.aborted == "mute-lost" || applyRes.aborted == "cancelled" {
-                            pauseState = applyRes.aborted == "mute-lost" ? "mute_lost" : "cancelled"
+                        if applyRes.aborted == "mute-lost" || applyRes.aborted == "cancelled" || applyRes.aborted == "preset-switched" {
+                            pauseState = applyRes.aborted == "mute-lost" ? "mute_lost" : (applyRes.aborted == "preset-switched" ? "preset_changed_on_device" : "cancelled")
                             pauseReason = applyRes.error ?? "Apply stopped."
                             break
                         }
@@ -3005,8 +3057,9 @@ public enum RestoreRunner {
                         break
                     }
 
-                    // 3. Save preset slot with backup name (type 3; handles Preset 1 omitted field 3; ambiguous preserves dirty!)
-                    let saveRes = await env.savePresetSlot(slotNum, name: presetName, timeout: timing.listTimeoutSeconds)
+                    // 3. Save preset slot with backup name (passing the PINNED generation — never re-sampled in Save!)
+                    let saveGen = applyRes.pinnedGeneration ?? pinnedGen
+                    let saveRes = await env.savePresetSlot(slotNum, name: presetName, timeout: timing.listTimeoutSeconds, expectedGeneration: saveGen)
                     if let why = await canKeepGoing() { pauseState = why; break }
                     if !saveRes.ok {
                         finalOutcome = RestoreSlotOutcome(
@@ -3140,6 +3193,7 @@ public enum RestoreRunner {
                   !isUnmuteAborted() else { return false }
             let conn = await env.isStillConnected()
             guard conn else { return false }
+            if await env.externalPresetChangeDetected() { return false }
             let muteOn = await isLiveMuteConfirmedOn()
             guard muteOn else { return false }
             let dirtyNow = await env.isDirty()
@@ -3158,14 +3212,20 @@ public enum RestoreRunner {
 
         let connForCleanup = await env.isStillConnected()
         let muteForCleanup = await isLiveMuteConfirmedOn()
+        let externalChanged = await env.externalPresetChangeDetected()
         if !paused && connForCleanup && muteForCleanup && !isCancelRequested() && !isUnmuteAborted() {
             let dirtyNow = await env.isDirty()
             let originEmptyNow = await env.isPresetEmpty(originPreset)
             let curAfter = await env.currentPresetNumber()
+            let unexpectedExternalJump = externalChanged || (curAfter > 0 && curAfter != lastExpectedActivePreset)
 
             if dirtyNow {
                 originVerified = false
                 originWarning = "Origin preset could not be restored because unsaved edits remain on the pedal; Mute Guitar Output was kept ON for safety."
+            } else if unexpectedExternalJump {
+                // Fail closed on external preset change (e.g., hardware footswitch) — NEVER overwrite user selection!
+                originVerified = false
+                originWarning = "Active preset changed externally during restore (now Preset \(curAfter > 0 ? String(curAfter) : "?")); did not overwrite it and kept Mute Guitar Output ON for safety."
             } else if !switchedAny {
                 let vr = await verifyOriginUnanimous()
                 if vr.ok {

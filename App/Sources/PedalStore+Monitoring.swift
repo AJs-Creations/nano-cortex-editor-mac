@@ -97,6 +97,10 @@ extension PedalStore {
             }
             return
         }
+        if restore.restoringMute || backup.restoringMute, which == .outputs {
+            toast("Wait for Mute Guitar Output restoration to finish.")
+            return
+        }
         if backup.running, which == .outputs {
             toast("Wait for the pedal backup to finish before changing Mute Guitar Output.")
             return
@@ -122,6 +126,11 @@ extension PedalStore {
                     monitor.pending.remove(.outputs)
                     monitor.set(.outputs, monitor.confirmed[.outputs])
                     if !on { abortRestoreForUnmuteAttempt() }
+                    continue
+                }
+                if restore.restoringMute || backup.restoringMute, which == .outputs {
+                    monitor.pending.remove(.outputs)
+                    monitor.set(.outputs, monitor.confirmed[.outputs])
                     continue
                 }
                 if backup.running, which == .outputs {
@@ -224,7 +233,7 @@ struct MonitoringSection: View {
     @Environment(PedalStore.self) private var store
     var body: some View {
         let ready = store.connected && store.monitor.ready
-        let outputsLocked = store.backup.running || store.restore.running
+        let outputsLocked = store.backup.running || store.restore.running || store.restore.restoringMute || store.backup.restoringMute
         let outputsReady = ready && !outputsLocked
         VStack(alignment: .leading, spacing: 10) {
             SectionLabel(text: "Monitoring")
