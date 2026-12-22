@@ -35,6 +35,7 @@ final class RestoreFlags: @unchecked Sendable {
     private var _muteConfirmedOn = false
     private var _externalPresetChanged = false
     private var _externalDirtyEdit = false
+    private var _onGateClosed: (@Sendable () -> Void)? = nil
 
     func reset() {
         lock.withLock {
@@ -43,11 +44,22 @@ final class RestoreFlags: @unchecked Sendable {
             _muteConfirmedOn = false
             _externalPresetChanged = false
             _externalDirtyEdit = false
+            _onGateClosed = nil
         }
+    }
+
+    func setOnGateClosed(_ handler: (@Sendable () -> Void)?) {
+        lock.withLock { _onGateClosed = handler }
+    }
+
+    private func fireGateClosed() {
+        let cb = lock.withLock { _onGateClosed }
+        cb?()
     }
 
     func requestCancel() {
         lock.withLock { _cancelled = true }
+        fireGateClosed()
     }
 
     func abortForUnmuteAttempt() {
@@ -55,6 +67,7 @@ final class RestoreFlags: @unchecked Sendable {
             _unmuteAborted = true
             _cancelled = true
         }
+        fireGateClosed()
     }
 
     func setMuteConfirmedOn(_ on: Bool) {
@@ -62,15 +75,22 @@ final class RestoreFlags: @unchecked Sendable {
     }
 
     func clearMuteConfirmedOn() {
-        lock.withLock { _muteConfirmedOn = false }
+        let wasOn = lock.withLock { () -> Bool in
+            let prev = _muteConfirmedOn
+            _muteConfirmedOn = false
+            return prev
+        }
+        if wasOn { fireGateClosed() }
     }
 
     func markExternalPresetChange() {
         lock.withLock { _externalPresetChanged = true }
+        fireGateClosed()
     }
 
     func markExternalDirtyEdit() {
         lock.withLock { _externalDirtyEdit = true }
+        fireGateClosed()
     }
 
     var isCancelled: Bool { lock.withLock { _cancelled } }
@@ -241,10 +261,13 @@ extension PedalStore {
     /// - Re-validates active journal identity `(backupId, runToken)` AND known `Bool` `originalMuteOutput`
     ///   inside `.index.lock` BEFORE EVERY Mute OFF attempt AND retry!
     /// - Propagates journal clear errors (never claims success if clear fails!).
+    /// Synchronous `@MainActor` button entry point for "Restore Mute & Stop" (Round-2 P0 #1):
+    /// Captures active journal, session, and connection generation AND claims `restore.restoringMute = true`
+    /// SYNCHRONOUSLY BEFORE spawning `Task`, so a queued reconnect or Resume click can NEVER redirect Mute OFF!
     @discardableResult
-    func restorePausedMuteAndStop() async -> Bool {
+    func startRestorePausedMuteAndStop() -> Bool {
         guard let journal = restore.activeJournal,
-              let wantMute = journal.originalMuteOutput,
+              journal.originalMuteOutput != nil,
               connected,
               let activeSession = session,
               deviceSettings != nil,
@@ -254,10 +277,64 @@ extension PedalStore {
               !restore.restoringMute else {
             return false
         }
-
-        // Claim mutual-exclusion ownership SYNCHRONOUSLY BEFORE any disk or async work!
+        let capturedConnection = firstRead.number
         restore.restoringMute = true
+        Task {
+            _ = await restorePausedMuteAndStop(
+                pinnedSession: activeSession,
+                pinnedJournal: journal,
+                pinnedConnection: capturedConnection,
+                alreadyClaimed: true
+            )
+        }
+        return true
+    }
+
+    /// Explicit "Restore Mute & Stop" action from the mid-restore recovery banner.
+    /// - Disabled AND guarded when `originalMuteOutput` is `nil` (zero mute writes!).
+    /// - Re-validates active journal identity `(backupId, runToken)` AND known `Bool` `originalMuteOutput`
+    ///   inside `.index.lock` BEFORE EVERY Mute OFF attempt AND retry!
+    /// - Pins `session` + `firstRead.number` so a reconnect can NEVER redirect the Mute OFF write!
+    /// - Propagates journal clear errors (never claims success if clear fails!).
+    @discardableResult
+    func restorePausedMuteAndStop(
+        pinnedSession: Session? = nil,
+        pinnedJournal: RestoreJournal? = nil,
+        pinnedConnection: Int? = nil,
+        alreadyClaimed: Bool = false
+    ) async -> Bool {
+        let journal = pinnedJournal ?? restore.activeJournal
+        let activeSession = pinnedSession ?? session
+        let capturedConnection = pinnedConnection ?? firstRead.number
+        if !alreadyClaimed {
+            guard journal != nil,
+                  journal?.originalMuteOutput != nil,
+                  connected,
+                  activeSession != nil,
+                  deviceSettings != nil,
+                  !backup.running,
+                  !backup.restoringMute,
+                  !restore.running,
+                  !restore.restoringMute else {
+                return false
+            }
+            // Claim mutual-exclusion ownership SYNCHRONOUSLY BEFORE any disk or async work!
+            restore.restoringMute = true
+        }
         defer { restore.restoringMute = false }
+
+        guard let journal,
+              let wantMute = journal.originalMuteOutput,
+              let activeSession,
+              connected,
+              session === activeSession,
+              firstRead.number == capturedConnection,
+              deviceSettings != nil,
+              !backup.running,
+              !backup.restoringMute,
+              !restore.running else {
+            return false
+        }
 
         let backupId = journal.backupId
         let runToken = journal.runToken
@@ -285,7 +362,12 @@ extension PedalStore {
         let verifyGuard: @Sendable () async -> String? = { [weak self] in
             let stateOk = await MainActor.run { () -> Bool in
                 guard let self else { return false }
-                return self.connected && self.session === activeSession && !self.restore.running && !self.backup.running && self.restore.restoringMute
+                return self.connected
+                    && self.session === activeSession
+                    && self.firstRead.number == capturedConnection
+                    && !self.restore.running
+                    && !self.backup.running
+                    && self.restore.restoringMute
             }
             guard stateOk else {
                 return "Pedal connection or editor state changed before restoring Mute; no Mute write was sent."
@@ -808,11 +890,12 @@ extension PedalStore {
         }
 
         let flags = restore.flags
-        // Install synchronous thread-safe write gate on Session so actor-hop cancel/mute-loss/footswitch
-        // blocks mutating BLE frames immediately before `transport.write`!
-        await activeSession.setMutatingWriteGate { flags.canTransmitMutatingWrite }
-        defer {
-            Task { await activeSession.setMutatingWriteGate(nil) }
+        // Install tokenized synchronous thread-safe write gate + immediate cancellation hook on Session
+        // so cancel / dirty / footswitch / mute-loss cancels held in-flight writes BEFORE BLE delivery,
+        // and cleanup clears ONLY this run's token (never a subsequent run's gate!).
+        let gateToken = await activeSession.setMutatingWriteGate { flags.canTransmitMutatingWrite }
+        flags.setOnGateClosed {
+            Task { await activeSession.cancelGatedWrites() }
         }
 
         let env = StoreRestoreEnvironment(store: self, session: activeSession)
@@ -838,7 +921,8 @@ extension PedalStore {
             }
         )
 
-        await activeSession.setMutatingWriteGate(nil)
+        flags.setOnGateClosed(nil)
+        await activeSession.clearMutatingWriteGate(token: gateToken)
         releaseRestoreOwnershipSync()
         restore.phase = result.phase
         refreshRestoreRecoveryBanner()
@@ -1108,6 +1192,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         canSwitch: @Sendable () async -> String?
     ) async -> RestoreSwitchResult {
         guard let store else { return RestoreSwitchResult(ok: false, error: "Pedal disconnected.") }
+        store.restore.applyingPreset = false
         let index = number - 1
         guard (0..<64).contains(index) else {
             return RestoreSwitchResult(ok: false, error: "Invalid preset slot \(number).")
@@ -1137,44 +1222,50 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "dirty", error: "Unsaved edits present before switching to Preset \(number); preserving dirty edits.")
             }
 
+            let previousPresetIndex = store.state?.presetIndex
             let load = store.loads.began(expecting: index)
-            sentAny = true
             do {
                 let st = try await session.selectPreset(index: index)
+                // Type-29 switch actually reached the pedal!
+                sentAny = true
                 guard store.connected, store.session === session else {
                     store.finishLoad(load)
                     return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: "disconnected", error: "Pedal disconnected.")
                 }
-                // P0 (4): Check cancel, mute loss, external switch, AND dirty BEFORE calling `applyState(presetLoad: true)`
-                // so a clean load reply can NEVER wipe new dirty edits or cancel state!
-                // Use `cancelPreservingCurrent(load)` (NOT `finishLoad(load)`) so no background `refreshState()` wipes `dirty`!
+
+                // Helper for Round-2 P0 (3): NEVER unlock stale old preset if the pedal actually switched to a
+                // different preset! Keep locked (`loads.loading == true`) + mark `reorder.knowledge.readFailed()`
+                // so neither edits nor Resume can target the stale old sound until re-synced.
+                func handlePostSendAbort(code: String, message: String, preserveDirty: Bool) -> RestoreSwitchResult {
+                    if preserveDirty { store.dirty = true }
+                    if st.presetIndex == previousPresetIndex {
+                        store.loads.cancelPreservingCurrent(load)
+                    } else {
+                        // Pedal diverged from stale old `store.state` — stay locked and mark preset state unknown!
+                        store.reorder.knowledge.readFailed()
+                    }
+                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: code, error: message)
+                }
+
                 if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit || st.dirty {
-                    store.dirty = true
-                    store.loads.cancelPreservingCurrent(load)
-                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: "dirty", error: "Unsaved edits appeared while loading Preset \(number); preserving dirty edits.")
+                    return handlePostSendAbort(code: "dirty", message: "Unsaved edits appeared while loading Preset \(number); preserving dirty edits.", preserveDirty: true)
                 }
                 if store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted {
-                    store.loads.cancelPreservingCurrent(load)
-                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: "cancelled", error: "Restore cancelled while loading Preset \(number).")
+                    return handlePostSendAbort(code: "cancelled", message: "Restore cancelled while loading Preset \(number).", preserveDirty: false)
                 }
                 if store.restore.flags.isExternalPresetChanged {
-                    store.loads.cancelPreservingCurrent(load)
-                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: "preset_changed_on_device", error: "Preset changed externally while loading Preset \(number).")
+                    return handlePostSendAbort(code: "preset_changed_on_device", message: "Preset changed externally while loading Preset \(number).", preserveDirty: false)
                 }
                 if !store.restore.flags.isMuteConfirmedOn || store.monitor.pending.contains(.outputs) || store.monitor.reportedOutputsRaw != 1 {
-                    store.loads.cancelPreservingCurrent(load)
-                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: "mute_lost", error: "Mute Guitar Output left confirmed ON while loading Preset \(number).")
+                    return handlePostSendAbort(code: "mute_lost", message: "Mute Guitar Output left confirmed ON while loading Preset \(number).", preserveDirty: false)
                 }
                 if let abortCode = await canSwitch() {
-                    if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit { store.dirty = true }
-                    store.loads.cancelPreservingCurrent(load)
-                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: abortCode, error: "Restore stopped while loading Preset \(number) (\(abortCode)).")
+                    let keepDirty = store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit
+                    return handlePostSendAbort(code: abortCode, message: "Restore stopped while loading Preset \(number) (\(abortCode)).", preserveDirty: keepDirty)
                 }
-                // Re-check dirty synchronously right after `await canSwitch()` before `applyState`!
                 if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit || store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted {
-                    if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit { store.dirty = true }
-                    store.loads.cancelPreservingCurrent(load)
-                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: (store.dirtyForPrompt || store.restore.flags.isExternalDirtyEdit) ? "dirty" : "cancelled", error: "Restore stopped before applying Preset \(number).")
+                    let keepDirty = store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit
+                    return handlePostSendAbort(code: keepDirty ? "dirty" : "cancelled", message: "Restore stopped before applying Preset \(number).", preserveDirty: keepDirty)
                 }
                 guard st.presetIndex == index else {
                     store.finishLoad(load)
@@ -1190,7 +1281,27 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 }
                 let pinnedGen = await session.currentPresetGeneration
                 return RestoreSwitchResult(ok: true, sentSwitch: true, pinnedGeneration: pinnedGen)
+            } catch TransportError.notSent, TransportError.presetChanged {
+                // Frame was cancelled/blocked BEFORE reaching the pedal -> pedal is still on `previousPresetIndex`!
+                let keepDirty = store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit
+                if keepDirty { store.dirty = true }
+                store.loads.cancelPreservingCurrent(load)
+                if keepDirty {
+                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "dirty", error: "Switch to Preset \(number) cancelled before delivery; preserving dirty edits.")
+                }
+                if store.restore.flags.isExternalPresetChanged {
+                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "preset_changed_on_device", error: "Switch to Preset \(number) cancelled before delivery due to external preset change.")
+                }
+                if store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted {
+                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "cancelled", error: "Switch to Preset \(number) cancelled before delivery.")
+                }
+                if !store.restore.flags.isMuteConfirmedOn || store.monitor.pending.contains(.outputs) || store.monitor.reportedOutputsRaw != 1 {
+                    return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "mute_lost", error: "Switch to Preset \(number) cancelled before delivery due to Mute loss.")
+                }
+                return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: sentAny, code: "not_sent", error: "Switch to Preset \(number) was not sent to the pedal.")
             } catch {
+                // Uncertain outcome (frame may have reached the pedal!) — do NOT unlock stale old preset!
+                sentAny = true
                 store.finishLoad(load)
                 store.append("Restore preset load \(number) failed: \(error)")
             }
@@ -1303,10 +1414,12 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             return RestoreDeleteEmptyResult(ok: false, aborted: true, sentDelete: false, error: "Restore cancelled before deleting Preset \(number).")
         }
 
-        let change = store.changeBegins()
-        store.usage = nil
+        // Leave `applyingPreset` active through `saveForRestore` and clear on exit so buffered pre-save
+        // `type-115(true)` notifications from our own apply writes never trip `isExternalDirtyEdit`.
         store.restore.applyingPreset = true
         defer { store.restore.applyingPreset = false }
+        let change = store.changeBegins()
+        store.usage = nil
         let load = (index == store.presetIndex) ? store.shiftBegins() : nil
 
         let answer: Bool?
@@ -1314,6 +1427,11 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             answer = try await session.deletePreset(index: index)
         } catch TransportError.otherAnswer {
             answer = nil
+        } catch TransportError.notSent, TransportError.presetChanged {
+            // Frame never reached the pedal -> report `sentDelete: false`!
+            store.changeUnsure(change)
+            if let load { store.loads.cancelPreservingCurrent(load) }
+            return RestoreDeleteEmptyResult(ok: false, aborted: true, sentDelete: false, error: "Delete of Preset \(number) was cancelled before reaching the pedal.")
         } catch {
             store.changeUnsure(change)
             if let load { _ = await store.shiftEnds(load) }
@@ -1384,7 +1502,8 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         let generation = expectedGeneration ?? liveGen
         let settle = Duration.milliseconds(store.restore.settleMs)
         store.restore.applyingPreset = true
-        defer { store.restore.applyingPreset = false }
+        var keepApplyingForSave = false
+        defer { if !keepApplyingForSave { store.restore.applyingPreset = false } }
 
         // Synchronous @MainActor guard (ZERO await) called immediately before every write AND after every actor hop!
         func syncAbortReason() -> String? {
@@ -1626,6 +1745,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 error: "Apply had \(failedSteps.count) failed step\(failedSteps.count == 1 ? "" : "s"): \(failedSteps.joined(separator: ", "))."
             )
         }
+        keepApplyingForSave = true
         return RestoreApplyResult(ok: true, pinnedGeneration: generation)
     }
 
@@ -1683,10 +1803,12 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         let padded = nonEmpty.count >= 4 ? nonEmpty : String((nonEmpty + "    ").prefix(4))
         let finalName = RestorePlan.trimUtf8Bytes(padded, maxBytes: 64)
 
-        let change = store.changeBegins()
-        store.usage = nil
+        // Leave `applyingPreset` active through `saveForRestore` and clear on exit so buffered pre-save
+        // `type-115(true)` notifications from our own apply writes never trip `isExternalDirtyEdit`.
         store.restore.applyingPreset = true
         defer { store.restore.applyingPreset = false }
+        let change = store.changeBegins()
+        store.usage = nil
 
         do {
             let ok = try await session.saveForRestore(index: index, name: finalName, timeout: timeout, expectedGeneration: pinnedGeneration)
@@ -1701,6 +1823,8 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 return RestoreSaveResult(ok: false, error: "The pedal refused saving Preset \(number).")
             }
             store.changeConfirmed(change, preset: index, name: finalName)
+            // Let any buffered pre-save `.dirty(true)` event from our own apply writes drain while `applyingPreset == true`.
+            await Task.yield()
             store.dirty = false
             return RestoreSaveResult(ok: true)
         } catch TransportError.otherAnswer {
@@ -1765,6 +1889,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         canSwitch: @Sendable () async -> String?
     ) async -> RestoreReadBackResult {
         guard let store else { return RestoreReadBackResult(ok: false, error: "Pedal disconnected.") }
+        store.restore.applyingPreset = false
         let index = number - 1
 
         // 1. Guard BEFORE fresh metadata list read!
@@ -1799,6 +1924,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             store.restore.cabCapture = nil
         }
 
+        let previousPresetIndex = store.state?.presetIndex
         let load = store.loads.began(expecting: index)
         let readState: StateDump
         do {
@@ -1807,40 +1933,45 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 store.finishLoad(load)
                 return RestoreReadBackResult(ok: false, error: "Could not reload Preset \(number) from flash.")
             }
-            // P0 (4): Check cancel, mute loss, external switch, AND dirty BEFORE calling `applyState(presetLoad: true)`!
-            // Use `cancelPreservingCurrent(load)` (NOT `finishLoad(load)`) so no background `refreshState()` wipes `dirty`!
+            func handleReloadAbort(code: String, message: String, preserveDirty: Bool) -> RestoreReadBackResult {
+                if preserveDirty { store.dirty = true }
+                if readState.presetIndex == previousPresetIndex {
+                    store.loads.cancelPreservingCurrent(load)
+                } else {
+                    store.reorder.knowledge.readFailed()
+                }
+                return RestoreReadBackResult(ok: false, aborted: true, code: code, error: message)
+            }
             if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit || readState.dirty {
-                store.dirty = true
-                store.loads.cancelPreservingCurrent(load)
-                return RestoreReadBackResult(ok: false, aborted: true, code: "dirty", error: "Unsaved edits appeared while reloading Preset \(number); preserving dirty edits.")
+                return handleReloadAbort(code: "dirty", message: "Unsaved edits appeared while reloading Preset \(number); preserving dirty edits.", preserveDirty: true)
             }
             if store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted {
-                store.loads.cancelPreservingCurrent(load)
-                return RestoreReadBackResult(ok: false, aborted: true, code: "cancelled", error: "Restore cancelled while reloading Preset \(number).")
+                return handleReloadAbort(code: "cancelled", message: "Restore cancelled while reloading Preset \(number).", preserveDirty: false)
             }
             if store.restore.flags.isExternalPresetChanged {
-                store.loads.cancelPreservingCurrent(load)
-                return RestoreReadBackResult(ok: false, aborted: true, code: "preset_changed_on_device", error: "Preset changed externally while reloading Preset \(number).")
+                return handleReloadAbort(code: "preset_changed_on_device", message: "Preset changed externally while reloading Preset \(number).", preserveDirty: false)
             }
             if !store.restore.flags.isMuteConfirmedOn || store.monitor.pending.contains(.outputs) || store.monitor.reportedOutputsRaw != 1 {
-                store.loads.cancelPreservingCurrent(load)
-                return RestoreReadBackResult(ok: false, aborted: true, code: "mute_lost", error: "Mute Guitar Output left confirmed ON while reloading Preset \(number).")
+                return handleReloadAbort(code: "mute_lost", message: "Mute Guitar Output left confirmed ON while reloading Preset \(number).", preserveDirty: false)
             }
             if let abortCode = await canSwitch() {
-                if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit { store.dirty = true }
-                store.loads.cancelPreservingCurrent(load)
-                return RestoreReadBackResult(ok: false, aborted: true, code: abortCode, error: "Reload of Preset \(number) aborted (\(abortCode)).")
+                let keepDirty = store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit
+                return handleReloadAbort(code: abortCode, message: "Reload of Preset \(number) aborted (\(abortCode)).", preserveDirty: keepDirty)
             }
             if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit || store.restore.flags.isCancelled || store.restore.flags.isUnmuteAborted {
-                if store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit { store.dirty = true }
-                store.loads.cancelPreservingCurrent(load)
-                return RestoreReadBackResult(ok: false, aborted: true, code: (store.dirtyForPrompt || store.restore.flags.isExternalDirtyEdit) ? "dirty" : "cancelled", error: "Reload of Preset \(number) stopped before applying state.")
+                let keepDirty = store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit
+                return handleReloadAbort(code: keepDirty ? "dirty" : "cancelled", message: "Reload of Preset \(number) stopped before applying state.", preserveDirty: keepDirty)
             }
             // Discard any stale pre-switch type-96 / type-138 replies before applying reloaded state.
             freshFX.removeAll()
             freshCab = nil
             _ = await store.applyState(readState, presetLoad: true)
             store.finishLoad(load)
+        } catch TransportError.notSent, TransportError.presetChanged {
+            let keepDirty = store.dirtyForPrompt || store.state?.dirty == true || store.restore.flags.isExternalDirtyEdit
+            if keepDirty { store.dirty = true }
+            store.loads.cancelPreservingCurrent(load)
+            return RestoreReadBackResult(ok: false, aborted: true, code: keepDirty ? "dirty" : "cancelled", error: "Reload of Preset \(number) cancelled before delivery.")
         } catch {
             store.finishLoad(load)
             return RestoreReadBackResult(ok: false, error: "Could not reload Preset \(number) after saving: \(error)")
@@ -1850,13 +1981,13 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             return RestoreReadBackResult(ok: false, aborted: true, code: abortCode, error: "Read-back of Preset \(number) aborted (\(abortCode)).")
         }
 
-        // 4. Fresh cab tone (type 95 -> 96) if cab is on & slot-based
+        // 4. Fresh cab tone (type 95 -> 96) if cab is on & slot-based (strict post-write confirmation!)
         if expectCabTone && readState.cabOn && !readState.cabFromLibrary && readState.cabSlot > 0 {
             if freshCab == nil {
                 store.restore.nextCabAskedToken += 1
                 let tok = store.restore.nextCabAskedToken
                 reloadCabToken = tok
-                await session.refreshCab(slot: readState.cabSlot, asked: tok)
+                await session.refreshCab(slot: readState.cabSlot, asked: tok, requireWriteComplete: true)
                 let cabDeadline = Date().addingTimeInterval(min(2.0, timeout))
                 while freshCab == nil && Date() < cabDeadline {
                     guard store.connected, store.session === session else { break }
@@ -1977,7 +2108,10 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             guard ok, store.connected, store.session === session else {
                 return RestoreSharedSlotResult(kind: .capture, slot: slot, name: name, ok: false, error: "The pedal refused loading capture “\(name)” into slot \(slot).")
             }
-            _ = await store.readTheList()
+            let listed = await store.readTheList()
+            guard listed else {
+                return RestoreSharedSlotResult(kind: .capture, slot: slot, name: name, ok: false, error: "Could not read fresh metadata list to confirm capture slot \(slot).")
+            }
             let cur = (store.metadata?.captureNames.indices.contains(slot - 1) == true) ? store.metadata?.captureNames[slot - 1] : nil
             let matched = RestorePlan.sameName(cur, hit.name)
             return RestoreSharedSlotResult(
@@ -2032,7 +2166,10 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 guard ok, store.connected, store.session === session else {
                     return RestoreSharedSlotResult(kind: .cab, slot: slot, name: name, ok: false, error: "The pedal refused loading cab “\(name)” into slot \(slot).")
                 }
-                _ = await store.readTheList()
+                let listed = await store.readTheList()
+                guard listed else {
+                    return RestoreSharedSlotResult(kind: .cab, slot: slot, name: name, ok: false, error: "Could not read fresh metadata list to confirm cab slot \(slot).")
+                }
                 let updated = (store.metadata?.irNames.indices.contains(slot - 1) == true) ? store.metadata?.irNames[slot - 1] : nil
                 guard RestorePlan.sameName(updated, hit.name) else {
                     return RestoreSharedSlotResult(kind: .cab, slot: slot, name: name, ok: false, error: "Cab slot \(slot) did not confirm “\(hit.name)” in fresh metadata list.")
@@ -2043,8 +2180,18 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         }
 
         if isFactory, let mic, let pos = position {
-            // P0 (3): Require fresh slot metadata + correlated type-96 cab identity BEFORE any persistent shared mic write!
-            // Missing or wrong-cab reply MUST fail closed with ZERO `setCabMic` writes!
+            // Round-2 P1 (7): Require a SUCCESSFUL fresh metadata read + correlated post-write type-96 cab identity
+            // BEFORE any persistent shared mic write! Missing/failed metadata or stale/wrong-cab reply fails closed!
+            let listed = await store.readTheList()
+            guard listed, store.connected, store.session === session else {
+                return RestoreSharedSlotResult(
+                    kind: .cab,
+                    slot: slot,
+                    name: name,
+                    ok: false,
+                    error: "Could not read fresh metadata list before verifying cab slot \(slot); skipped persistent mic/position write."
+                )
+            }
             let slotCabName = (store.metadata?.irNames.indices.contains(slot - 1) == true) ? store.metadata?.irNames[slot - 1] : nil
             guard RestorePlan.sameName(slotCabName, name) else {
                 return RestoreSharedSlotResult(
@@ -2061,7 +2208,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                     slot: slot,
                     name: name,
                     ok: false,
-                    error: "Could not verify current cab identity for “\(name)” on slot \(slot) via fresh read-back; skipped persistent mic/position write."
+                    error: "Could not verify current cab identity for “\(name)” on slot \(slot) via fresh post-write read-back; skipped persistent mic/position write."
                 )
             }
             let alreadyMatches = RestorePlan.sameName(currentCab.mic, mic) && currentCab.position == pos
@@ -2076,9 +2223,10 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         return RestoreSharedSlotResult(kind: .cab, slot: slot, name: name, ok: true)
     }
 
-    /// Requests a fresh type-95 -> type-96 cab refresh correlated by a unique `asked` token and verifies
-    /// expected cab identity (`name` must match `expectedCabName` non-emptily when provided!).
-    /// Unrelated or wrong-cab type-96 replies are rejected — NEVER accepted by mic/position alone!
+    /// Requests a fresh type-95 -> type-96 cab refresh strictly AFTER type-95 transmission completes
+    /// (`requireWriteComplete: true`), correlated by a unique `asked` token, and verifies expected cab
+    /// identity (`name` must match `expectedCabName` non-emptily when provided!).
+    /// Stale pre-write same-name replies AND unrelated/wrong-cab replies are strictly rejected!
     @MainActor
     private func fetchFreshCabSettings(store: PedalStore, slot: Int, expectedCabName: String?) async -> CabSettings? {
         store.restore.nextCabAskedToken += 1
@@ -2087,7 +2235,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         var wrongIdentity = false
         let prevCapture = store.restore.cabCapture
         store.restore.cabCapture = { settings, asked in
-            // Strictly require the exact correlation token from this refreshCab request!
+            // Strictly require the exact correlation token from this post-write refreshCab request!
             guard asked == askedToken else { return }
             if let expectedCabName {
                 guard !settings.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2099,7 +2247,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             matchedCab = settings
         }
         defer { store.restore.cabCapture = prevCapture }
-        await session.refreshCab(slot: slot, asked: askedToken)
+        await session.refreshCab(slot: slot, asked: askedToken, requireWriteComplete: true)
         let deadline = Date().addingTimeInterval(1.6)
         while matchedCab == nil && !wrongIdentity && Date() < deadline {
             guard store.connected, store.session === session else { break }

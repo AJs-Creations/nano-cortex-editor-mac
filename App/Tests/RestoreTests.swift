@@ -724,7 +724,7 @@ final class RestoreTests: XCTestCase {
         }
     }
 
-    // MARK: - 12. Astra Round-1 P0 (4): Clean Load Reply Never Wipes Dirty Edit
+    // MARK: - 12. Astra Round-1 P0 (4) + Round-2 P0 (2) + P1 (6): Held Switch Cancelled Before Delivery, Actual Pedal & Edit Preserved
 
     func testP0_4_CleanLoadReplyNeverWipesDirtyOrCancelState() async throws {
         try await StoreRig.with { rig in
@@ -738,6 +738,7 @@ final class RestoreTests: XCTestCase {
             // Pedal starts on Preset 2 (index 1). Hold type-29 preset switch to Preset 1 at the transport gate.
             rig.gate.forget()
             rig.gate.hold(29)
+            let sentBeforeSwitch = await rig.sent()
             let task = Task {
                 await rig.store.runMutedRestore(
                     validatedBackup: validated,
@@ -746,14 +747,26 @@ final class RestoreTests: XCTestCase {
             }
             try await rig.until("type 29 preset switch held at gate") { rig.gate.arrived(29) >= 1 }
 
-            // User makes a hardware knob edit (dirty!) while the clean preset-load switch is in flight!
+            // User makes a hardware knob edit (dirty!) while type-29 switch is HELD at transport boundary:
+            // `cancelGatedWrites()` MUST cancel the held type-29 write BEFORE delivery!
             await rig.pedal.turnOnPedal(.amp(.gain), raw: 210)
             try await rig.until("store saw dirty edit") { rig.store.dirty }
+            try? await Task.sleep(for: .milliseconds(30))
             rig.gate.open(29)
 
             let res = await task.value
-            XCTAssertNotEqual(res.phase, .done, "Restore must abort when dirty edit arrived during preset load!")
-            XCTAssertTrue(rig.store.dirty, "Clean load reply MUST NOT wipe store.dirty before checking dirty/cancel!")
+            XCTAssertNotEqual(res.phase, .done, "Restore must abort when dirty edit arrived during held preset load!")
+            XCTAssertFalse(res.switchedAny, "Cancelled unsent type-29 switch MUST NOT mark switchedAny = true!")
+            // Assert ZERO type-29 switch frames actually reached FakePedal!
+            let deliveredTypes = await rig.types(since: sentBeforeSwitch)
+            XCTAssertFalse(deliveredTypes.contains(29), "Held type-29 switch MUST be cancelled BEFORE delivery! Got: \(deliveredTypes)")
+            // Assert ACTUAL FakePedal hardware state + editor state BOTH preserve the user's edit on Preset 2!
+            let pedalState = await rig.pedal.state
+            XCTAssertEqual(pedalState.presetIndex, 1, "FakePedal MUST remain on Preset 2 (index 1)!")
+            XCTAssertEqual(pedalState.amp[.gain], 210, "FakePedal hardware gain=210 edit MUST be preserved!")
+            XCTAssertTrue(pedalState.dirty, "FakePedal dirty flag MUST remain true!")
+            XCTAssertTrue(rig.store.dirty, "Editor store.dirty MUST remain true!")
+            XCTAssertEqual(rig.store.presetIndex, 1, "Editor must still agree with FakePedal on Preset 2!")
         }
     }
 
@@ -800,6 +813,188 @@ final class RestoreTests: XCTestCase {
             XCTAssertEqual(writesAfterOk, writesBeforeOk, "Dismiss must send ZERO mute writes!")
             XCTAssertNil(try rig.library.getRestoreJournal().journal)
             XCTAssertNil(rig.store.restore.activeJournal)
+        }
+    }
+
+    // MARK: - 14. Astra Round-2 P0 (1): Synchronous Stop Ownership & Reconnect Cannot Redirect OFF
+
+    func testR2_P0_1_StartRestorePausedMuteAndStopClaimsSyncAndRejectsReconnect() async throws {
+        try await StoreRig.with { rig in
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Stop Pin Slot", gainRaw: 95),
+            ])
+            let tok = "r_1234567890abcdef123456"
+            let journal = RestoreJournal(
+                backupId: validated.backupId,
+                runToken: tok,
+                backupSha256: validated.backupSha256,
+                status: .pausedDisconnected,
+                mode: .selected,
+                startedAt: "2026-12-21T12:00:00Z",
+                updatedAt: "2026-12-21T12:01:00Z",
+                originPreset: 2,
+                originalMuteOutput: false,
+                muteWasForcedOn: true,
+                targetSlots: [1],
+                pendingSlots: [1]
+            )
+            _ = try rig.library.writeRestoreJournal(backupId: validated.backupId, runToken: tok, journal: journal, create: true)
+            await rig.pedal.mutate { $0.muteOutputs = true }
+            _ = await rig.store.readFreshMuteOutput()
+            rig.store.refreshRestoreRecoveryBanner()
+
+            // Calling `startRestorePausedMuteAndStop()` MUST claim `restoringMute` SYNCHRONOUSLY BEFORE its Task runs!
+            rig.gate.forget()
+            rig.gate.hold(67)
+            XCTAssertTrue(rig.store.startRestorePausedMuteAndStop())
+            XCTAssertTrue(rig.store.restore.restoringMute, "Must claim restoringMute synchronously before Task runs!")
+            XCTAssertFalse(rig.store.canResumePausedRestore, "Resume must be blocked immediately once Stop claimed ownership!")
+
+            // Immediately disconnect + reconnect to a NEW demo pedal session before the Stop Task can finish:
+            // The pinned session/connection check MUST abort the old Stop without sending Mute OFF to the NEW session!
+            rig.gate.open(67)
+            await rig.store.disconnect()
+            await rig.store.connect(demo: true, firmware: "2.3.0", demoReplyMs: 2)
+            let newPedal = try XCTUnwrap(rig.store.demoPedal)
+            await newPedal.mutate { $0.muteOutputs = true }
+            try await rig.until("old stop released restoringMute") { !rig.store.restore.restoringMute }
+            let newPedalMute = await newPedal.state.muteOutputs
+            XCTAssertTrue(newPedalMute, "Queued Stop from previous connection MUST NEVER redirect Mute OFF to a reconnected pedal!")
+            // Journal must still remain intact on disk since old Stop aborted!
+            XCTAssertNotNil(try rig.library.getRestoreJournal().journal)
+        }
+    }
+
+    // MARK: - 15. Astra Round-2 P0 (3): Post-Send Diverged Switch Stays Locked (Never Unlocks Stale Old Preset!)
+
+    func testR2_P0_3_PostSendAbortDivergedPresetStaysLockedNeverUnlocksStaleOldPreset() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Diverge Target", gainRaw: 90),
+            ])
+
+            // Wait until type-29 switch has ALREADY been delivered to FakePedal (switching pedal to Preset 1),
+            // hold the follow-up type-1 state request inside `selectPreset`, and cancel restore before `selectPreset` returns!
+            rig.gate.forget()
+            rig.gate.hold(29)
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+            try await rig.until("type 29 reached gate") { rig.gate.arrived(29) >= 1 }
+            // Hold type-1 (state read inside selectPreset) BEFORE releasing type-29 so type-29 actually switches FakePedal!
+            let type1Before = rig.gate.arrived(1)
+            rig.gate.hold(1)
+            rig.gate.open(29)
+            try await rig.until("type 1 follow-up state read held after switch") { rig.gate.arrived(1) > type1Before }
+
+            // Confirm FakePedal ALREADY switched to Preset 1 (index 0) while editor still has old Preset 2 (index 1)!
+            let pedalIdx = await rig.pedal.state.presetIndex
+            XCTAssertEqual(pedalIdx, 0, "FakePedal must have already switched to Preset 1")
+            // Now cancel restore and release type-1 so `selectPreset` returns Preset 1's state during cancel!
+            rig.store.cancelRestore()
+            rig.gate.open(1)
+
+            let res = await task.value
+            XCTAssertEqual(res.phase, .pausedCancelled)
+            // Because FakePedal diverged to Preset 1 while old state was Preset 2, editor MUST NOT unlock stale Preset 2!
+            XCTAssertTrue(
+                rig.store.loads.loading || rig.store.reorder.knowledge.unknown,
+                "Editor MUST stay locked / unknown when post-send abort diverged from stale old preset!"
+            )
+            XCTAssertFalse(rig.store.canResumePausedRestore, "Resume must remain blocked until authoritative state is re-synced!")
+        }
+    }
+
+    // MARK: - 16. Astra Round-2 P1 (5): Tokenized Write Gate Clear Cannot Uninstall Newer Run's Gate
+
+    func testR2_P1_5_TokenizedWriteGateClearCannotUninstallNewerRunGate() async throws {
+        try await StoreRig.with { rig in
+            let session = try XCTUnwrap(rig.store.session)
+            let token1 = await session.setMutatingWriteGate { true }
+            let token2 = await session.setMutatingWriteGate { false }
+
+            // Clearing stale token1 MUST NOT uninstall token2's active closed gate!
+            await session.clearMutatingWriteGate(token: token1)
+            let sentBefore = await rig.sent()
+            let blocked = await session.setAmp(.gain, 180)
+            XCTAssertFalse(blocked, "Stale token1 clear must NOT uninstall token2's closed gate!")
+            let delivered = await rig.types(since: sentBefore)
+            XCTAssertTrue(delivered.isEmpty, "ZERO frames may transmit while token2's closed gate is active!")
+
+            // Clearing matching token2 restores normal writes.
+            await session.clearMutatingWriteGate(token: token2)
+            let allowed = await session.setAmp(.gain, 180)
+            XCTAssertTrue(allowed, "Matching token2 clear must uninstall gate cleanly!")
+        }
+    }
+
+    // MARK: - 17. Astra Round-2 P1 (7): Same-Name Stale Type-96 Reply Before Type-95 Completes Is Strictly Ignored
+
+    func testR2_P1_7_SameNameStaleType96BeforeType95CompletesIsStrictlyIgnored() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            // Pedal starts on factory cab "412 V30" with Dynamic 57 pos 3.
+            // Backup wants "412 V30" with Ribbon 121 pos 2 (DIFFERING mic/pos!).
+            let validated = try makeBackupOnDisk(
+                rig: rig,
+                usedPresets: [1: makePresetJSON(name: "Same Name Stale Cab", gainRaw: 100)],
+                cabSlot1Mic: "Ribbon 121",
+                cabSlot1Pos: 2
+            )
+
+            // Hold type-95 cab refresh BEFORE transmission completes, and inject a SAME-NAME ("412 V30") stale
+            // type-96 reply claiming mic is ALREADY "Ribbon 121" pos 2!
+            // With `requireWriteComplete: true`, this pre-write stale same-name reply MUST be strictly ignored
+            // (so cabSlotResult MUST fail closed with ok == false instead of falsely believing it already matched!).
+            rig.gate.forget()
+            rig.gate.hold(95)
+            let sentBefore = await rig.sent()
+
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: true, restoreFootswitches: false)
+                )
+            }
+            try await rig.until("type 95 held before transmission completes") { rig.gate.arrived(95) >= 1 }
+
+            let staleSameNameRec = ProtoWriter()
+                .int(1, 0)
+                .string(2, "412 V30")
+                .int(3, 1)
+                .string(4, "Ribbon 121")
+                .string(5, "412 V30/Ribbon 121/1")
+            let staleSameNameBody = ProtoWriter().int(1, 6).int(3, 1).message(5, staleSameNameRec).build()
+            await rig.pedal.notify(type: 96, body: staleSameNameBody)
+
+            // Wait for fetchFreshCabSettings timeout (1.6s) while type-95 stays held, then open gate for preset read-back.
+            try? await Task.sleep(for: .milliseconds(1750))
+            rig.gate.open(95)
+
+            let res = await task.value
+            let cabSlotResult = res.slotResults.first { $0.kind == .cab && $0.slot == 1 }
+            XCTAssertNotNil(cabSlotResult)
+            XCTAssertEqual(
+                cabSlotResult?.ok,
+                false,
+                "Same-name stale type-96 arriving BEFORE type-95 completes MUST be ignored (fail closed, NOT falsely ok)!"
+            )
+            let laterWrites = await rig.pedal.writes.dropFirst(sentBefore)
+            let micWrites = laterWrites.filter { bytes in
+                guard Frame.type(of: bytes) == 94, let body = Frame.body(of: bytes) else { return false }
+                return ProtoFields.parse(body).message(3) != nil
+            }
+            XCTAssertEqual(micWrites.count, 0, "ZERO persistent cab mic writes allowed when post-write type-96 did not arrive!")
         }
     }
 }

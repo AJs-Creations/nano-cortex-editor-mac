@@ -906,6 +906,65 @@ final class RestorePlanTests: XCTestCase {
         XCTAssertEqual(resC.phase, .failed)
         XCTAssertTrue(resC.error?.contains("Simulated write ENOSPC") == true, "Journal write error MUST be propagated, got: \(resC.error ?? "nil")")
     }
+
+    // MARK: - Astra Round-2 Regression Tests (P0 #4)
+
+    func testR2_P0_4_FinalAutoMuteOffBlockedOnExternalChangeLiveMuteLossAndGenBump() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(rootURL: dir)
+        let created = try store.createBackup(startedAt: Date(timeIntervalSince1970: 1766318400))
+        let bkId = created.backupId
+        let p1 = makeMinimalPresetJSON(name: "Slot One", gainRaw: 100)
+        let bk = makeBackupDocument(usedPresets: [1: p1])
+        let saved = try store.saveBackup(
+            backupId: bkId, backupData: bk.data,
+            manifest: makeValidManifest(backupId: bkId, sha256: bk.sha256)
+        )
+        let validated = try RestorePlan.validateBackupForRestore(
+            backupId: bkId, backup: bk.json, rawBackupData: bk.data,
+            manifest: saved.manifest, manifestValid: true, digestVerified: true
+        ).get()
+
+        // Case A: External preset change arrives right BEFORE final auto Mute OFF!
+        let mockExt = MockRestoreEnv(libraryStore: store)
+        mockExt.onBeforeMuteOffGuard = { env in env.setExternalPresetChanged(true) }
+        let resExt = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockExt,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1])
+        )
+        XCTAssertFalse(resExt.muteRestored, "Final auto Mute OFF MUST be blocked when external preset change occurred!")
+        XCTAssertEqual(mockExt.muteOffAttempts, 0, "ZERO Mute OFF attempts allowed after external preset change!")
+        if let j = try store.getRestoreJournal().journal {
+            _ = try store.clearRestoreJournal(backupId: j.backupId, runToken: j.runToken)
+        }
+
+        // Case B: Live Mute ON is lost right BEFORE final auto Mute OFF!
+        let mockMuteLost = MockRestoreEnv(libraryStore: store)
+        mockMuteLost.onBeforeMuteOffGuard = { env in env.setMuteConfirmed(false) }
+        let resMute = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockMuteLost,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1])
+        )
+        XCTAssertFalse(resMute.muteRestored, "Final auto Mute OFF MUST be blocked when live Mute ON was lost!")
+        XCTAssertEqual(mockMuteLost.muteOffAttempts, 0, "ZERO Mute OFF attempts allowed after live Mute ON loss!")
+        if let j = try store.getRestoreJournal().journal {
+            _ = try store.clearRestoreJournal(backupId: j.backupId, runToken: j.runToken)
+        }
+
+        // Case C: Preset generation bumps right BEFORE final auto Mute OFF (even if currentPresetNumber is still origin!)
+        let mockGenBump = MockRestoreEnv(libraryStore: store)
+        mockGenBump.onBeforeMuteOffGuard = { env in env.bumpGeneration() }
+        let resGen = await RestoreRunner.run(
+            validatedBackup: validated,
+            env: mockGenBump,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1])
+        )
+        XCTAssertFalse(resGen.muteRestored, "Final auto Mute OFF MUST be blocked when preset generation bumped!")
+        XCTAssertEqual(mockGenBump.muteOffAttempts, 0, "ZERO Mute OFF attempts allowed after generation bump!")
+    }
 }
 
 // MARK: - Headless MockRestoreEnv
@@ -920,6 +979,8 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
     var failOriginVerify: Bool
 
     var currentSlot = 1
+    var generation: UInt64 = 1
+    var externalChanged = false
     var muteOn = false
     var muteConfirmed = false
     var cancelled = false
@@ -928,7 +989,12 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
     var originReturnAttempts = 0
     var footswitchJumpAfterSlot: (slot: Int, toPreset: Int)? = nil
     var muteOnResultOverride: BackupMuteReadResult? = nil
+    var onBeforeMuteOffGuard: (@Sendable (MockRestoreEnv) -> Void)? = nil
     var appliedPlans: [Int: PresetImportPlan] = [:]
+
+    func setExternalPresetChanged(_ v: Bool) { lock.withLock { externalChanged = v } }
+    func setMuteConfirmed(_ v: Bool) { lock.withLock { muteConfirmed = v; if !v { muteOn = false } } }
+    func bumpGeneration() { lock.withLock { generation += 1 } }
 
     init(
         libraryStore: LibraryStore,
@@ -955,8 +1021,8 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
     func markMuteConfirmedOn(_ on: Bool) async { lock.withLock { muteConfirmed = on } }
     func isDirty() async -> Bool { false }
     func currentPresetNumber() async -> Int { lock.withLock { currentSlot } }
-    func currentPresetGeneration() async -> UInt64? { 1 }
-    func externalPresetChangeDetected() async -> Bool { false }
+    func currentPresetGeneration() async -> UInt64? { lock.withLock { generation } }
+    func externalPresetChangeDetected() async -> Bool { lock.withLock { externalChanged } }
     func isPresetEmpty(_ number: Int) async -> Bool { number > 2 }
     func presetName(_ number: Int) async -> String? { number <= 2 ? "Initial \(number)" : nil }
     func captureSlotName(_ slot: Int) async -> String? { slot == 1 ? (failCaptureSlot ? "Different Cap" : "Silver Jubilee Ch1") : "" }
@@ -990,6 +1056,9 @@ private final class MockRestoreEnv: RestoreEnvironment, @unchecked Sendable {
     ) async -> BackupMuteReadResult {
         if on, let override = muteOnResultOverride {
             return override
+        }
+        if !on, let hook = lock.withLock({ onBeforeMuteOffGuard }) {
+            hook(self)
         }
         if let g = guardBeforeWrite, let err = await g() {
             return BackupMuteReadResult(ok: false, fresh: false, confirmed: false, error: err)

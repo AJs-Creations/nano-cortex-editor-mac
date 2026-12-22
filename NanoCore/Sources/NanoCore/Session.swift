@@ -47,7 +47,7 @@ public actor Session {
     /// The write currently awaiting `transport.write(...)`, so a preset switch or disconnect can cancel
     /// a preset-scoped write at the last cancellable transport boundary before it hits the radio.
     /// (A BLE GATT packet already transmitted over the air before type-29 arrives is physically irreversible.)
-    private var inFlightWrite: (task: Task<Void, Error>, isPresetScoped: Bool)?
+    private var inFlightWrite: (task: Task<Void, Error>, isPresetScoped: Bool, isGated: Bool)?
     /// What waits to go out, in order (for the tests).
     var waiting: [String] { queue.map(\.label) }
     private var pumping = false
@@ -397,6 +397,14 @@ public actor Session {
             }
         }
     }
+    private func markUnsent(_ request: UInt64) {
+        for type in Array(waiters.keys) {
+            if let i = waiters[type]?.firstIndex(where: { $0.id == request }) {
+                waiters[type]![i].sent = false
+                waiters[type]![i].retry = nil
+            }
+        }
+    }
     private func markWriteCompleted(_ request: UInt64) {
         for type in Array(waiters.keys) {
             if let i = waiters[type]?.firstIndex(where: { $0.id == request }) {
@@ -421,20 +429,63 @@ public actor Session {
     /// A save (3) writes what plays now, so it too is only right for the preset it was asked for.
     private static func isForThisPreset(_ bytes: [UInt8]) -> Bool { isEdit(bytes) || Frame.type(of: bytes) == 3 }
 
-    /// Optional thread-safe write gate installed by muted restore so a cancel or unsolicited Mute OFF
-    /// arriving across an actor hop synchronously blocks mutating BLE frames before `transport.write`.
+    /// Optional thread-safe write gate installed by muted restore so a cancel, dirty edit, footswitch
+    /// switch, or unsolicited Mute OFF synchronously blocks AND cancels mutating + automatic-Mute-OFF
+    /// BLE frames before `transport.write` delivers them.
+    private var mutatingWriteGateToken: UInt64 = 0
     private var mutatingWriteGate: (@Sendable () -> Bool)?
-    /// Read-only queries, keepalive, preset-change ack, and monitoring writes (which carry their own
-    /// explicit `guardBeforeWrite` + `expectedGeneration` guards) bypass `mutatingWriteGate`.
+    /// Read-only queries, keepalive, preset-change ack, and non-auto-OFF monitoring writes bypass `mutatingWriteGate`.
     private static let nonMutatingTypes: Set<UInt32> = [1, 17, 30, 46, 60, 65, 67, 76, 91, 95, 137]
 
-    public func setMutatingWriteGate(_ gate: (@Sendable () -> Bool)?) {
+    private static func isMuteOffFrame(_ bytes: [UInt8]) -> Bool {
+        guard Frame.type(of: bytes) == MessageType.saveSettings.rawValue,
+              let body = Frame.body(of: bytes) else { return false }
+        return ProtoFields.parse(body).int(13) == 0
+    }
+
+    private static func isGatedWrite(_ bytes: [UInt8], expectedGeneration: UInt64?) -> Bool {
+        guard let t = Frame.type(of: bytes) else { return false }
+        // Automatic restore Mute OFF (type 67 field 13 == 0 with expectedGeneration) IS gated too!
+        if t == MessageType.saveSettings.rawValue {
+            return expectedGeneration != nil && isMuteOffFrame(bytes)
+        }
+        return !nonMutatingTypes.contains(t)
+    }
+
+    @discardableResult
+    public func setMutatingWriteGate(_ gate: (@Sendable () -> Bool)?) -> UInt64 {
+        mutatingWriteGateToken &+= 1
+        if mutatingWriteGateToken == 0 { mutatingWriteGateToken = 1 }
         mutatingWriteGate = gate
+        return mutatingWriteGateToken
+    }
+
+    public func clearMutatingWriteGate(token: UInt64) {
+        guard mutatingWriteGateToken == token else { return }
+        mutatingWriteGate = nil
+    }
+
+    /// Immediately cancels any in-flight held gated write AND drops queued gated writes before BLE delivery.
+    public func cancelGatedWrites() {
+        if let flight = inFlightWrite, flight.isGated {
+            flight.task.cancel()
+        }
+        var kept: [Job] = []
+        for job in queue {
+            if Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration) {
+                if Self.isEdit(job.bytes) { unsentEdits += 1 }
+                emit.yield(.log("Cancelled queued gated write: " + job.label))
+                job.waiters.forEach { $0.resume(returning: false) }
+            } else {
+                kept.append(job)
+            }
+        }
+        queue = kept
     }
 
     private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil, expectedGeneration: UInt64? = nil) {
         if let (slot, on) = Self.effectSwitch(bytes), !on { dropFXRead(of: slot) }
-        if let gate = mutatingWriteGate, let t = Frame.type(of: bytes), !Self.nonMutatingTypes.contains(t), !gate() {
+        if let gate = mutatingWriteGate, Self.isGatedWrite(bytes, expectedGeneration: expectedGeneration), !gate() {
             if Self.isEdit(bytes) { unsentEdits += 1 }
             emit.yield(.log("Not sent, restore write gate closed: " + label))
             waiter?.resume(returning: false)
@@ -466,7 +517,8 @@ public actor Session {
         while !queue.isEmpty {
             let job = queue.removeFirst()
             var ok = false
-            if let gate = mutatingWriteGate, let t = Frame.type(of: job.bytes), !Self.nonMutatingTypes.contains(t), !gate() {
+            let gated = Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration)
+            if let gate = mutatingWriteGate, gated, !gate() {
                 if Self.isEdit(job.bytes) { unsentEdits += 1 }
                 emit.yield(.log("Not sent, restore write gate closed: " + job.label))
                 job.waiters.forEach { $0.resume(returning: false) }
@@ -504,7 +556,7 @@ public actor Session {
                     let payload = job.bytes
                     let cancelOnPresetChange = job.expectedGeneration != nil
                     let writeTask = Task { try await transport.write(payload) }
-                    inFlightWrite = (writeTask, cancelOnPresetChange)
+                    inFlightWrite = (writeTask, cancelOnPresetChange, gated)
                     defer { inFlightWrite = nil }
                     try await writeTask.value
                     ok = true
@@ -512,6 +564,9 @@ public actor Session {
                 }
                 catch {
                     emit.yield(.log("ERROR: write failed for \(job.label): \(error)"))
+                    if error is CancellationError, let r = job.request {
+                        markUnsent(r)
+                    }
                     if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
                     if let write, missing[write] ?? 0 > earlier { missing[write] = earlier > 0 ? earlier : nil }   // the pedal has nothing to answer
                 }
@@ -868,10 +923,10 @@ public actor Session {
     /// The answer comes as `.cab`. Doesn't wait for the write: whoever applies a state must not hang on it.
     /// `asked` comes back with it. An answer after `cabReadTimeout` is nobody's, or the next question's.
     public static let cabReadTimeout: Duration = .milliseconds(1500)
-    public func refreshCab(slot: Int, asked: Int = 0) {
+    public func refreshCab(slot: Int, asked: Int = 0, requireWriteComplete: Bool = false) {
         nextWaiterId += 1
         let id = nextWaiterId, label = "Cab/IR param refresh slot \(slot)"
-        waiters[96, default: []].append(Waiter(id: id, c: nil)); cabAsked[id] = asked
+        waiters[96, default: []].append(Waiter(id: id, c: nil, requireWriteComplete: requireWriteComplete)); cabAsked[id] = asked
         enqueue(Writes.cabRefresh(slot: slot), key: nil, label: label, request: id)
         Task { try? await Task.sleep(for: Self.cabReadTimeout); self.timedOut(id, type: 96, label: label) }
     }

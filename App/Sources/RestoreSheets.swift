@@ -58,8 +58,7 @@ struct RestoreRecoveryBanner: View {
             }
             if hasKnownOriginalMute {
                 Button(stopButtonLabel) {
-                    guard store.canRestorePausedMute else { return }
-                    Task { _ = await store.restorePausedMuteAndStop() }
+                    store.startRestorePausedMuteAndStop()
                 }
                 .buttonStyle(ThemedButton(kind: .ghost, small: true))
                 .disabled(!store.canRestorePausedMute)

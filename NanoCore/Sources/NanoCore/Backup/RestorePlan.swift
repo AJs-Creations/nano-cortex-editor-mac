@@ -3280,14 +3280,23 @@ public enum RestoreRunner {
                 }
             }
 
+            // Capture verified origin generation right after unanimous verification so any later generation bump
+            // blocks final automatic Mute OFF even if active preset returned to origin!
+            let verifiedOriginGen: UInt64? = originVerified ? await env.currentPresetGeneration() : nil
+
             // Restore originalMuteOutput ONLY when originVerified AND originalMuteOutput is a known Bool,
-            // rechecking cancel, dirty, and origin before EVERY OFF attempt/retry!
+            // rechecking cancel, dirty, external preset change, live Mute ON, origin, AND pinned generation before EVERY OFF attempt/retry!
             @Sendable func canUnmuteGuard() async -> String? {
                 if isCancelRequested() { return "Restore was cancelled before restoring Mute OFF." }
                 if isUnmuteAborted() { return "Restore was aborted before restoring Mute OFF." }
                 if !(await env.isStillConnected()) { return "Pedal disconnected before restoring Mute OFF." }
+                if await env.externalPresetChangeDetected() { return "Active preset changed externally before restoring Mute OFF." }
+                if !(await isLiveMuteConfirmedOn()) { return "Mute Guitar Output left confirmed ON before restoring Mute OFF." }
                 if await env.isDirty() { return "Unsaved edits appeared before restoring Mute OFF." }
                 if await env.currentPresetNumber() != originPreset { return "Active preset changed away from origin before restoring Mute OFF." }
+                if let pinnedGen = verifiedOriginGen, await env.currentPresetGeneration() != pinnedGen {
+                    return "Preset generation changed before restoring Mute OFF."
+                }
                 if await env.isPresetEmpty(originPreset) { return "Origin preset became empty before restoring Mute OFF." }
                 return nil
             }
