@@ -398,4 +398,34 @@ final class LibraryPhaseCAppTests: XCTestCase {
         XCTAssertFalse(reloaded.folders.contains("TempSet"), "Pending folder assignment must NEVER resurrect a deleted folder")
         XCTAssertNil(reloaded.presets.first(where: { $0.id == saved.id })?.folder)
     }
+
+    // MARK: - 8. Astra Round-2 P1 (3): Pending Disk Import Never Recreates a Deleted Selected Folder
+
+    func testPendingDiskImportDoesNotRecreateDeletedSelectedFolder() async throws {
+        let libDir = tempDir.appendingPathComponent("Nano Cortex Library", isDirectory: true)
+        let library = LibraryStore(rootURL: libDir)
+        _ = try library.createFolder("VanishingFolder")
+
+        let externalDir = tempDir.appendingPathComponent("external-drop", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        let presetURL = externalDir.appendingPathComponent("in-flight.nano-preset.json")
+        try Data((makePresetJSON(name: "In Flight Import").pretty + "\n").utf8).write(to: presetURL)
+
+        let store = PedalStore(logFile: tempDir.appendingPathComponent("activity.log"), libraryStore: library)
+        await store.localLibrary.refreshAll()
+        store.localLibrary.selectedFolder = "VanishingFolder"
+        store.localLibrary.diskImportDelayMs = 60
+
+        // Start a disk import while "VanishingFolder" is selected, then delete "VanishingFolder" before import commits!
+        let importTask = Task { await store.localLibrary.importDroppedURLs([presetURL]) }
+        try? await Task.sleep(for: .milliseconds(10))
+        _ = await store.localLibrary.deleteFolder("VanishingFolder")
+        let batch = await importTask.value
+
+        XCTAssertEqual(batch.importedCount, 1)
+        let reloaded = try LibraryStore(rootURL: libDir).browsePresets()
+        XCTAssertFalse(reloaded.folders.contains("VanishingFolder"), "In-flight disk import must NEVER resurrect a deleted selected folder")
+        let item = try XCTUnwrap(reloaded.presets.first { $0.name == "In Flight Import" })
+        XCTAssertNil(item.folder, "Preset imported after selected folder deletion must land in All Presets (folder: nil)")
+    }
 }

@@ -120,6 +120,8 @@ final class LibraryController {
     @ObservationIgnored private var metaQueueTail: Task<Void, Never>? = nil
     /// Test hook: artificial delay inside metadata persistence to deterministically test rapid consecutive updates.
     @ObservationIgnored var metaWriteDelayMs: UInt64 = 0
+    /// Test hook: artificial delay before disk import commits to deterministically test folder deletion racing an in-flight import.
+    @ObservationIgnored var diskImportDelayMs: UInt64 = 0
 
     init(libraryStore: LibraryStore) {
         self.libraryStore = libraryStore
@@ -577,9 +579,13 @@ final class LibraryController {
 
         let store = self.libraryStore
         let targetFolder = self.selectedFolder
+        let delayMs = self.diskImportDelayMs
         do {
             let batch = try await Task.detached(priority: .userInitiated) {
-                try store.importFromDiskURLs(urls, folder: targetFolder)
+                if delayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+                return try store.importFromDiskURLs(urls, folder: targetFolder, requireExistingFolder: true)
             }.value
             await handleImportBatchResult(batch)
             return batch

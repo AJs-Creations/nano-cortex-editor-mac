@@ -912,4 +912,120 @@ final class LibraryPhaseCTests: XCTestCase {
         let trashItems = try FileManager.default.contentsOfDirectory(atPath: tempRoot.appendingPathComponent(".trash").path)
         XCTAssertTrue(trashItems.isEmpty, "Failed trashPreset must leave .trash/ clean")
     }
+
+    // MARK: - Astra Round-2 Regression Tests (3 P1 + 1 P2)
+
+    /// Round-2 P1 (1): Hard-linked alias to a managed backup file outside `backups/` must NOT re-enter as external data.
+    func testHardLinkedManagedBackupOutsideBackupsDirIsRejected() throws {
+        let backupBytes = try makeBackupData(usedSlots: [(1, "HardLink Backup")])
+        let inProg = try store.createBackup()
+        let managedBackupURL = tempRoot
+            .appendingPathComponent(inProg.relDir, isDirectory: true)
+            .appendingPathComponent(LibraryStore.backupFileName)
+        try backupBytes.write(to: managedBackupURL)
+
+        // Create a hard link OUTSIDE `backups/` (different path, regular file, same dev+ino!)
+        let externalDir = tempRoot.appendingPathComponent("external-alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        let hardLinkURL = externalDir.appendingPathComponent("sneaky-copy.nano-backup.json")
+        XCTAssertEqual(link(managedBackupURL.path, hardLinkURL.path), 0, "Expected POSIX link() to succeed")
+
+        let res = try store.importFromDiskURLs([hardLinkURL])
+        XCTAssertEqual(res.backupCount, 0, "Hard-linked alias to managed backup must NEVER pass as external backup")
+        XCTAssertEqual(res.importedCount, 0)
+        XCTAssertEqual(res.rejectedCount, 1)
+        XCTAssertEqual(res.results.first?.code, "backup.managed")
+    }
+
+    /// Round-2 P1 (2): Trash rollback must NEVER overwrite a concurrent replacement at presets/<file>, and must report rollback failure.
+    func testTrashRollbackNeverOverwritesConcurrentReplacementAndReportsError() throws {
+        let saved = try store.savePreset(json: makePresetJSON(name: "Original Preset"))
+        let presetURL = tempRoot.appendingPathComponent(saved.entry.file)
+        let replacementBytes = Data((makePresetJSON(name: "Concurrent Replacement").pretty + "\n").utf8)
+
+        store.onBeforeTrashIndexWrite = {
+            // Simulate a concurrent replacement appearing at the original preset path before index commit fails!
+            try replacementBytes.write(to: presetURL, options: .atomic)
+            throw LibraryStoreError.ioError("simulated index commit error")
+        }
+        defer { store.onBeforeTrashIndexWrite = nil }
+
+        var caughtError: Error? = nil
+        do {
+            _ = try store.trashPreset(id: saved.id)
+            XCTFail("Expected trashPreset to throw")
+        } catch {
+            caughtError = error
+        }
+        // Concurrent replacement at presets/<file> MUST survive untouched (never clobbered by renameat rollback)!
+        XCTAssertEqual(try Data(contentsOf: presetURL), replacementBytes, "Trash rollback must NEVER overwrite a concurrent replacement file")
+        // Original trashed file must still be preserved in .trash/ and the error must explicitly report rollback failure!
+        let trashItems = try FileManager.default.contentsOfDirectory(atPath: tempRoot.appendingPathComponent(".trash").path)
+        XCTAssertEqual(trashItems.count, 1, "Original trashed file must remain preserved in .trash/ when rollback cannot restore without clobbering")
+        let desc = caughtError?.localizedDescription.lowercased() ?? ""
+        XCTAssertTrue(desc.contains("rollback") || desc.contains(".trash"), "Error must report rollback failure: \(desc)")
+    }
+
+    /// Round-2 P2 (4): Export rollback must NEVER delete a sibling WAV that was rewritten in-place (same inode, modified bytes).
+    func testExportRollbackDoesNotDeleteInPlaceRewrittenWav() throws {
+        let wav = makeValidWav(dataBytes: 128, fillByte: 0x62)
+        let md5 = Transfer.md5Hex([UInt8](wav))
+        let doc = makePresetJSON(
+            name: "InPlace Rewrite",
+            cabName: "InPlace IR",
+            cabSource: "cloud", cabMic: nil, cabPos: nil,
+            wavRef: (file: "irs/inplace-ir.wav", md5: md5)
+        )
+        let imp = try store.importPayloads([
+            LibraryImportPayload(
+                name: "inplace.nano-preset.json",
+                bytes: Data((doc.pretty + "\n").utf8),
+                irRefs: [LibraryImportIRRef(relPath: "irs/inplace-ir.wav", inlineBytes: wav)]
+            )
+        ])
+        let presetId = try XCTUnwrap(imp.results.first?.presetId)
+        let outDir = tempRoot.appendingPathComponent("export-inplace", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let wavDst = outDir.appendingPathComponent("irs/inplace-ir.wav")
+        let rewrittenBytes = makeValidWav(dataBytes: 128, fillByte: 0xDD)
+
+        store.onBeforePresetExportWrite = {
+            // Rewrite the SAME inode in-place using O_WRONLY | O_TRUNC (dev+ino unchanged, bytes changed!)
+            let fd = open(wavDst.path, O_WRONLY | O_TRUNC)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            rewrittenBytes.withUnsafeBytes { raw in
+                _ = write(fd, raw.baseAddress, raw.count)
+            }
+            close(fd)
+            throw LibraryStoreError.ioError("simulated json write failure")
+        }
+        defer { store.onBeforePresetExportWrite = nil }
+
+        XCTAssertThrowsError(try store.exportPreset(
+            id: presetId,
+            to: outDir.appendingPathComponent("out.nano-preset.json"),
+            includeIrWav: true
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wavDst.path), "Rollback must NEVER delete an in-place rewritten WAV")
+        XCTAssertEqual(try? Data(contentsOf: wavDst), rewrittenBytes)
+    }
+
+    /// Round-2 P1 (3): Disk import with requireExistingFolder=true must fall back to folder=nil (All Presets)
+    /// when the selected folder was deleted while import was in flight, rather than resurrecting the deleted folder.
+    func testImportWithDeletedSelectedFolderFallsBackToAllInsteadOfResurrectingFolder() throws {
+        _ = try store.createFolder("DoomedFolder")
+        _ = try store.deleteFolder("DoomedFolder")
+
+        let dropDir = tempRoot.appendingPathComponent("drop-folder-race", isDirectory: true)
+        try FileManager.default.createDirectory(at: dropDir, withIntermediateDirectories: true)
+        let presetFile = dropDir.appendingPathComponent("imported.nano-preset.json")
+        try Data((makePresetJSON(name: "Orphan Safe").pretty + "\n").utf8).write(to: presetFile)
+
+        let res = try store.importFromDiskURLs([presetFile], folder: "DoomedFolder", requireExistingFolder: true)
+        XCTAssertEqual(res.importedCount, 1)
+        let browse = try store.browsePresets()
+        XCTAssertFalse(browse.folders.contains("DoomedFolder"), "Deleted selected folder must NOT be recreated by a pending disk import")
+        let entry = try XCTUnwrap(browse.presets.first { $0.name == "Orphan Safe" })
+        XCTAssertNil(entry.folder, "Preset must import safely into All Presets (folder: nil)")
+    }
 }

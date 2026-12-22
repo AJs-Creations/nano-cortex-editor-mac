@@ -1022,9 +1022,24 @@ public final class LibraryStore: @unchecked Sendable {
                     if let hook = onBeforeTrashIndexWrite { try hook() }
                     try writeEncodedIndexAtomically(rootFD: rootFD, data: encodedIndex)
                 } catch {
-                    // Roll back the `.trash/` move so disk state and `index.json` remain consistent!
+                    // Non-clobbering rollback: `linkat` fails with EEXIST if a concurrent replacement
+                    // appeared at `presets/<fileName>`, so it NEVER overwrites a replacement file!
                     if movedToTrash {
-                        _ = renameat(trashFD, trashName, presetsFD, fileName)
+                        if linkat(trashFD, trashName, presetsFD, fileName, 0) != 0 {
+                            let linkErr = errno
+                            let detail = linkErr == EEXIST
+                                ? "a replacement file already exists at \(entry.file)"
+                                : Self.errnoMessage(linkErr)
+                            throw LibraryStoreError.ioError(
+                                "Failed to update index.json (\(error.localizedDescription)); rollback of \(entry.file) from \(Self.trashDirectoryName)/\(trashName) failed (\(detail)). The original file remains preserved in \(Self.trashDirectoryName)/\(trashName)."
+                            )
+                        }
+                        if unlinkat(trashFD, trashName, 0) != 0 {
+                            let unlinkErr = errno
+                            throw LibraryStoreError.ioError(
+                                "Failed to update index.json (\(error.localizedDescription)); restored \(entry.file) but could not remove temporary copy \(Self.trashDirectoryName)/\(trashName) (\(Self.errnoMessage(unlinkErr)))."
+                            )
+                        }
                     }
                     throw error
                 }
@@ -2108,6 +2123,15 @@ public final class LibraryStore: @unchecked Sendable {
         return (tmpName, Self.mtimeMilliseconds(from: st))
     }
 
+    internal struct WrittenFileIdentity {
+        let mtimeMs: Int64
+        let dev: dev_t
+        let ino: ino_t
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
     internal func writeNewRegularFileNoOverwrite(dirFD: Int32, name: String, data: Data) throws -> Int64 {
         try writeNewRegularFileNoOverwriteWithIdentity(dirFD: dirFD, name: name, data: data).mtimeMs
     }
@@ -2116,7 +2140,7 @@ public final class LibraryStore: @unchecked Sendable {
         dirFD: Int32,
         name: String,
         data: Data
-    ) throws -> (mtimeMs: Int64, dev: dev_t, ino: ino_t) {
+    ) throws -> WrittenFileIdentity {
         try Self.validateSingleComponent(name)
         let (tmpName, mtimeMs) = try writeTempFile(dirFD: dirFD, prefix: "preset", data: data)
         defer { unlinkat(dirFD, tmpName, 0) }
@@ -2131,7 +2155,21 @@ public final class LibraryStore: @unchecked Sendable {
             }
             throw LibraryStoreError.ioError("Failed to commit \(name): \(Self.errnoMessage(e))")
         }
-        return (mtimeMs, tmpStat.st_dev, tmpStat.st_ino)
+        #if canImport(Darwin)
+        let mSec = tmpStat.st_mtimespec.tv_sec
+        let mNsec = tmpStat.st_mtimespec.tv_nsec
+        #else
+        let mSec = tmpStat.st_mtim.tv_sec
+        let mNsec = tmpStat.st_mtim.tv_nsec
+        #endif
+        return WrittenFileIdentity(
+            mtimeMs: mtimeMs,
+            dev: tmpStat.st_dev,
+            ino: tmpStat.st_ino,
+            size: tmpStat.st_size,
+            mtimeSec: mSec,
+            mtimeNsec: mNsec
+        )
     }
 
     internal func encodeIndex(_ index: LibraryIndex) throws -> Data {

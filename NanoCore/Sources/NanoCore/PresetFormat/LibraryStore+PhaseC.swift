@@ -832,7 +832,7 @@ extension LibraryStore {
 
                 try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-                var createdWavIdentity: (dirFD: Int32, name: String, dev: dev_t, ino: ino_t)? = nil
+                var createdWavIdentity: (dirFD: Int32, name: String, identity: WrittenFileIdentity, sha256: String)? = nil
                 defer {
                     if let created = createdWavIdentity { close(created.dirFD) }
                 }
@@ -846,7 +846,7 @@ extension LibraryStore {
                             name: dstURL.lastPathComponent,
                             data: wavBytes
                         )
-                        createdWavIdentity = (irsDirFD, dstURL.lastPathComponent, identity.dev, identity.ino)
+                        createdWavIdentity = (irsDirFD, dstURL.lastPathComponent, identity, Self.sha256Hex(wavBytes))
                     } catch {
                         close(irsDirFD)
                         throw error
@@ -859,14 +859,16 @@ extension LibraryStore {
                     defer { close(targetDirFD) }
                     try writeAtomicRegularFile(dirFD: targetDirFD, name: targetURL.lastPathComponent, prefix: "preset-export", data: outData)
                 } catch {
-                    // Roll back ONLY the exact inode we newly created — never unlink a replacement WAV written by another process!
+                    // Roll back ONLY if the exact file we created is still present AND unmodified
+                    // (matching dev, ino, size, mtime, AND full SHA-256 content hash). Never deletes
+                    // an in-place rewrite or concurrent replacement WAV!
                     if let created = createdWavIdentity {
-                        var curSt = stat()
-                        if fstatat(created.dirFD, created.name, &curSt, AT_SYMLINK_NOFOLLOW) == 0,
-                           curSt.st_dev == created.dev,
-                           curSt.st_ino == created.ino {
-                            _ = unlinkat(created.dirFD, created.name, 0)
-                        }
+                        Self.unlinkOwnedFileIfUnchanged(
+                            dirFD: created.dirFD,
+                            name: created.name,
+                            expected: created.identity,
+                            expectedSha256: created.sha256
+                        )
                     }
                     throw error
                 }
@@ -887,14 +889,21 @@ extension LibraryStore {
     /// - Only reads sibling WAV files actually referenced by `preset.cab.wav.file` inside the JSON file's own folder.
     /// - Deduplicates shared WAV reads across multiple presets and enforces the 32 MiB cumulative WAV cap
     ///   BEFORE validation/import.
-    public func importFromDiskURLs(_ urls: [URL], folder: String? = nil) throws -> LibraryImportBatchResult {
+    public func importFromDiskURLs(
+        _ urls: [URL],
+        folder: String? = nil,
+        requireExistingFolder: Bool = false
+    ) throws -> LibraryImportBatchResult {
+        struct FileIdentity: Hashable { let dev: UInt64; let ino: UInt64 }
+
         var collectedFiles: [URL] = []
         var skippedIrsWavNames: [String] = []
         var preRejected: [LibraryImportPayload] = []
         var truncatedCount = 0
 
-        // Canonical path of the managed library's `backups/` directory so managed backups can NEVER
-        // re-enter as unchecked external imports (bypassing manifest + SHA-256 verification).
+        // Canonical path AND (dev, ino) inode set of ALL files inside the managed library's `backups/`
+        // directory so managed backups (including hard-linked aliases outside `backups/`!) can NEVER
+        // re-enter as unchecked external imports bypassing manifest + SHA-256 verification.
         let managedBackupsCanonical: String = {
             let backupsURL = rootURL.appendingPathComponent(Self.backupsDirectoryName, isDirectory: true)
             let resolved = backupsURL.resolvingSymlinksInPath().standardizedFileURL.path
@@ -905,6 +914,39 @@ extension LibraryStore {
             let std = backupsURL.standardizedFileURL.path
             return std.hasSuffix("/") ? String(std.dropLast()) : std
         }()
+        let managedBackupInodes: Set<FileIdentity> = {
+            var set = Set<FileIdentity>()
+            let backupsPath = rootURL.appendingPathComponent(Self.backupsDirectoryName, isDirectory: true).path
+            let backupsFD = open(backupsPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard backupsFD >= 0 else { return set }
+            defer { close(backupsFD) }
+            guard let topNames = try? listDirectoryEntryNames(dirFD: backupsFD) else { return set }
+            for top in topNames {
+                var st = stat()
+                guard fstatat(backupsFD, top, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                let kind = st.st_mode & S_IFMT
+                if kind == S_IFREG {
+                    set.insert(FileIdentity(dev: UInt64(st.st_dev), ino: UInt64(st.st_ino)))
+                } else if kind == S_IFDIR {
+                    let subFD = openat(backupsFD, top, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    guard subFD >= 0 else { continue }
+                    defer { close(subFD) }
+                    if let childNames = try? listDirectoryEntryNames(dirFD: subFD) {
+                        for child in childNames {
+                            var cst = stat()
+                            if fstatat(subFD, child, &cst, AT_SYMLINK_NOFOLLOW) == 0,
+                               (cst.st_mode & S_IFMT) == S_IFREG {
+                                set.insert(FileIdentity(dev: UInt64(cst.st_dev), ino: UInt64(cst.st_ino)))
+                            }
+                        }
+                    }
+                }
+            }
+            return set
+        }()
+
+        let managedBackupRejectMessage =
+            "Files inside or linked to the managed Nano Cortex Library/backups/ folder cannot be re-imported as external files. Open them under Pedal Backups to inspect or extract after integrity verification."
 
         func isInsideManagedBackups(_ url: URL) -> Bool {
             let rawResolved = url.resolvingSymlinksInPath().standardizedFileURL.path
@@ -928,7 +970,7 @@ extension LibraryStore {
                 preRejected.append(LibraryImportPayload(
                     name: displayName,
                     preRejectedCode: "backup.managed",
-                    preRejectedError: "Files inside the managed Nano Cortex Library/backups/ folder cannot be re-imported as external files. Open them under Pedal Backups to inspect or extract after integrity verification."
+                    preRejectedError: managedBackupRejectMessage
                 ))
                 return
             }
@@ -1000,6 +1042,15 @@ extension LibraryStore {
                 return
             }
             if kind == S_IFREG {
+                let ident = FileIdentity(dev: UInt64(st.st_dev), ino: UInt64(st.st_ino))
+                if managedBackupInodes.contains(ident) {
+                    preRejected.append(LibraryImportPayload(
+                        name: displayName,
+                        preRejectedCode: "backup.managed",
+                        preRejectedError: managedBackupRejectMessage
+                    ))
+                    return
+                }
                 collectedFiles.append(url)
             } else {
                 preRejected.append(LibraryImportPayload(
@@ -1023,7 +1074,6 @@ extension LibraryStore {
         var payloads: [LibraryImportPayload] = preRejected
         var irAssets: [String: Data] = [:]
         // Dedup cache keyed by canonical (device, inode) so shared sibling WAVs are read & counted ONCE.
-        struct FileIdentity: Hashable { let dev: UInt64; let ino: UInt64 }
         enum CachedWav {
             case asset(String)
             case failure(tooLarge: Bool, error: String)
@@ -1059,6 +1109,16 @@ extension LibraryStore {
                     name: displayName,
                     preRejectedCode: "file.unsafe",
                     preRejectedError: "Refused non-regular file: \(displayName)"
+                ))
+                continue
+            }
+            // Re-verify post-open fd inode against managed backups to eliminate TOCTOU hard-link swaps.
+            if managedBackupInodes.contains(FileIdentity(dev: UInt64(fst.st_dev), ino: UInt64(fst.st_ino))) {
+                close(fd)
+                payloads.append(LibraryImportPayload(
+                    name: displayName,
+                    preRejectedCode: "backup.managed",
+                    preRejectedError: managedBackupRejectMessage
                 ))
                 continue
             }
@@ -1152,7 +1212,12 @@ extension LibraryStore {
             payloads.append(LibraryImportPayload(name: displayName, bytes: jsonBytes, irRefs: irRefs))
         }
 
-        var batch = try importPayloads(payloads, irAssets: irAssets, folder: folder)
+        var batch = try importPayloads(
+            payloads,
+            irAssets: irAssets,
+            folder: folder,
+            requireExistingFolder: requireExistingFolder
+        )
         if truncatedCount > 0 {
             let overflowItem = LibraryImportItemResult(
                 name: "\(truncatedCount) additional file\(truncatedCount == 1 ? "" : "s")",
@@ -1183,7 +1248,8 @@ extension LibraryStore {
     public func importPayloads(
         _ files: [LibraryImportPayload],
         irAssets: [String: Data] = [:],
-        folder: String? = nil
+        folder: String? = nil,
+        requireExistingFolder: Bool = false
     ) throws -> LibraryImportBatchResult {
         guard !files.isEmpty else {
             throw LibraryStoreError.invalidMetadata("No files were provided to import.")
@@ -1236,8 +1302,14 @@ extension LibraryStore {
                 var indexDirty = false
                 let nowStr = Self.formatISO8601(clock())
 
-                let canonicalFolder: String? = defaultFolder.map { want in
-                    index.folders.first(where: { $0.caseInsensitiveCompare(want) == .orderedSame }) ?? want
+                let canonicalFolder: String? = defaultFolder.flatMap { want -> String? in
+                    if let existing = index.folders.first(where: { $0.caseInsensitiveCompare(want) == .orderedSame }) {
+                        return existing
+                    }
+                    // When importing into the UI's selected folder (`requireExistingFolder == true`),
+                    // if that folder was deleted while import was in flight, import into All (folder: nil)
+                    // instead of resurrecting the deleted folder!
+                    return requireExistingFolder ? nil : want
                 }
 
                 for item in files {
@@ -1706,6 +1778,50 @@ extension LibraryStore {
         } else if errno != ENOENT {
             throw LibraryStoreError.ioError("Failed to inspect folder \(dirURL.lastPathComponent): \(errnoMessage(errno))")
         }
+    }
+
+    /// Unlinks `name` inside `dirFD` ONLY if the file currently at that entry still has the exact
+    /// `(dev, ino, size, mtime)` AND exact SHA-256 bytes that this export wrote.
+    /// Prevents rollback from ever deleting a concurrent replacement OR an in-place rewrite!
+    private static func unlinkOwnedFileIfUnchanged(
+        dirFD: Int32,
+        name: String,
+        expected: WrittenFileIdentity,
+        expectedSha256: String
+    ) {
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+        defer { _ = flock(fd, LOCK_UN) }
+
+        func matchesIdentity(_ st: stat) -> Bool {
+            #if canImport(Darwin)
+            let mSec = st.st_mtimespec.tv_sec
+            let mNsec = st.st_mtimespec.tv_nsec
+            #else
+            let mSec = st.st_mtim.tv_sec
+            let mNsec = st.st_mtim.tv_nsec
+            #endif
+            return (st.st_mode & S_IFMT) == S_IFREG
+                && st.st_dev == expected.dev
+                && st.st_ino == expected.ino
+                && st.st_size == expected.size
+                && mSec == expected.mtimeSec
+                && mNsec == expected.mtimeNsec
+        }
+
+        var fdStat = stat()
+        guard fstat(fd, &fdStat) == 0, matchesIdentity(fdStat) else { return }
+        guard let actualBytes = readBoundedFD(fd, maxBytes: Int(min(expected.size, Int64(Self.maxWavBytes)))),
+              Int64(actualBytes.count) == expected.size,
+              Self.sha256Hex(actualBytes) == expectedSha256 else { return }
+
+        var dirStat = stat()
+        guard fstatat(dirFD, name, &dirStat, AT_SYMLINK_NOFOLLOW) == 0,
+              matchesIdentity(dirStat) else { return }
+        _ = unlinkat(dirFD, name, 0)
     }
 
     private static func openExternalDirectoryFD(_ dirURL: URL) throws -> Int32 {
