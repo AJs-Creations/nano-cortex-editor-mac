@@ -1047,6 +1047,12 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         }
     }
 
+    func externalDirtyEditDetected() async -> Bool {
+        await MainActor.run {
+            store?.restore.flags.isExternalDirtyEdit ?? false
+        }
+    }
+
     func isPresetEmpty(_ number: Int) async -> Bool {
         await MainActor.run {
             guard let store, (1...64).contains(number) else { return false }
@@ -1878,7 +1884,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             guard store.connected, store.session === session else {
                 store.changeUnsure(change, preset: index)
                 store.dirty = true
-                return RestoreSaveResult(ok: false, error: "Pedal disconnected while saving Preset \(number).")
+                return RestoreSaveResult(ok: false, aborted: true, code: "disconnected", error: "Pedal disconnected while saving Preset \(number).")
             }
             guard ok else {
                 store.changeUnsure(change, preset: index)
@@ -1886,10 +1892,11 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 return RestoreSaveResult(ok: false, error: "The pedal refused saving Preset \(number).")
             }
             store.changeConfirmed(change, preset: index, name: finalName)
-            // NEVER unconditionally erase `dirty`: if any external hardware edit arrived during Save, preserve `dirty = true`!
+            // NEVER unconditionally erase `dirty`: if any external hardware edit arrived during Save, preserve `dirty = true`
+            // and pause the restore so this slot stays in `pendingSlots` for Resume!
             if store.restore.flags.isExternalDirtyEdit || store.live.edits.sequence != seqBeforeSave {
                 store.dirty = true
-                return RestoreSaveResult(ok: false, error: "Hardware edit arrived while saving Preset \(number); dirty state preserved.")
+                return RestoreSaveResult(ok: false, aborted: true, code: "dirty", error: "Hardware edit arrived while saving Preset \(number); dirty state preserved.")
             }
             store.dirty = false
             return RestoreSaveResult(ok: true)
@@ -1899,26 +1906,38 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             store.append("Restore Save: ambiguous answer for Preset \(number); preserving dirty state and reading fresh list + state.")
             let listed = await store.readTheList()
             guard store.connected, store.session === session else {
-                return RestoreSaveResult(ok: false, ambiguous: true, error: "Pedal disconnected while confirming ambiguous save for Preset \(number).")
+                return RestoreSaveResult(ok: false, ambiguous: true, aborted: true, code: "disconnected", error: "Pedal disconnected while confirming ambiguous save for Preset \(number).")
             }
-            // Round-4 P1 (4): Apply the normal external-edit and sequence checks before ever clearing dirty!
+            // Round-4 P1 (4) + Round-5 P1: Apply external-edit and sequence checks before ever clearing dirty,
+            // AND return `aborted: true, code: "dirty"` so RestoreRunner pauses and preserves this slot in `pendingSlots`!
             if store.restore.flags.isExternalDirtyEdit || store.live.edits.sequence != seqBeforeSave {
                 store.dirty = true
                 return RestoreSaveResult(
                     ok: false,
                     ambiguous: true,
+                    aborted: true,
+                    code: "dirty",
                     error: "Hardware edit arrived during ambiguous save for Preset \(number); dirty state preserved."
                 )
             }
             if listed, let stored = store.storedName(index), stored == finalName {
                 if let replies = try? await session.statesFromNow(timeout: min(4.0, timeout)),
-                   store.connected, store.session === session,
-                   !store.restore.flags.isExternalDirtyEdit,
-                   store.live.edits.sequence == seqBeforeSave,
-                   Set(replies.map(\.presetIndex)) == [index],
-                   Set(replies.map(\.dirty)) == [false] {
-                    store.dirty = false
-                    return RestoreSaveResult(ok: true)
+                   store.connected, store.session === session {
+                    if store.restore.flags.isExternalDirtyEdit || store.live.edits.sequence != seqBeforeSave {
+                        store.dirty = true
+                        return RestoreSaveResult(
+                            ok: false,
+                            ambiguous: true,
+                            aborted: true,
+                            code: "dirty",
+                            error: "Hardware edit arrived while confirming ambiguous save for Preset \(number); dirty state preserved."
+                        )
+                    }
+                    if Set(replies.map(\.presetIndex)) == [index],
+                       Set(replies.map(\.dirty)) == [false] {
+                        store.dirty = false
+                        return RestoreSaveResult(ok: true)
+                    }
                 }
             }
             store.dirty = true
@@ -1930,7 +1949,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         } catch TransportError.presetChanged {
             store.changeUnsure(change, preset: index)
             store.dirty = true
-            return RestoreSaveResult(ok: false, error: "Active preset changed while saving Preset \(number); dirty state preserved.")
+            return RestoreSaveResult(ok: false, aborted: true, code: "preset_changed_on_device", error: "Active preset changed while saving Preset \(number); dirty state preserved.")
         } catch {
             store.changeUnsure(change, preset: index)
             store.dirty = true

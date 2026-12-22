@@ -2070,11 +2070,15 @@ public struct RestoreApplyResult: Sendable {
 public struct RestoreSaveResult: Sendable {
     public var ok: Bool
     public var ambiguous: Bool
+    public var aborted: Bool
+    public var code: String?
     public var error: String?
 
-    public init(ok: Bool, ambiguous: Bool = false, error: String? = nil) {
+    public init(ok: Bool, ambiguous: Bool = false, aborted: Bool = false, code: String? = nil, error: String? = nil) {
         self.ok = ok
         self.ambiguous = ambiguous
+        self.aborted = aborted
+        self.code = code
         self.error = error
     }
 }
@@ -2129,6 +2133,7 @@ public protocol RestoreEnvironment: Sendable {
     func currentPresetNumber() async -> Int
     func currentPresetGeneration() async -> UInt64?
     func externalPresetChangeDetected() async -> Bool
+    func externalDirtyEditDetected() async -> Bool
     func isPresetEmpty(_ number: Int) async -> Bool
     func presetName(_ number: Int) async -> String?
     func captureSlotName(_ slot: Int) async -> String?
@@ -2174,6 +2179,10 @@ public protocol RestoreEnvironment: Sendable {
 
     func writeRestoreJournal(backupId: String, runToken: String, journal: RestoreJournal, create: Bool) async -> RestoreJournalIOError
     func clearRestoreJournal(backupId: String, runToken: String) async -> RestoreJournalIOError
+}
+
+public extension RestoreEnvironment {
+    func externalDirtyEditDetected() async -> Bool { false }
 }
 
 public enum RestoreRunner {
@@ -2674,6 +2683,7 @@ public enum RestoreRunner {
             if !(await env.isStillConnected()) { return "disconnected" }
             if !(await isLiveMuteConfirmedOn()) { return "mute_lost" }
             if await env.externalPresetChangeDetected() { return "preset_changed_on_device" }
+            if await env.externalDirtyEditDetected() { return "dirty" }
             if !(await env.isListStillValid(token: listToken)) { return "list_changed" }
             return nil
         }
@@ -3060,7 +3070,12 @@ public enum RestoreRunner {
                     // 3. Save preset slot with backup name (passing the PINNED generation — never re-sampled in Save!)
                     let saveGen = applyRes.pinnedGeneration ?? pinnedGen
                     let saveRes = await env.savePresetSlot(slotNum, name: presetName, timeout: timing.listTimeoutSeconds, expectedGeneration: saveGen)
-                    if let why = await canKeepGoing() { pauseState = why; break }
+                    if let why = await canKeepGoing() { pauseState = why; pauseReason = saveRes.error; break }
+                    if saveRes.aborted {
+                        pauseState = saveRes.code ?? "dirty"
+                        pauseReason = saveRes.error ?? "Save of Preset \(slotNum) paused to preserve edits."
+                        break
+                    }
                     if !saveRes.ok {
                         finalOutcome = RestoreSlotOutcome(
                             status: .failed,

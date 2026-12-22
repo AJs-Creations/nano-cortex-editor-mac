@@ -748,10 +748,10 @@ final class RestoreTests: XCTestCase {
             try await rig.until("type 29 preset switch held at gate") { rig.gate.arrived(29) >= 1 }
 
             // User makes a hardware knob edit (dirty!) while type-29 switch is HELD at transport boundary:
-            // `cancelGatedWrites()` MUST cancel the held type-29 write BEFORE delivery!
+            // Synchronous gate close (`cancelGatedWriteSync`) MUST cancel the held type-29 write BEFORE delivery
+            // with ZERO grace sleep!
             await rig.pedal.turnOnPedal(.amp(.gain), raw: 210)
-            try await rig.until("store saw dirty edit") { rig.store.dirty }
-            try? await Task.sleep(for: .milliseconds(30))
+            try await rig.until("store latched external dirty edit") { rig.store.restore.flags.isExternalDirtyEdit && rig.store.dirty }
             rig.gate.open(29)
 
             let res = await task.value
@@ -1361,18 +1361,19 @@ final class RestoreTests: XCTestCase {
         }
     }
 
-    // MARK: - 24. Astra Round-4 P0 (2): Acked Switch Followed By Queued State-Read Timeout Keeps Locked & Marks switchedAny
+    // MARK: - 24. Astra Round-4 P0 (2) + Round-5: Acked Switch Followed By Queued State-Read `notSent` Keeps Locked & Marks switchedAny
 
     func testR4_P0_2_AckedSwitchFollowedByQueuedStateReadTimeoutKeepsStateLockedAndMarksSwitchedAny() async throws {
         try await StoreRig.with { rig in
             await rig.pedal.rememberPresets()
             rig.store.restore.settleMs = 5
-            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 0.35, listTimeoutSeconds: 2)
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 0.5, presetTimeoutSeconds: 0.35, listTimeoutSeconds: 2)
 
             let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
-                1: makePresetJSON(name: "Switched Then Timeout", gainRaw: 105),
+                1: makePresetJSON(name: "Switched Then Queued NotSent", gainRaw: 105),
             ])
             XCTAssertEqual(rig.store.presetIndex, 1, "Starts on origin Preset 2 (index 1)")
+            let session = try XCTUnwrap(rig.store.session)
 
             rig.gate.forget()
             let task = Task {
@@ -1381,20 +1382,37 @@ final class RestoreTests: XCTestCase {
                     options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
                 )
             }
-            // Wait until Mute ON is confirmed, then hold type-1 (state request) BEFORE type-29 switch's follow-up type-1 runs!
+            // Wait until Mute ON is confirmed, then hold BOTH type-29 and type-95 so we can place type-95
+            // directly behind type-29 in `Session.queue`!
             try await rig.until("Mute ON confirmed on pedal") { await rig.pedal.state.muteOutputs == true }
-            rig.gate.hold(1)
-            defer { rig.gate.open(1) }
+            rig.gate.hold(29, 95)
+            defer {
+                rig.gate.open(29)
+                rig.gate.open(95)
+            }
 
-            // Wait until type-29 switch actually switched FakePedal to Preset 1 (index 0) and follow-up type-1 hit the gate!
+            try await rig.until("type-29 preset switch held at gate") { rig.gate.arrived(29) >= 1 }
+            // Queue a non-gated type-95 cab refresh right behind the in-flight type-29 so that the moment
+            // type-29 completes and switches the pedal, `pump()` blocks on type-95 — keeping `selectPreset`'s
+            // follow-up type-1 (`requestState`) UNSENT in `Session.queue` until its timeout fires `TransportError.notSent`!
+            await session.refreshCab(slot: 1)
+            let type1Before = rig.gate.arrived(1)
+            rig.gate.open(29)
+
+            // Wait until type-29 switch ACTUALLY switched FakePedal to Preset 1 (index 0) and type-95 blocked pump()!
             try await rig.until("FakePedal switched to Preset 1 via acked type-29") { await rig.pedal.state.presetIndex == 0 }
-            try await rig.until("follow-up type-1 state request held at gate") { rig.gate.arrived(1) >= 1 }
+            try await rig.until("type-95 blocking Session.pump at gate") { rig.gate.arrived(95) >= 1 }
 
             let res = await task.value
-            XCTAssertNotEqual(res.phase, .done, "Restore must NOT succeed when follow-up type-1 state read timed out!")
+            XCTAssertEqual(
+                rig.gate.arrived(1),
+                type1Before,
+                "Follow-up type-1 MUST have timed out IN Session.queue (queued TransportError.notSent, never reaching markSent/transport)!"
+            )
+            XCTAssertNotEqual(res.phase, .done, "Restore must NOT succeed when follow-up type-1 state read failed with queued notSent!")
             XCTAssertTrue(
                 res.switchedAny,
-                "Acked type-29 followed by queued type-1 timeout MUST report switchedAny = true (never masked as notSent)!"
+                "Acked type-29 followed by queued type-1 notSent MUST report switchedAny = true (never masked as unsent switch)!"
             )
             XCTAssertTrue(
                 rig.store.loads.loading,
@@ -1504,11 +1522,14 @@ final class RestoreTests: XCTestCase {
             rig.store.restore.settleMs = 5
             rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
 
-            // Preset 3 (index 2) gets an ambiguous Save reply (`type 112` omitting field 3) EVEN THOUGH the pedal saved (`done: true`).
+            // Preset 3 (index 2) gets an ACTUAL ambiguous Save reply (`type 4` with missing field 3, `done: true`)!
+            // Note: FakePedal substitutes `done: true` bodies matching the Save reply type (`type: 4`), so using
+            // `type: 4, done: true` with `{1: 6, 4: 1}` (no field 3) causes `Session.saveForRestore` to throw
+            // `TransportError.otherAnswer` and genuinely enter the ambiguous Save branch!
             await rig.pedal.setOddAnswer(
                 to: 3,
                 ProtoWriter().int(1, 6).int(4, 1).build(),
-                type: 112,
+                type: 4,
                 done: true
             )
             let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
@@ -1530,21 +1551,29 @@ final class RestoreTests: XCTestCase {
             rig.gate.hold(1)
             rig.gate.open(3)
 
-            try await rig.until("ambiguous save started fresh list check (type-1)") { rig.gate.arrived(1) > preSave1 }
+            try await rig.until("ambiguous save branch fired and started fresh list check (type-1)") {
+                rig.gate.arrived(1) > preSave1 && rig.store.log.contains { $0.contains("ambiguous answer for Preset 3") }
+            }
 
             // Hardware knob edit arrives during ambiguous save verification!
             await rig.pedal.turnOnPedal(.amp(.gain), raw: 244)
             try await rig.until("store latched external dirty edit") { rig.store.restore.flags.isExternalDirtyEdit }
             // Even if the pedal's state dump reports clean (`dirty == false`), `isExternalDirtyEdit` + edit sequence
-            // MUST prevent `catch TransportError.otherAnswer` from clearing `store.dirty`!
+            // MUST prevent `catch TransportError.otherAnswer` from clearing `store.dirty`, AND RestoreRunner MUST
+            // pause and preserve slot 3 in `pendingSlots` for Resume!
             await rig.pedal.mutate { $0.dirty = false }
             rig.gate.open(1)
 
             let res = await task.value
+            XCTAssertTrue(
+                rig.store.log.contains { $0.contains("ambiguous answer for Preset 3") },
+                "Test MUST have genuinely exercised the ambiguous Save (`TransportError.otherAnswer`) branch!"
+            )
             XCTAssertNotEqual(res.phase, .done, "Ambiguous save with concurrent hardware edit must NOT succeed!")
+            XCTAssertEqual(res.pauseState, "dirty", "Restore must pause with dirty state on ambiguous Save hardware edit!")
             XCTAssertEqual(res.counts.verified, 0, "Slot 3 must NOT be verified when hardware edit occurred during ambiguous save!")
             XCTAssertEqual(res.counts.verifiedWithWarnings, 0, "Slot 3 must NOT be verifiedWithWarnings when hardware edit occurred during ambiguous save!")
-            XCTAssertEqual(rig.store.restore.activeJournal?.pendingSlots, [3], "Slot 3 must remain pending after hardware-edit abort during ambiguous save!")
+            XCTAssertEqual(rig.store.restore.activeJournal?.pendingSlots, [3], "Slot 3 MUST remain in pendingSlots for Resume after ambiguous Save hardware edit!")
             XCTAssertTrue(rig.store.dirty, "Ambiguous save MUST NOT clear store.dirty when an external hardware edit occurred!")
         }
     }
