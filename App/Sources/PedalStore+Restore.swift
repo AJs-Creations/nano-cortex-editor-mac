@@ -1554,8 +1554,9 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         }
         let generation = expectedGeneration ?? liveGen
         let settle = Duration.milliseconds(store.restore.settleMs)
+        var keepApplyingForSave = false
         store.restore.applyingPreset = true
-        defer { store.restore.applyingPreset = false }
+        defer { if !keepApplyingForSave { store.restore.applyingPreset = false } }
 
         // Synchronous @MainActor guard (ZERO await) called immediately before every write AND after every actor hop!
         func syncAbortReason() -> String? {
@@ -1797,9 +1798,8 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             if !busy && !store.live.edits.waiting && !store.tempoBusy { break }
             try? await Task.sleep(for: .milliseconds(15))
         }
-        // Let buffered `type-115(true)` echoes from our own apply writes drain while `applyingPreset == true`,
-        // BEFORE releasing `applyingPreset = false` ahead of Save (so hardware edits during Save are NEVER suppressed!).
-        try? await Task.sleep(for: .milliseconds(15))
+        // Drain already-received events from our apply writes before Save while `applyingPreset == true`.
+        await store.drainSessionEvents(for: session)
         if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped before save (\(r)).") }
         if store.restore.flags.isExternalDirtyEdit {
             return RestoreApplyResult(ok: false, aborted: "dirty", failedSteps: failedSteps, error: "Hardware edit arrived during apply of Preset \(slotNum).")
@@ -1814,6 +1814,10 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 error: "Apply had \(failedSteps.count) failed step\(failedSteps.count == 1 ? "" : "s"): \(failedSteps.joined(separator: ", "))."
             )
         }
+        // Keep `applyingPreset = true` seamlessly into `savePresetSlotOnMain` (which clears it on exit) so
+        // late `type-115(true)` echoes from our own apply writes over BLE/slow CI never falsely latch
+        // `isExternalDirtyEdit` before Save! Real hardware edits still immediately latch via `turned(differs: true)`.
+        keepApplyingForSave = true
         return RestoreApplyResult(ok: true, pinnedGeneration: generation)
     }
 
@@ -1833,8 +1837,9 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         expectedGeneration: UInt64?
     ) async -> RestoreSaveResult {
         guard let store, store.connected, store.session === session else {
-            return RestoreSaveResult(ok: false, error: "Pedal disconnected before saving Preset \(number).")
+            return RestoreSaveResult(ok: false, aborted: true, code: "disconnected", error: "Pedal disconnected before saving Preset \(number).")
         }
+        defer { store.restore.applyingPreset = false }
         if let hook = store.restore.testHookBeforeSave {
             await hook()
         }
@@ -1872,9 +1877,9 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         let padded = nonEmpty.count >= 4 ? nonEmpty : String((nonEmpty + "    ").prefix(4))
         let finalName = RestorePlan.trimUtf8Bytes(padded, maxBytes: 64)
 
-        // Round-3 P0 (2): NEVER set `applyingPreset = true` during Save — hardware edits arriving while type-3
-        // Save is held MUST latch `isExternalDirtyEdit`, cancel the held Save, and NEVER have `dirty` erased!
-        store.restore.applyingPreset = false
+        // Note: `applyingPreset` stays `true` until this Save finishes (`defer` above) so delayed `type-115(true)`
+        // echoes from our own `applyPresetPlanOnMain` writes never false-abort Save, while ANY real hardware edit
+        // during held Save still latches `isExternalDirtyEdit` immediately via `turned(differs: true)`!
         let seqBeforeSave = store.live.edits.sequence
         let change = store.changeBegins()
         store.usage = nil
@@ -1892,6 +1897,9 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 return RestoreSaveResult(ok: false, error: "The pedal refused saving Preset \(number).")
             }
             store.changeConfirmed(change, preset: index, name: finalName)
+            // Drain all pre-Save events (including buffered `type-115(true)` echoes from `applyPresetPlanOnMain`)
+            // via FIFO causal fence while `applyingPreset == true`, BEFORE checking external edits and clearing `dirty`!
+            await store.drainSessionEvents(for: session)
             // NEVER unconditionally erase `dirty`: if any external hardware edit arrived during Save, preserve `dirty = true`
             // and pause the restore so this slot stays in `pendingSlots` for Resume!
             if store.restore.flags.isExternalDirtyEdit || store.live.edits.sequence != seqBeforeSave {

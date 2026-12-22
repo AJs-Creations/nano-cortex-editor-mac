@@ -380,6 +380,7 @@ final class PedalStore {
 
     func disconnect() async {
         endAuditionsOnDisconnect()
+        flushEventFences()
         endAgentDialogs(.failed(AgentBridge.bundledContract?.errors.notConnected ?? "The pedal disconnected."), pedalGone: true)
         flushSavedValues(); savedValues = nil   // demo mode's stay in memory for that session only
         enableReads.values.forEach { $0.cancel() }; enableReads = [:]
@@ -575,7 +576,34 @@ final class PedalStore {
         case .tuner(let r): tunerReading = r
         case .tunerMode(let on): tunerOn = on
         case .log(let line): append(line)
-        case .disconnected: append("Session ended")
+        case .fence(let fid): eventFenceWaiters.removeValue(forKey: fid)?.resume()
+        case .disconnected:
+            flushEventFences()
+            append("Session ended")
+        }
+    }
+
+    @ObservationIgnored private var nextEventFenceId: UInt64 = 0
+    @ObservationIgnored private var eventFenceWaiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
+
+    private func flushEventFences() {
+        let ws = Array(eventFenceWaiters.values)
+        eventFenceWaiters.removeAll()
+        ws.forEach { $0.resume() }
+    }
+
+    /// Drains all `Session.events` already yielded by `targetSession` strictly before this call (FIFO causal fence).
+    func drainSessionEvents(for targetSession: Session, timeout: Duration = .milliseconds(500)) async {
+        guard connected, session === targetSession else { return }
+        nextEventFenceId &+= 1
+        let fid = nextEventFenceId
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            eventFenceWaiters[fid] = c
+            Task { await targetSession.emitEventFence(fid) }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: timeout)
+                self?.eventFenceWaiters.removeValue(forKey: fid)?.resume()
+            }
         }
     }
 

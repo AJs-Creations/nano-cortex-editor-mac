@@ -25,6 +25,8 @@ public enum SessionEvent: Sendable {
     /// Something changed on the pedal itself: a knob, a bypass, the expression pedal (LiveReports.swift).
     case live(LiveReport)
     case log(String)
+    /// FIFO causal barrier yielded via `emitEventFence(_:)` so callers can drain all earlier stream events.
+    case fence(UInt64)
     case disconnected
 }
 
@@ -284,6 +286,11 @@ public actor Session {
             await self.lost()
         }
         return try await readAll()
+    }
+
+    /// Yields a FIFO causal fence into `events` so consumers can drain all earlier buffered events deterministically.
+    public func emitEventFence(_ id: UInt64) {
+        emit.yield(.fence(id))
     }
 
     /// Re-reads everything the initial sync reads: preset, capture and IR names plus the current state.
@@ -692,7 +699,9 @@ public actor Session {
                     }
                     if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
                     if let write, missing[write] ?? 0 > earlier {
-                        if error is CancellationError || !connected {
+                        if case TransportError.cancelledAfterSubmission = error {
+                            // Submitted to CoreBluetooth before cancellation: pedal may still answer!
+                        } else {
                             missing[write] = earlier > 0 ? earlier : nil
                         }
                     }
