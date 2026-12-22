@@ -44,10 +44,87 @@ public actor Session {
     /// (such as preset import) can never leak onto another preset even if its state dump arrives early.
     private var presetGeneration: UInt64 = 0
     public var currentPresetGeneration: UInt64 { presetGeneration }
+    /// Lock-protected synchronous cancellation handle for the currently in-flight gated write so
+    /// closing the write gate cancels `writeTask` (and `BluetoothTransport.PendingWrite`) SYNCHRONOUSLY
+    /// on the caller's thread with ZERO actor hop and ZERO race between `Task.init` and registration!
+    private final class ActiveGatedFlightBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextId: UInt64 = 0
+        private var activeId: UInt64 = 0
+        private var registered = false
+        private var readyWaiter: CheckedContinuation<Void, Never>?
+        private var token: UInt64?
+        private var task: Task<Void, Error>?
+
+        func prepareFlight() -> UInt64 {
+            lock.withLock {
+                nextId &+= 1
+                if nextId == 0 { nextId = 1 }
+                activeId = nextId
+                registered = false
+                readyWaiter = nil
+                token = nil
+                task = nil
+                return nextId
+            }
+        }
+
+        func awaitRegistered(flightId: UInt64, _ c: CheckedContinuation<Void, Never>) {
+            let resumeNow: Bool = lock.withLock {
+                if activeId != flightId || registered {
+                    return true
+                }
+                readyWaiter = c
+                return false
+            }
+            if resumeNow { c.resume() }
+        }
+
+        func register(flightId: UInt64, token: UInt64, task: Task<Void, Error>, gate: (@Sendable () -> Bool)?) {
+            let result: (shouldCancel: Bool, waiter: CheckedContinuation<Void, Never>?) = lock.withLock {
+                guard activeId == flightId else { return (false, nil) }
+                let closed = (gate != nil && gate!() == false)
+                if !closed {
+                    self.token = token
+                    self.task = task
+                }
+                registered = true
+                let w = readyWaiter
+                readyWaiter = nil
+                return (closed, w)
+            }
+            if result.shouldCancel {
+                task.cancel()
+            }
+            result.waiter?.resume()
+        }
+
+        func clear(flightId: UInt64) {
+            let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+                guard activeId == flightId else { return nil }
+                token = nil
+                task = nil
+                registered = true
+                let w = readyWaiter
+                readyWaiter = nil
+                return w
+            }
+            waiter?.resume()
+        }
+
+        func cancelSync(token: UInt64) {
+            let toCancel: Task<Void, Error>? = lock.withLock {
+                guard self.token == token else { return nil }
+                return self.task
+            }
+            toCancel?.cancel()
+        }
+    }
+    private let activeGatedFlight = ActiveGatedFlightBox()
     /// The write currently awaiting `transport.write(...)`, so a preset switch, timeout, scoped restore abort,
     /// or disconnect can cancel a held write at the last cancellable transport boundary before it hits the radio.
     /// (A BLE GATT packet already submitted to CoreBluetooth is tracked via `TransportError.cancelledAfterSubmission`.)
-    private var inFlightWrite: (task: Task<Void, Error>, isPresetScoped: Bool, isGated: Bool, request: UInt64?, gateToken: UInt64?)?
+    private var inFlightWrite: (task: Task<Void, Error>, isPresetScoped: Bool, isGated: Bool, isMonitoringWrite: Bool, request: UInt64?, gateToken: UInt64?)?
     /// What waits to go out, in order (for the tests).
     var waiting: [String] { queue.map(\.label) }
     private var pumping = false
@@ -430,12 +507,13 @@ public actor Session {
     /// A save (3) writes what plays now, so it too is only right for the preset it was asked for.
     private static func isForThisPreset(_ bytes: [UInt8]) -> Bool { isEdit(bytes) || Frame.type(of: bytes) == 3 }
 
-    /// Optional thread-safe write gate installed by muted restore so a cancel, dirty edit, footswitch
-    /// switch, or unsolicited Mute OFF synchronously blocks AND cancels mutating + automatic-Mute-OFF
-    /// BLE frames before `transport.write` delivers them.
+    /// Optional thread-safe write gate installed by muted restore / Stop so a cancel, dirty edit, footswitch
+    /// switch, timeout, or unsolicited Mute OFF synchronously blocks AND cancels mutating + Mute OFF (and
+    /// optionally all monitoring) BLE frames before `transport.write` delivers them.
     private var mutatingWriteGateToken: UInt64 = 0
     private var mutatingWriteGate: (@Sendable () -> Bool)?
-    /// Read-only queries, keepalive, preset-change ack, and non-auto-OFF monitoring writes bypass `mutatingWriteGate`.
+    private var mutatingWriteGateAllMonitoring = false
+    /// Read-only queries, keepalive, preset-change ack, and non-Mute-OFF monitoring writes bypass `mutatingWriteGate`.
     private static let nonMutatingTypes: Set<UInt32> = [1, 17, 30, 46, 60, 65, 67, 76, 91, 95, 137]
 
     private static func isMuteOffFrame(_ bytes: [UInt8]) -> Bool {
@@ -444,37 +522,49 @@ public actor Session {
         return ProtoFields.parse(body).int(13) == 0
     }
 
-    private static func isGatedWrite(_ bytes: [UInt8], expectedGeneration: UInt64?) -> Bool {
+    private static func isGatedWrite(_ bytes: [UInt8], expectedGeneration: UInt64?, gateAllMonitoring: Bool) -> Bool {
         guard let t = Frame.type(of: bytes) else { return false }
-        // Automatic restore Mute OFF (type 67 field 13 == 0 with expectedGeneration) IS gated too!
+        // Round-4 P0 (1): Any Mute OFF (type 67 field 13 == 0) is ALWAYS gated (covers both automatic
+        // restore/backup Mute OFF AND Restore Mute & Stop OFF even when expectedGeneration is nil!).
+        // When `gateAllMonitoring` is true (Restore Mute & Stop), ALL type-67 monitoring writes are gated.
         if t == MessageType.saveSettings.rawValue {
-            return expectedGeneration != nil && isMuteOffFrame(bytes)
+            return gateAllMonitoring || isMuteOffFrame(bytes)
         }
         return !nonMutatingTypes.contains(t)
     }
 
     @discardableResult
-    public func setMutatingWriteGate(_ gate: (@Sendable () -> Bool)?) -> UInt64 {
+    public func setMutatingWriteGate(_ gate: (@Sendable () -> Bool)?, gateAllMonitoring: Bool = false) -> UInt64 {
         mutatingWriteGateToken &+= 1
         if mutatingWriteGateToken == 0 { mutatingWriteGateToken = 1 }
         mutatingWriteGate = gate
+        mutatingWriteGateAllMonitoring = gateAllMonitoring
         return mutatingWriteGateToken
     }
 
     public func clearMutatingWriteGate(token: UInt64) {
         guard mutatingWriteGateToken == token else { return }
         mutatingWriteGate = nil
+        mutatingWriteGateAllMonitoring = false
+    }
+
+    /// Round-4 P0 (3): SYNCHRONOUS, actor-hop-free cancellation of any currently in-flight gated write
+    /// owned by `token`. Invokes `writeTask.cancel()` (and therefore `BluetoothTransport.PendingWrite.cancel()`)
+    /// synchronously on the caller's thread before returning!
+    public nonisolated func cancelGatedWriteSync(token: UInt64) {
+        activeGatedFlight.cancelSync(token: token)
     }
 
     /// Immediately cancels any in-flight held gated write AND drops queued gated writes owned by `token`
     /// before BLE delivery. Scoped strictly to `token` so it can never cancel a subsequent run's writes!
     public func cancelGatedWrites(token: UInt64) {
+        activeGatedFlight.cancelSync(token: token)
         if let flight = inFlightWrite, flight.isGated, flight.gateToken == token {
             flight.task.cancel()
         }
         var kept: [Job] = []
         for job in queue {
-            if Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration), job.gateToken == token {
+            if Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration, gateAllMonitoring: mutatingWriteGateAllMonitoring), job.gateToken == token {
                 if Self.isEdit(job.bytes) { unsentEdits += 1 }
                 emit.yield(.log("Cancelled queued gated write: " + job.label))
                 job.waiters.forEach { $0.resume(returning: false) }
@@ -487,7 +577,7 @@ public actor Session {
 
     private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil, expectedGeneration: UInt64? = nil) {
         if let (slot, on) = Self.effectSwitch(bytes), !on { dropFXRead(of: slot) }
-        let gated = Self.isGatedWrite(bytes, expectedGeneration: expectedGeneration)
+        let gated = Self.isGatedWrite(bytes, expectedGeneration: expectedGeneration, gateAllMonitoring: mutatingWriteGateAllMonitoring)
         let activeGateToken: UInt64? = (mutatingWriteGate != nil && gated) ? mutatingWriteGateToken : nil
         if let gate = mutatingWriteGate, gated, !gate() {
             if Self.isEdit(bytes) { unsentEdits += 1 }
@@ -521,7 +611,8 @@ public actor Session {
         while !queue.isEmpty {
             let job = queue.removeFirst()
             var ok = false
-            let gated = Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration)
+            let gated = Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration, gateAllMonitoring: mutatingWriteGateAllMonitoring)
+            let isMonitoringWrite = Frame.type(of: job.bytes) == MessageType.saveSettings.rawValue
             let effectiveGateToken: UInt64? = job.gateToken ?? ((mutatingWriteGate != nil && gated) ? mutatingWriteGateToken : nil)
             if let gate = mutatingWriteGate, gated, !gate() {
                 if Self.isEdit(job.bytes) { unsentEdits += 1 }
@@ -560,9 +651,31 @@ public actor Session {
                     let transport = self.transport
                     let payload = job.bytes
                     let cancelOnPresetChange = job.expectedGeneration != nil
-                    let writeTask = Task { try await transport.write(payload) }
-                    inFlightWrite = (writeTask, cancelOnPresetChange, gated, job.request, effectiveGateToken)
-                    defer { inFlightWrite = nil }
+                    let writeTask: Task<Void, Error>
+                    let flightId: UInt64?
+                    if gated, let tok = effectiveGateToken {
+                        let box = self.activeGatedFlight
+                        let gateSnapshot = mutatingWriteGate
+                        let fid = box.prepareFlight()
+                        flightId = fid
+                        writeTask = Task {
+                            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                                box.awaitRegistered(flightId: fid, c)
+                            }
+                            if let gateSnapshot, !gateSnapshot() { throw CancellationError() }
+                            try Task.checkCancellation()
+                            try await transport.write(payload)
+                        }
+                        box.register(flightId: fid, token: tok, task: writeTask, gate: gateSnapshot)
+                    } else {
+                        flightId = nil
+                        writeTask = Task { try await transport.write(payload) }
+                    }
+                    inFlightWrite = (writeTask, cancelOnPresetChange, gated, isMonitoringWrite, job.request, effectiveGateToken)
+                    defer {
+                        if let fid = flightId { activeGatedFlight.clear(flightId: fid) }
+                        inFlightWrite = nil
+                    }
                     try await writeTask.value
                     ok = true
                     if let r = job.request { markWriteCompleted(r) }
@@ -623,9 +736,10 @@ public actor Session {
     }
     private func timedOut(_ id: UInt64, type: UInt32, label: String) {
         if let i = queue.firstIndex(where: { $0.request == id }) { queue.remove(at: i).waiters.forEach { $0.resume(returning: false) } }
-        // Round-3 P0 (3): If a held gated or preset-scoped request (such as automatic Mute OFF) is STILL
-        // in-flight when its timeout fires, cancel the in-flight task immediately so it cannot land later!
-        if let flight = inFlightWrite, flight.request == id, (flight.isGated || flight.isPresetScoped) {
+        // Round-3 P0 (3) + Round-4 P0 (1): If a held gated, preset-scoped, or monitoring (type-67 Mute) request
+        // is STILL in-flight when its timeout fires, cancel the in-flight task immediately so it cannot land later!
+        if let flight = inFlightWrite, flight.request == id,
+           (flight.isGated || flight.isPresetScoped || flight.isMonitoringWrite) {
             flight.task.cancel()
         }
         let retry = waiters[type]?.first { $0.id == id }?.retry != nil
@@ -840,12 +954,12 @@ public actor Session {
         try await statesFromNow(timeout: timeout).last!
     }
 
-    public func selectPreset(index: Int) async throws -> StateDump {
+    public func selectPreset(index: Int, timeout: TimeInterval = 5) async throws -> StateDump {
         let wasUnread = presetUnread
         let prevLoaded = loadedIndex
         cancelFXParamReads()   // a read for the old preset must not land on the new one
         presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
-        do { _ = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30) }
+        do { _ = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30, timeout: timeout) }
         catch TransportError.notSent(let label) {
             // Round-3 P1 (5): Switch was proven never submitted — restore prior presetUnread & loadedIndex so edits/Save still work!
             presetUnread = wasUnread
@@ -853,7 +967,17 @@ public actor Session {
             throw TransportError.notSent(label)
         }
         catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
-        return try await requestState()
+        do {
+            return try await requestState(timeout: timeout)
+        } catch TransportError.notSent(let label) {
+            // Round-4 P0 (2): Type-29 already succeeded on the pedal! Never let a follow-up type-1 `notSent`
+            // (e.g., queued state-read timeout) mask the sent preset switch or look like an unsent switch!
+            loadedIndex = nil
+            throw TransportError.timeout(label)
+        } catch {
+            loadedIndex = nil
+            throw error
+        }
     }
     /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state: only that says whether
     /// the pedal took it. Throws when that could not be read either, or when it may be an answer from before.

@@ -1102,7 +1102,7 @@ final class RestoreTests: XCTestCase {
             // User turns hardware amp gain knob to 222 while type-50 delete is held!
             await rig.pedal.turnOnPedal(.amp(.gain), raw: 222)
             try await rig.until("store saw dirty edit during held delete") { rig.store.dirty }
-            try? await Task.sleep(for: .milliseconds(30))
+            // Round-4 P0 (3): ZERO grace sleep — synchronous gate close MUST have already cancelled the held write!
             rig.gate.open(50)
 
             let res = await task.value
@@ -1137,8 +1137,12 @@ final class RestoreTests: XCTestCase {
             try await rig.until("type 3 save held at gate") { rig.gate.arrived(3) >= 1 }
 
             // User turns hardware amp gain knob to 233 while type-3 Save is held!
+            // Note: `store.dirty` is already `true` from applying the preset before Save, so wait specifically for
+            // `flags.isExternalDirtyEdit` (set synchronously when the hardware BLE notification reaches PedalStore),
+            // then IMMEDIATELY release the gate with ZERO grace sleep!
             await rig.pedal.turnOnPedal(.amp(.gain), raw: 233)
-            try? await Task.sleep(for: .milliseconds(40))
+            try await rig.until("store latched external dirty edit during held save") { rig.store.restore.flags.isExternalDirtyEdit }
+            // Round-4 P0 (3): ZERO grace sleep — synchronous gate close MUST have already cancelled the held Save!
             rig.gate.open(3)
 
             let res = await task.value
@@ -1177,8 +1181,12 @@ final class RestoreTests: XCTestCase {
             rig.gate.forget()
             rig.gate.hold(67)
 
+            // Round-4 Tests (5): Prove automatic Mute OFF (type 67) actually reached the gate before timing out!
+            try await rig.until("automatic Mute OFF type 67 reached gate") { rig.gate.arrived(67) >= 1 }
+
             // Wait for `runMutedRestore` to time out and EXIT COMPLETELY while type-67 OFF is held!
             let res = await task.value
+            XCTAssertGreaterThanOrEqual(rig.gate.arrived(67), 1, "Automatic Mute OFF must have reached the gate")
             XCTAssertFalse(res.muteRestored, "Timed-out automatic Mute OFF must NOT report muteRestored = true!")
             XCTAssertFalse(rig.store.restore.running)
             let sentAtExit = await rig.sent()
@@ -1247,10 +1255,12 @@ final class RestoreTests: XCTestCase {
             }
 
             try await rig.until("Save type-3 reached gate") { rig.gate.arrived(3) >= 1 }
+            // Round-4 Tests (5): Baseline type-95 count AFTER Save reached the gate so pre-Save loads cannot satisfy it!
+            let preSave95 = rig.gate.arrived(95)
             rig.gate.hold(95)
             rig.gate.open(3)
 
-            try await rig.until("readback issued explicit type-95 cab refresh") { rig.gate.arrived(95) >= 1 }
+            try await rig.until("post-Save readback issued explicit type-95 cab refresh") { rig.gate.arrived(95) > preSave95 }
 
             // Inject bogus uncorrelated type-96 (wrong cab/mic!) while type-95 is held before transmission completes.
             // If reloadAndReadBackOnMain accepted uncorrelated replies, it would finish immediately with this bogus
@@ -1269,6 +1279,11 @@ final class RestoreTests: XCTestCase {
             rig.gate.open(95)
 
             let res = await task.value
+            XCTAssertGreaterThanOrEqual(
+                rig.gate.arrived(95),
+                preSave95 + 1,
+                "Post-Save readback must have issued its own type-95 cab refresh after Save!"
+            )
             XCTAssertEqual(res.phase, .done, "Per-preset read-back must ignore uncorrelated type-96 and verify via fresh correlated type-95 -> 96! Got: \(res)")
             let p1 = try XCTUnwrap(res.slotOutcomes.first { $0.number == 1 })
             XCTAssertTrue(
@@ -1286,4 +1301,259 @@ final class RestoreTests: XCTestCase {
             XCTAssertEqual(res.muteRestored, true)
         }
     }
+
+    // MARK: - 23. Astra Round-4 P0 (1): Held Stop Mute OFF Cancelled Past Both Timeouts & Never Lands After Exit
+
+    func testR4_P0_1_HeldStopMuteOffCancelledPastBothTimeoutsAndNeverLandsAfterExit() async throws {
+        try await StoreRig.with { rig in
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 0.30, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Stop Timeout Slot", gainRaw: 95),
+            ])
+            let runToken = RestoreJournalValidator.generateRunToken()
+            let j = RestoreJournal(
+                backupId: validated.backupId,
+                runToken: runToken,
+                backupSha256: validated.backupSha256,
+                status: .pausedDisconnected,
+                mode: .selected,
+                startedAt: "2026-12-22T00:00:00.000Z",
+                updatedAt: "2026-12-22T00:00:00.000Z",
+                originPreset: 2,
+                originPresetWasEmpty: false,
+                originPresetName: "Origin",
+                originalMuteOutput: false,
+                muteConfirmed: true,
+                muteWasForcedOn: true,
+                muteRestored: false,
+                switchedAny: true,
+                targetSlots: [1],
+                pendingSlots: [1]
+            )
+            _ = try rig.library.writeRestoreJournal(backupId: validated.backupId, runToken: runToken, journal: j, create: true)
+            await rig.pedal.mutate { $0.muteOutputs = true }
+            rig.store.refreshRestoreRecoveryBanner()
+            XCTAssertNotNil(rig.store.restore.activeJournal)
+
+            rig.gate.forget()
+            rig.gate.hold(67)
+            let stopTask = Task { await rig.store.restorePausedMuteAndStop() }
+
+            // Wait until BOTH Stop attempts (initial + retry) have reached the gate and timed out!
+            try await rig.until("Stop attempt 1 type-67 reached gate") { rig.gate.arrived(67) >= 1 }
+            let ok = await stopTask.value
+            XCTAssertFalse(ok, "Held Stop OFF past both timeouts must return false!")
+            XCTAssertFalse(rig.store.restore.restoringMute, "Ownership must be released after Stop exits!")
+            XCTAssertGreaterThanOrEqual(rig.gate.arrived(67), 2, "Both Stop Mute OFF attempts must have been attempted and timed out!")
+
+            let sentAtExit = await rig.sent()
+            rig.gate.open(67)
+            try? await Task.sleep(for: .milliseconds(80))
+
+            let deliveredAfterExit = await rig.types(since: sentAtExit)
+            XCTAssertFalse(
+                deliveredAfterExit.contains(67),
+                "Timed-out held Stop Mute OFF MUST be cancelled before ownership releases and NEVER land after exit! Got: \(deliveredAfterExit)"
+            )
+            let stillMuted = await rig.pedal.state.muteOutputs
+            XCTAssertTrue(stillMuted, "Pedal MUST remain safely muted ON after Stop timed out!")
+            XCTAssertNotNil(rig.store.restore.activeJournal, "Journal must remain active on disk after Stop failed!")
+        }
+    }
+
+    // MARK: - 24. Astra Round-4 P0 (2): Acked Switch Followed By Queued State-Read Timeout Keeps Locked & Marks switchedAny
+
+    func testR4_P0_2_AckedSwitchFollowedByQueuedStateReadTimeoutKeepsStateLockedAndMarksSwitchedAny() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 0.35, listTimeoutSeconds: 2)
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Switched Then Timeout", gainRaw: 105),
+            ])
+            XCTAssertEqual(rig.store.presetIndex, 1, "Starts on origin Preset 2 (index 1)")
+
+            rig.gate.forget()
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+            // Wait until Mute ON is confirmed, then hold type-1 (state request) BEFORE type-29 switch's follow-up type-1 runs!
+            try await rig.until("Mute ON confirmed on pedal") { await rig.pedal.state.muteOutputs == true }
+            rig.gate.hold(1)
+            defer { rig.gate.open(1) }
+
+            // Wait until type-29 switch actually switched FakePedal to Preset 1 (index 0) and follow-up type-1 hit the gate!
+            try await rig.until("FakePedal switched to Preset 1 via acked type-29") { await rig.pedal.state.presetIndex == 0 }
+            try await rig.until("follow-up type-1 state request held at gate") { rig.gate.arrived(1) >= 1 }
+
+            let res = await task.value
+            XCTAssertNotEqual(res.phase, .done, "Restore must NOT succeed when follow-up type-1 state read timed out!")
+            XCTAssertTrue(
+                res.switchedAny,
+                "Acked type-29 followed by queued type-1 timeout MUST report switchedAny = true (never masked as notSent)!"
+            )
+            XCTAssertTrue(
+                rig.store.loads.loading,
+                "Editor MUST stay locked (loads.loading == true) instead of unlocking stale Preset 2 after type-29 switched the pedal!"
+            )
+            XCTAssertFalse(
+                rig.store.mayEdit(),
+                "Edits must be blocked while state is locked/unconfirmed after a sent switch!"
+            )
+        }
+    }
+
+    // MARK: - 25. Astra Round-4 P0 (3): Synchronous Gate Close Cancels Held BluetoothTransport Write Before bleQueue Submits
+
+    func testR4_P0_3_SynchronousGateCloseCancelsHeldBluetoothTransportWriteWithZeroSleep() async throws {
+        let bleQueue = DispatchQueue(label: "test.r4.p0.3.sync-cancel")
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _ampWrites = 0
+            private var _metaWrites = 0
+            func incAmp() { lock.withLock { _ampWrites += 1 } }
+            func incMeta() { lock.withLock { _metaWrites += 1 } }
+            var ampWrites: Int { lock.withLock { _ampWrites } }
+            var metaWrites: Int { lock.withLock { _metaWrites } }
+        }
+        final class TransportBox: @unchecked Sendable { var transport: BluetoothTransport? }
+        let counter = Counter()
+        let box = TransportBox()
+        let transport = BluetoothTransport(testQueue: bleQueue) { data in
+            let t = Frame.type(of: Array(data))
+            if t == 1 {
+                counter.incMeta()
+                bleQueue.async { box.transport?.deliverTestWriteAck() }
+            } else if t == 26 {
+                counter.incAmp()
+                bleQueue.async { box.transport?.deliverTestWriteAck() }
+            }
+        }
+        box.transport = transport
+        let tx26Started = LockedFlag(false)
+        let session = Session(transport: transport, tap: { dir, bytes, _ in
+            if dir == .tx, Frame.type(of: bytes) == 26 { tx26Started.set(true) }
+        })
+        let connectTask = Task { _ = try? await session.connect() }
+        defer { connectTask.cancel() }
+
+        // Wait until `session.connected == true` and the initial type-1 write has been acked so pump() is idle.
+        let deadline1 = Date().addingTimeInterval(2)
+        while Date() < deadline1 {
+            let conn = await session.connected
+            if conn && counter.metaWrites >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let isConn = await session.connected
+        XCTAssertTrue(isConn, "Session must be connected before testing BluetoothTransport write cancellation")
+        try await Task.sleep(for: .milliseconds(15))
+
+        let gateOpen = LockedFlag(true)
+        let token = await session.setMutatingWriteGate { gateOpen.value }
+
+        // Block bleQueue so BluetoothTransport.write enqueues its submission block behind our barrier!
+        let bleRelease = DispatchSemaphore(value: 0)
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            bleQueue.async {
+                entered.resume()
+                bleRelease.wait()
+            }
+        }
+
+        // Start a gated mutating write (type 26 amp gain) and wait until Session.pump dispatches it to BluetoothTransport.
+        let writeFinished = LockedFlag(false)
+        let writeTask = Task {
+            let ok = await session.setAmp(.gain, 200)
+            writeFinished.set(true)
+            return ok
+        }
+        let deadline2 = Date().addingTimeInterval(2)
+        while !tx26Started.value && Date() < deadline2 {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertTrue(tx26Started.value, "Session.pump must have dispatched type-26 write into BluetoothTransport")
+        // Give BluetoothTransport.write a moment to enqueue its `queue.async` closure behind our blocked bleQueue barrier.
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertFalse(writeFinished.value, "Write must be actively suspended inside BluetoothTransport waiting on bleQueue")
+
+        // Close gate + call SYNCHRONOUS cancelGatedWriteSync, then IMMEDIATELY release bleQueue with ZERO sleep!
+        gateOpen.set(false)
+        session.cancelGatedWriteSync(token: token)
+        bleRelease.signal()
+
+        let ok = await writeTask.value
+        // Drain bleQueue to prove the queued block executed and saw cancellation!
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            bleQueue.async { c.resume() }
+        }
+        XCTAssertFalse(ok, "Synchronously cancelled gated write must return false!")
+        XCTAssertEqual(counter.ampWrites, 0, "BluetoothTransport MUST NOT submit type-26 cancelled synchronously right before bleQueue runs!")
+        await session.clearMutatingWriteGate(token: token)
+        await session.disconnect()
+    }
+
+    // MARK: - 26. Astra Round-4 P1 (4): Ambiguous Save Preserves Dirty When Hardware Edit Occurred
+
+    func testR4_P1_4_AmbiguousSaveNeverClearsDirtyWhenHardwareEditOccurred() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+
+            // Preset 3 (index 2) gets an ambiguous Save reply (`type 112` omitting field 3) EVEN THOUGH the pedal saved (`done: true`).
+            await rig.pedal.setOddAnswer(
+                to: 3,
+                ProtoWriter().int(1, 6).int(4, 1).build(),
+                type: 112,
+                done: true
+            )
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                3: makePresetJSON(name: "Ambiguous Dirty Save", gainRaw: 108),
+            ])
+
+            rig.gate.forget()
+            rig.gate.hold(3)
+            let task = Task {
+                await rig.store.runMutedRestore(
+                    validatedBackup: validated,
+                    options: RestoreOptions(mode: .selected, selectedSlots: [3], restoreSlots: false, restoreFootswitches: false)
+                )
+            }
+
+            try await rig.until("Save type-3 reached gate") { rig.gate.arrived(3) >= 1 }
+            // Hold type-1 so savePresetSlotOnMain pauses inside `catch TransportError.otherAnswer` (`readTheList()`)!
+            let preSave1 = rig.gate.arrived(1)
+            rig.gate.hold(1)
+            rig.gate.open(3)
+
+            try await rig.until("ambiguous save started fresh list check (type-1)") { rig.gate.arrived(1) > preSave1 }
+
+            // Hardware knob edit arrives during ambiguous save verification!
+            await rig.pedal.turnOnPedal(.amp(.gain), raw: 244)
+            try await rig.until("store latched external dirty edit") { rig.store.restore.flags.isExternalDirtyEdit }
+            // Even if the pedal's state dump reports clean (`dirty == false`), `isExternalDirtyEdit` + edit sequence
+            // MUST prevent `catch TransportError.otherAnswer` from clearing `store.dirty`!
+            await rig.pedal.mutate { $0.dirty = false }
+            rig.gate.open(1)
+
+            let res = await task.value
+            XCTAssertNotEqual(res.phase, .done, "Ambiguous save with concurrent hardware edit must NOT succeed!")
+            XCTAssertEqual(res.counts.verified, 0, "Slot 3 must NOT be verified when hardware edit occurred during ambiguous save!")
+            XCTAssertEqual(res.counts.verifiedWithWarnings, 0, "Slot 3 must NOT be verifiedWithWarnings when hardware edit occurred during ambiguous save!")
+            XCTAssertEqual(rig.store.restore.activeJournal?.pendingSlots, [3], "Slot 3 must remain pending after hardware-edit abort during ambiguous save!")
+            XCTAssertTrue(rig.store.dirty, "Ambiguous save MUST NOT clear store.dirty when an external hardware edit occurred!")
+        }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Bool
+    init(_ initial: Bool) { self._value = initial }
+    var value: Bool { lock.withLock { _value } }
+    func set(_ newValue: Bool) { lock.withLock { _value = newValue } }
 }
