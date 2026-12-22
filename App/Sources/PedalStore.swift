@@ -586,6 +586,8 @@ final class PedalStore {
 
     @ObservationIgnored private var nextEventFenceId: UInt64 = 0
     @ObservationIgnored private var eventFenceWaiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+    /// Test hook: drops incoming `.fence` delivery so tests can exercise a real `drainSessionEvents` timeout or in-flight disconnect.
+    @ObservationIgnored var testDropEventFence: Bool = false
 
     private func flushEventFences(ok: Bool) {
         let ws = Array(eventFenceWaiters.values)
@@ -600,9 +602,12 @@ final class PedalStore {
         guard connected, session === targetSession else { return false }
         nextEventFenceId &+= 1
         let fid = nextEventFenceId
+        let dropFence = testDropEventFence
         let arrived = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
             eventFenceWaiters[fid] = c
-            Task { await targetSession.emitEventFence(fid) }
+            if !dropFence {
+                Task { await targetSession.emitEventFence(fid) }
+            }
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: timeout)
                 self?.eventFenceWaiters.removeValue(forKey: fid)?.resume(returning: false)

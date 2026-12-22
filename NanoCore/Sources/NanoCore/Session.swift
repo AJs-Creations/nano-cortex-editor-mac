@@ -619,7 +619,7 @@ public actor Session {
         switch error as? TransportError {
         case .notSent, .presetChanged, .notConnected:
             return true
-        case .cancelledAfterSubmission, .timeout, .refused, .otherAnswer, .none:
+        case .cancelledAfterSubmission, .disconnectedAfterSubmission, .timeout, .refused, .otherAnswer, .none:
             return false
         }
     }

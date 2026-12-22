@@ -1651,6 +1651,83 @@ final class RestoreTests: XCTestCase {
             XCTFail("Expected TransportError.otherAnswer, got \(error)")
         }
         await session.disconnect()
+
+        // Part B: Submitted-write disconnect on BluetoothTransport throws `disconnectedAfterSubmission` (NOT `notConnected`),
+        // and `Session.pump()` preserves `missing[write]` on `disconnectedAfterSubmission`!
+        let bleQueueB = DispatchQueue(label: "test.delta.1b.disconnect-after-submit")
+        let counterB = Counter()
+        let boxB = TransportBox()
+        let transportB = BluetoothTransport(testQueue: bleQueueB) { data in
+            let t = Frame.type(of: Array(data))
+            if t == 1 {
+                counterB.incMeta()
+                bleQueueB.async { boxB.transport?.deliverTestWriteAck() }
+            } else if t == 3 {
+                counterB.incSave()
+            }
+        }
+        boxB.transport = transportB
+        // Directly verify BluetoothTransport.disconnect() fails submitted write with `disconnectedAfterSubmission`!
+        let directWrite = Task { try await transportB.write(Writes.save(index: 41, name: "Disc Save")) }
+        let deadlineB1 = Date().addingTimeInterval(2)
+        while counterB.saves < 1 && Date() < deadlineB1 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(counterB.saves, 1)
+        await transportB.disconnect()
+        do {
+            try await directWrite.value
+            XCTFail("Submitted write interrupted by disconnect must throw TransportError.disconnectedAfterSubmission")
+        } catch TransportError.disconnectedAfterSubmission {
+            // Expected!
+        } catch {
+            XCTFail("Expected TransportError.disconnectedAfterSubmission (NOT notConnected!), got \(error)")
+        }
+
+        // Verify Session preserves `missing[write]` when a submitted save fails with `disconnectedAfterSubmission`!
+        let bleQueueC = DispatchQueue(label: "test.delta.1c.missing-preserve")
+        let counterC = Counter()
+        let boxC = TransportBox()
+        let transportC = BluetoothTransport(testQueue: bleQueueC) { data in
+            let t = Frame.type(of: Array(data))
+            if t == 1 {
+                counterC.incMeta()
+                bleQueueC.async { boxC.transport?.deliverTestWriteAck() }
+            } else if t == 3 {
+                counterC.incSave()
+            }
+        }
+        boxC.transport = transportC
+        let sessionC = Session(transport: transportC)
+        let connectTaskC = Task { _ = try? await sessionC.connect() }
+        defer { connectTaskC.cancel() }
+        let deadlineC1 = Date().addingTimeInterval(2)
+        while Date() < deadlineC1 {
+            if await sessionC.connected, counterC.meta >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let saveC1 = Task { try await sessionC.save(index: 42, name: "Try C1") }
+        let deadlineC2 = Date().addingTimeInterval(2)
+        while counterC.saves < 1 && Date() < deadlineC2 { try await Task.sleep(for: .milliseconds(5)) }
+        transportC.deliverTestWriteAck(error: TransportError.disconnectedAfterSubmission)
+        do { _ = try await saveC1.value; XCTFail("Expected Save C1 to fail") } catch {}
+
+        let saveC2 = Task { try await sessionC.save(index: 42, name: "Try C2") }
+        let deadlineC3 = Date().addingTimeInterval(2)
+        while counterC.saves < 2 && Date() < deadlineC3 { try await Task.sleep(for: .milliseconds(5)) }
+        transportC.deliverTestWriteAck(error: nil)
+        try await Task.sleep(for: .milliseconds(20))
+        let singleReplyC = ProtoWriter().int(1, 6).int(3, 42).int(4, 1).build()
+        for chunk in Frame.chunks(body: singleReplyC, type: 4, pad: false) {
+            transportC.deliverTestNotification(chunk)
+        }
+        do {
+            let confirmed = try await saveC2.value
+            XCTFail("Single late reply after disconnectedAfterSubmission MUST NOT confirm retry! Got confirmed=\(confirmed)")
+        } catch TransportError.otherAnswer {
+            // Expected: `missing[write]` stayed incremented!
+        } catch {
+            XCTFail("Expected TransportError.otherAnswer, got \(error)")
+        }
+        await sessionC.disconnect()
     }
 
     // MARK: - 28. Astra Delta Fix 2: Standalone `type-115(true)` During Held Save Cancels Save, Advances Sequence & Preserves Dirty
@@ -1695,62 +1772,102 @@ final class RestoreTests: XCTestCase {
         }
     }
 
-    // MARK: - 29. Astra Delta Fix 3: `drainSessionEvents(for:)` Explicitly Fails Closed on Disconnect or Timeout
+    // MARK: - 29. Astra Delta Fix 3 + Delta-2 P1 (2): Real Fence Timeout, In-Flight Disconnect, & Pre-Save Dirty Preservation
 
     func testDelta_3_DrainSessionEventsReturnsFalseOnDisconnectOrTimeout() async throws {
+        // Part A: Live fence succeeds, real timeout fails closed, and in-flight disconnect wakes immediately & returns false!
         try await StoreRig.with { rig in
             let session = try XCTUnwrap(rig.store.session)
             let okLive = await rig.store.drainSessionEvents(for: session, timeout: .milliseconds(500))
             XCTAssertTrue(okLive, "Live connected session event fence must succeed!")
 
-            // Mismatched/stale session must fail closed (false) immediately!
-            let staleSession = Session(transport: rig.pedal)
-            let okStale = await rig.store.drainSessionEvents(for: staleSession, timeout: .milliseconds(50))
-            XCTAssertFalse(okStale, "Event fence on mismatched/stale session must return false!")
+            // Real timeout while connected: drop `.fence` emission so the timer actually fires!
+            rig.store.testDropEventFence = true
+            defer { rig.store.testDropEventFence = false }
+            let okTimeout = await rig.store.drainSessionEvents(for: session, timeout: .milliseconds(60))
+            XCTAssertFalse(okTimeout, "Timed-out event fence on a connected session MUST explicitly return false!")
 
-            // Disconnected session must fail closed (false)!
+            // In-flight disconnect while waiting on a long (5s) fence: must wake immediately and return false!
+            let start = Date()
+            let fenceTask = Task { await rig.store.drainSessionEvents(for: session, timeout: .seconds(5)) }
+            try await Task.sleep(for: .milliseconds(25))
             await rig.store.disconnect()
-            let okDisc = await rig.store.drainSessionEvents(for: session, timeout: .milliseconds(50))
-            XCTAssertFalse(okDisc, "Event fence after disconnect must return false!")
+            let okInFlightDisc = await fenceTask.value
+            let elapsed = Date().timeIntervalSince(start)
+            XCTAssertFalse(okInFlightDisc, "In-flight disconnect during event fence MUST return false!")
+            XCTAssertLessThan(elapsed, 2.0, "In-flight disconnect must wake event fence immediately instead of waiting 5s!")
+        }
+
+        // Part B: Pre-Save fence timeout during `runMutedRestore` aborts BEFORE Save AND marks/preserves `store.dirty = true`
+        // even when `quietDirty` prevented any `type-115(true)` from arriving yet!
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+            // Suppress pedal type-115 notifications so `store.dirty` starts false and ONLY `applyPresetPlanOnMain`'s
+            // explicit dirty preservation on pre-Save fence failure can set `store.dirty = true`!
+            var hooks = FakePedal.Hooks()
+            hooks.quietDirty = true
+            await rig.pedal.setHooks(hooks)
+            rig.store.testDropEventFence = true
+            rig.store.restore.testEventFenceTimeout = .milliseconds(60)
+            defer {
+                rig.store.testDropEventFence = false
+                rig.store.restore.testEventFenceTimeout = nil
+            }
+
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
+                1: makePresetJSON(name: "Fence Timeout Slot", gainRaw: 97),
+            ])
+            let sentBefore = await rig.sent()
+            let res = await rig.store.runMutedRestore(
+                validatedBackup: validated,
+                options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+            )
+            let delivered = await rig.types(since: sentBefore)
+            XCTAssertFalse(delivered.contains(3), "Save (type 3) MUST NOT be sent when pre-Save event fence times out!")
+            XCTAssertNotEqual(res.phase, .done)
+            XCTAssertEqual(res.pauseState, "event_fence_timeout")
+            XCTAssertTrue(rig.store.dirty, "Pre-Save event fence failure MUST preserve/mark store.dirty = true!")
         }
     }
 
-    // MARK: - 30. Astra Delta Fix 4: `applyingPreset` Cleared Immediately After Apply & On Skipped Save / Early Return
+    // MARK: - 30. Astra Delta Fix 4 + Delta-2 P2 (4): `applyingPreset` Cleared Immediately On `applyPresetPlanOnMain` Exit
 
     func testDelta_4_ApplyingPresetClearedImmediatelyOnSkippedSaveWhileRestoreStillRunning() async throws {
-        // Part A: `applyingPreset` is ALREADY `false` while restore is still running immediately after `applyPresetPlanOnMain`
-        // (verified inside `testHookBeforeSave`, AND remains `false` if `savePresetSlotOnMain` returns early on disconnect).
+        // Part A: Observe `applyingPreset == false` immediately when `applyPresetPlanOnMain` exits,
+        // STRICTLY BEFORE `savePresetSlotOnMain` entry or `releaseRestoreOwnershipSync` could mask it!
         try await StoreRig.with { rig in
             await rig.pedal.rememberPresets()
             rig.store.restore.settleMs = 5
             rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
 
             let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
-                1: makePresetJSON(name: "Early Return Save", gainRaw: 98),
+                1: makePresetJSON(name: "Apply Exit Clean", gainRaw: 98),
             ])
-            var hookRan = false
-            var runningAtHook = false
-            var applyingAtHook = true
-            rig.store.restore.testHookBeforeSave = {
-                hookRan = true
-                runningAtHook = rig.store.restore.running
-                applyingAtHook = rig.store.restore.applyingPreset
-                await rig.store.disconnect()
+            var exitObserved = false
+            var runningAtApplyExit = false
+            var applyingAtApplyExit = true
+            rig.store.restore.testOnApplyPlanExit = { applying in
+                exitObserved = true
+                runningAtApplyExit = rig.store.restore.running
+                applyingAtApplyExit = applying
             }
-            defer { rig.store.restore.testHookBeforeSave = nil }
+            defer { rig.store.restore.testOnApplyPlanExit = nil }
 
             let res = await rig.store.runMutedRestore(
                 validatedBackup: validated,
                 options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
             )
-            XCTAssertTrue(hookRan, "testHookBeforeSave must have run right after applyPresetPlanOnMain")
-            XCTAssertTrue(runningAtHook, "Restore must still be running right after applyPresetPlanOnMain!")
-            XCTAssertFalse(applyingAtHook, "`applyingPreset` MUST be cleared immediately when applyPresetPlanOnMain exits!")
-            XCTAssertNotEqual(res.phase, .done)
+            XCTAssertTrue(exitObserved, "testOnApplyPlanExit must observe applyPresetPlanOnMain exit before Save entry!")
+            XCTAssertTrue(runningAtApplyExit, "Restore must still be running immediately on applyPresetPlanOnMain exit!")
+            XCTAssertFalse(applyingAtApplyExit, "`applyingPreset` MUST already be false on applyPresetPlanOnMain exit BEFORE Save entry!")
+            XCTAssertEqual(res.phase, .done)
             XCTAssertFalse(rig.store.restore.applyingPreset)
         }
 
-        // Part B: When an apply step fails and Save (type 3) is skipped, `applyingPreset` is cleared immediately (not left true).
+        // Part B: When an apply step fails and Save (type 3) is skipped, `applyingPreset` is ALREADY `false`
+        // immediately on `applyPresetPlanOnMain` exit while `restore.running == true` (BEFORE ownership release!).
         try await StoreRig.with { rig in
             await rig.pedal.rememberPresets()
             rig.store.restore.settleMs = 5
@@ -1759,6 +1876,16 @@ final class RestoreTests: XCTestCase {
             let validated = try makeBackupOnDisk(rig: rig, usedPresets: [
                 1: makePresetJSON(name: "Skipped Save Slot", gainRaw: 98),
             ])
+            var exitObserved = false
+            var runningAtApplyExit = false
+            var applyingAtApplyExit = true
+            rig.store.restore.testOnApplyPlanExit = { applying in
+                exitObserved = true
+                runningAtApplyExit = rig.store.restore.running
+                applyingAtApplyExit = applying
+            }
+            defer { rig.store.restore.testOnApplyPlanExit = nil }
+
             rig.gate.forget()
             rig.gate.fail(26, 1)
             let sentBefore = await rig.sent()
@@ -1767,6 +1894,9 @@ final class RestoreTests: XCTestCase {
                 options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
             )
             let delivered = await rig.types(since: sentBefore)
+            XCTAssertTrue(exitObserved, "testOnApplyPlanExit must fire on skipped-Save apply exit!")
+            XCTAssertTrue(runningAtApplyExit, "Restore must still be running when applyPresetPlanOnMain exits on skipped Save!")
+            XCTAssertFalse(applyingAtApplyExit, "`applyingPreset` MUST already be false on skipped-Save exit BEFORE ownership release!")
             XCTAssertFalse(delivered.contains(3), "Save (type 3) must be skipped when apply failed on slot 1!")
             XCTAssertEqual(res.counts.failed, 1)
             XCTAssertFalse(rig.store.restore.applyingPreset)

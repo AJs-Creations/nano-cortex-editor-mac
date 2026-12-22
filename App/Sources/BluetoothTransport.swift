@@ -250,8 +250,10 @@ final class BluetoothTransport: NSObject, NanoTransport, @unchecked Sendable {
             if let p = self.peripheral { self.central?.cancelPeripheralConnection(p) }
             self.setPhase(.off)
             self.failReady(LinkError.cancelled)   // a connect() still waiting (Cancel, Stop waiting) ends here
+            // Delta-2 P1 (1): Every waiter in `writeWaiters` was already submitted via `writeValue`, so a disconnect
+            // is post-submission (possibly sent) — never report pre-submission `notConnected`!
             let w = self.writeWaiters; self.writeWaiters = []
-            w.forEach { $0.finish(.failure(TransportError.notConnected)) }
+            w.forEach { $0.finish(.failure(TransportError.disconnectedAfterSubmission)) }
             self.hub.finishAll()
         }
     }
@@ -440,8 +442,9 @@ extension BluetoothTransport: CBCentralManagerDelegate {
     private func linkEnded(_ p: CBPeripheral, byBluetoothOff: Bool) {
         writeChar = nil; notifyChar = nil
         setupToken += 1
+        // Delta-2 P1 (1): Waiters in `writeWaiters` were already submitted before link loss — use `disconnectedAfterSubmission`!
         let w = writeWaiters; writeWaiters = []
-        w.forEach { $0.finish(.failure(TransportError.notConnected)) }
+        w.forEach { $0.finish(.failure(TransportError.disconnectedAfterSubmission)) }
         let lost = byBluetoothOff ? life.bluetoothOff(wantConnection: wantConnection) : life.ended(wantConnection: wantConnection)
         if lost { onLinkLost?() }   // a dropped setup had no session to end
         setPhase(wantConnection ? .reconnecting(p.name ?? "pedal") : .off)

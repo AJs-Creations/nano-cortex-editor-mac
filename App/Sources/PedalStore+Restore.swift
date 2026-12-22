@@ -208,6 +208,10 @@ final class RestoreState {
     @ObservationIgnored var testHookMismatchAlways: (slot: Int, ampGainDelta: Int)? = nil
     /// Test hook: run right before `savePresetSlot` to test generation-pinning invariants.
     @ObservationIgnored var testHookBeforeSave: (@MainActor () async -> Void)? = nil
+    /// Test hook: observes `applyingPreset` immediately upon `applyPresetPlanOnMain` exit (before Save or teardown).
+    @ObservationIgnored var testOnApplyPlanExit: (@MainActor (Bool) -> Void)? = nil
+    /// Test hook: overrides the pre-Save event-fence timeout for deterministic timeout testing.
+    @ObservationIgnored var testEventFenceTimeout: Duration? = nil
 }
 
 extension PedalStore {
@@ -1522,13 +1526,17 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         applyExpression: Bool,
         expectedGeneration: UInt64?
     ) async -> RestoreApplyResult {
-        await applyPresetPlanOnMain(
+        let res = await applyPresetPlanOnMain(
             slotNum: slotNum,
             plan: plan,
             applyCabMic: applyCabMic,
             applyExpression: applyExpression,
             expectedGeneration: expectedGeneration
         )
+        await MainActor.run {
+            store?.restore.testOnApplyPlanExit?(store?.restore.applyingPreset ?? false)
+        }
+        return res
     }
 
     @MainActor
@@ -1807,22 +1815,33 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         do {
             let preSaveSettings = try await session.readFreshDeviceSettings(timeout: 2.0)
             guard store.connected, store.session === session else {
+                store.dirty = true
                 return RestoreApplyResult(ok: false, aborted: "disconnected", failedSteps: failedSteps, error: "Pedal disconnected before Save of Preset \(slotNum).")
             }
             guard preSaveSettings.muteOutputsRaw == 1 else {
+                store.dirty = true
                 store.restore.flags.setMuteConfirmedOn(false)
                 return RestoreApplyResult(ok: false, aborted: "mute-lost", failedSteps: failedSteps, error: "Mute Guitar Output left confirmed ON before Save of Preset \(slotNum).")
             }
         } catch {
+            store.dirty = true
             let code = (store.connected && store.session === session) ? "mute-lost" : "disconnected"
             return RestoreApplyResult(ok: false, aborted: code, failedSteps: failedSteps, error: "Could not flush pre-Save state/Mute confirmation for Preset \(slotNum): \(error)")
         }
-        guard await store.drainSessionEvents(for: session) else {
+        let fenceTimeout = store.restore.testEventFenceTimeout ?? .milliseconds(500)
+        guard await store.drainSessionEvents(for: session, timeout: fenceTimeout) else {
+            // Delta-2 P1 (2): Preserve/mark dirty when pre-Save fence fails (timeout or disconnect) because
+            // preset edits were applied and dirty reports may still be queued!
+            store.dirty = true
             let code = (store.connected && store.session === session) ? "event-fence-timeout" : "disconnected"
             return RestoreApplyResult(ok: false, aborted: code, failedSteps: failedSteps, error: "Event stream did not drain cleanly before Save of Preset \(slotNum); aborted before Save.")
         }
-        if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped before save (\(r)).") }
+        if let r = await abortReason() {
+            store.dirty = true
+            return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped before save (\(r)).")
+        }
         if store.restore.flags.isExternalDirtyEdit {
+            store.dirty = true
             return RestoreApplyResult(ok: false, aborted: "dirty", failedSteps: failedSteps, error: "Hardware edit arrived during apply of Preset \(slotNum).")
         }
 
