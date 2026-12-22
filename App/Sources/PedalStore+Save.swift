@@ -34,6 +34,7 @@ extension PedalStore {
         guard reorder.knowledge.allowsCurrentPresetActions else { return no(reorder.knowledge.changing ? Self.positionsChanging : PresetKnowledge.message) }
         if saving { return no(Self.saveRunning) }
         if backup.running { return no("A pedal backup is in progress. Try again when it is done.") }
+        if restore.running { return no("A pedal restore is in progress. Try again when it is done.") }
         saving = true; defer { saving = false }
         let seen = listSeen
         await changeEnds()

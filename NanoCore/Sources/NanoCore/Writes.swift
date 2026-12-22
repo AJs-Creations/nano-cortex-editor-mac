@@ -159,6 +159,10 @@ public struct CabSettings: Equatable, Sendable {
     public var levelDb: Double
     public var highPassHz: Double
     public var lowPassHz: Double
+    /// Exact wire normalized 0–1 floats from type-96 field 8 (populated by `parse`, nil when constructed from dB/Hz).
+    public var levelNorm: Float?
+    public var highPassNorm: Float?
+    public var lowPassNorm: Float?
 
     public init(
         libraryIndex: Int? = nil,
@@ -170,12 +174,16 @@ public struct CabSettings: Equatable, Sendable {
         mics: [String] = [],
         levelDb: Double = 0,
         highPassHz: Double = 20,
-        lowPassHz: Double = 20000
+        lowPassHz: Double = 20000,
+        levelNorm: Float? = nil,
+        highPassNorm: Float? = nil,
+        lowPassNorm: Float? = nil
     ) {
         self.libraryIndex = libraryIndex; self.name = name; self.mic = mic
         self.position = position; self.positionFromRecord = positionFromRecord
         self.fullName = fullName; self.mics = mics
         self.levelDb = levelDb; self.highPassHz = highPassHz; self.lowPassHz = lowPassHz
+        self.levelNorm = levelNorm; self.highPassNorm = highPassNorm; self.lowPassNorm = lowPassNorm
     }
 
     public static func parse(body: [UInt8]) -> CabSettings {
@@ -189,11 +197,15 @@ public struct CabSettings: Equatable, Sendable {
         // Protobuf elides default values: no field 1 means library index 0, no field 3 means position 1 (verified, PROTOCOL-NOTES §8).
         let libraryIndex: Int? = rec.map { Int($0.int(1) ?? 0) }
         let recPosition: Int? = rec.map { Int($0.int(3) ?? 0) + 1 }
-        let levelNorm = Double(p?.first(1)?.float32 ?? 0)
-        let hpfNorm = Double(p?.first(2)?.float32 ?? 0)
-        let lpfNorm = Double(p?.first(3)?.float32 ?? 0)
+        let levelNormF = p?.first(1)?.float32 ?? 0
+        let hpfNormF = p?.first(2)?.float32 ?? 0
+        let lpfNormF = p?.first(3)?.float32 ?? 0
+        let levelNorm = Double(levelNormF)
+        let hpfNorm = Double(hpfNormF)
+        let lpfNorm = Double(lpfNormF)
         var out = CabSettings(libraryIndex: libraryIndex, name: rec?.string(2) ?? "", mic: micFromName ?? rec?.string(4),
-                              position: posFromName ?? recPosition, positionFromRecord: recPosition, levelDb: 0, highPassHz: 20, lowPassHz: 20000)
+                              position: posFromName ?? recPosition, positionFromRecord: recPosition, levelDb: 0, highPassHz: 20, lowPassHz: 20000,
+                              levelNorm: levelNormF, highPassNorm: hpfNormF, lowPassNorm: lpfNormF)
         out.fullName = full
         out.mics = f[7].compactMap { $0.string }   // plain strings, one per mic
         out.levelDb = Cab.levelNormalizedToDb(levelNorm)

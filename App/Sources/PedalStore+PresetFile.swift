@@ -110,6 +110,7 @@ extension PedalStore {
         }
         if saving { return Self.saveRunning }
         if backup.running { return "A pedal backup is in progress. Wait for it to finish." }
+        if restore.running { return "A pedal restore is in progress. Wait for it to finish." }
         if importingPreset || librarySendPreparing { return "A preset import is already running. Wait for it to finish." }
         if uploading || scanning != nil || reorder.moving {
             return "Another pedal operation is in progress. Try again when it finishes."

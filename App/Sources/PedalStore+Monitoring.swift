@@ -72,6 +72,10 @@ extension PedalStore {
     /// its new value until it is; anything else takes what the pedal says.
     func applyMonitoringReport(_ s: DeviceSettings) {
         monitor.reportedOutputsRaw = s.muteOutputsRaw
+        // Clear live confirmed restore Mute ON immediately whenever an OFF or invalid (!= 1) report arrives!
+        if s.muteOutputsRaw != 1 {
+            restore.flags.clearMuteConfirmedOn()
+        }
         for m in Monitor.allCases {
             let reported = s.muted(m)
             monitor.confirmed[m] = reported
@@ -84,6 +88,15 @@ extension PedalStore {
 
     /// The Settings switches and the header button: flips at once, writes 67, reads 66 back after the 68.
     func setMute(_ which: Monitor, _ on: Bool) {
+        if restore.running, which == .outputs {
+            // Block Settings unmute during restore (zero Mute OFF writes!) AND abort restore immediately if unmute attempted!
+            if !on {
+                abortRestoreForUnmuteAttempt()
+            } else {
+                toast("Wait for the pedal restore to finish before changing Mute Guitar Output.")
+            }
+            return
+        }
         if backup.running, which == .outputs {
             toast("Wait for the pedal backup to finish before changing Mute Guitar Output.")
             return
@@ -105,6 +118,12 @@ extension PedalStore {
             defer { monitor.writing = false }
             while !monitor.queue.isEmpty, let session, connected {
                 let (which, on) = monitor.queue.removeFirst()
+                if restore.running, which == .outputs {
+                    monitor.pending.remove(.outputs)
+                    monitor.set(.outputs, monitor.confirmed[.outputs])
+                    if !on { abortRestoreForUnmuteAttempt() }
+                    continue
+                }
                 if backup.running, which == .outputs {
                     monitor.pending.remove(.outputs)
                     monitor.set(.outputs, monitor.confirmed[.outputs])
@@ -205,11 +224,12 @@ struct MonitoringSection: View {
     @Environment(PedalStore.self) private var store
     var body: some View {
         let ready = store.connected && store.monitor.ready
-        let outputsReady = ready && !store.backup.running
+        let outputsLocked = store.backup.running || store.restore.running
+        let outputsReady = ready && !outputsLocked
         VStack(alignment: .leading, spacing: 10) {
             SectionLabel(text: "Monitoring")
             row(.input, title: "Mute Guitar Input", note: "Mutes the Guitar Input. USB input remains available.", ready: ready)
-            row(.outputs, title: "Mute Guitar Output", note: store.backup.running ? "Locked while a muted pedal backup is running." : "Mutes processed audio to Outputs 1L/2R. USB playback remains available.", ready: outputsReady)
+            row(.outputs, title: "Mute Guitar Output", note: store.restore.running ? "Locked while a muted pedal restore is running." : store.backup.running ? "Locked while a muted pedal backup is running." : "Mutes processed audio to Outputs 1L/2R. USB playback remains available.", ready: outputsReady)
             if let e = store.monitor.error {
                 Text(e).font(Theme.font(12)).foregroundStyle(Theme.warn).accessibilityIdentifier("monitor-error")
             } else if !store.monitor.pending.isEmpty {

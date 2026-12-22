@@ -234,6 +234,7 @@ extension PedalStore {
             metronome?.pedalTabChanged()   // a 2.3+ pedal adds the metronome window's Pedal tab
             await readMonitoring()   // the header's Mute needs the pedal's settings
             refreshBackupRecoveryBanner()
+            refreshRestoreRecoveryBanner()
         } catch {
             append("Sync failed: \(error)")
             guard rawSession === s else { return }

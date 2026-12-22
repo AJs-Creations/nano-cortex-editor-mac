@@ -62,6 +62,7 @@ final class PedalStore {
     let monitor = MonitoringState()
     let reorder = ReorderState()
     let backup: BackupState
+    let restore = RestoreState()
     let localLibrary: LibraryController
     var libraryStore: LibraryStore { backup.libraryStore }
     var library: Library?
@@ -295,7 +296,7 @@ final class PedalStore {
         log.append(entry)
         recorder.note(line)
         if log.count > 500 { log.removeFirst(log.count - 500) }
-        if line.hasPrefix("TX "), !backup.running { lastAction = "Sent: " + line.dropFirst(3) }
+        if line.hasPrefix("TX "), !backup.running, !restore.running { lastAction = "Sent: " + line.dropFirst(3) }
         logWriter.append(entry)
     }
 
@@ -395,6 +396,7 @@ final class PedalStore {
         lastAction = ""
         firmwareNotice = nil; loggedUnknown = []
         refreshBackupRecoveryBanner()
+        refreshRestoreRecoveryBanner()
     }
 
     /// Settings → Connection: drop the remembered pedal (the next Connect scans) and end a real connection.
@@ -424,6 +426,7 @@ final class PedalStore {
         rawSession = nil
         resetLive()   // timers and what the pedal reported belong to the lost session
         refreshBackupRecoveryBanner()
+        refreshRestoreRecoveryBanner()
         append("Link lost; waiting for the pedal to advertise again…")
     }
 
@@ -552,7 +555,10 @@ final class PedalStore {
             restoreHeld(held)
             live.edits.seen(asked) { $0.hasPrefix("param:\(slot.rawValue):") }
             importFXCapture?(slot, floats)
-        case .cab(let c, let asked): applyCab(c, asked: asked)
+            restore.fxCapture?(slot, floats)
+        case .cab(let c, let asked):
+            restore.cabCapture?(c)
+            applyCab(c, asked: asked)
         case .tempo(let bpm):
             if tempo23 {   // the open's answer, or the pedal's own change
                 let news = tempoScreen.report(bpm: bpm, now: Date())
@@ -576,6 +582,7 @@ final class PedalStore {
     /// Switches presets; with unsaved edits it asks first (`pendingPreset` drives the prompt).
     func selectPreset(_ index: Int) {
         if backup.running { toast("Wait for the pedal backup to finish."); return }
+        if restore.running { toast("Wait for the pedal restore to finish."); return }
         if told(firstReadRefusal) { return }   // before the question: "unsaved" is the last connection's until then
         if positions != .known || presetsChanging { afterTheChange { self.selectPreset(index) }; return }
         guard index != presetIndex || reorder.knowledge.unknown else { return }
@@ -707,6 +714,7 @@ final class PedalStore {
     /// Returns why it wasn't saved, or nil. The editor stays when anything was changed after the save went out.
     func saveAs(index: Int, name: String) async -> String? {
         if backup.running { return "A pedal backup is in progress. Wait for it to finish." }
+        if restore.running { return "A pedal restore is in progress. Wait for it to finish." }
         if let why = firstReadRefusal { return why }
         let sound = (saveAsOpen ? saveAsSound : nil) ?? currentSound
         if !reorder.knowledge.allowsCurrentPresetActions { return PresetKnowledge.message }
@@ -744,6 +752,7 @@ final class PedalStore {
     /// Empties a preset slot on the pedal (type 50, PROTOCOL-NOTES §9). Confirmed by the user in a sheet first.
     func deletePreset(index: Int) async -> String? {
         if backup.running { return "A pedal backup is in progress. Wait for it to finish." }
+        if restore.running { return "A pedal restore is in progress. Wait for it to finish." }
         let seen = listSeen
         if let why = await beginByTheList("Delete") { return why }
         guard let session else { return "Not connected" }
@@ -779,6 +788,7 @@ final class PedalStore {
 
     func rename(_ name: String) async -> String? {
         if backup.running { return "A pedal backup is in progress. Wait for it to finish." }
+        if restore.running { return "A pedal restore is in progress. Wait for it to finish." }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         if trimmed.count < 4 { return "Preset name must have at least 4 characters." }
         if trimmed.utf8.count > 64 { return "Preset name is too long." }
@@ -800,6 +810,7 @@ final class PedalStore {
     /// Re-reads everything from the pedal (names and the current state), like the initial sync. Read-only.
     func refresh() {
         if backup.running { toast("Wait for the pedal backup to finish."); return }
+        if restore.running { toast("Wait for the pedal restore to finish."); return }
         if case .failed = firstRead { readFirstAgain(); return }
         guard session != nil else { return }   // it is being read for the first time
         toast("Reading presets and captures from the pedal")
@@ -1383,6 +1394,7 @@ final class PedalStore {
     @discardableResult
     func scanSlotUsage() async -> Bool {
         if backup.running { toast("Wait for the pedal backup to finish."); return false }
+        if restore.running { toast("Wait for the pedal restore to finish."); return false }
         guard !told(firstReadRefusal), let session, state != nil, scanning == nil else { return false }
         let list = firstRead.number
         guard !told(positionsRefusal(since: listSeen)), await stopAnyAudition("the scan"), !told(firstReadRefusal(since: list)), !told(positionsRefusal(since: listSeen)), let st = state else { return false }

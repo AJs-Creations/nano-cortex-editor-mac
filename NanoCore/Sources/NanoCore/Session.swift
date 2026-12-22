@@ -73,7 +73,12 @@ public actor Session {
     /// never one still in the queue. `c` nil: a question of the session's own, its answer goes to the event stream.
     /// `lists`: asked for the lists too. Their answer has the same type as one with only the state, but each goes to its own question.
     private struct Waiter {
-        let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var lists = false; var sent = false
+        let id: UInt64
+        let c: CheckedContinuation<[UInt8], Error>?
+        var typedC: CheckedContinuation<(UInt32, [UInt8]), Error>? = nil
+        var groupTypes: [UInt32] = []
+        var lists = false
+        var sent = false
         /// When true, only replies arriving strictly AFTER `transport.write` completes satisfy this waiter
         /// (prevents a delayed pre-write type-66 notification from falsely confirming a post-write type-65 readback).
         var requireWriteComplete = false
@@ -86,6 +91,9 @@ public actor Session {
     private struct PresetWrite: Hashable {
         static let answers: [UInt32: UInt32] = [4: 3, 51: 50, 112: 111, PresetMove.reply: PresetMove.request]
         let type: UInt32, preset: UInt64, to: UInt64?
+        init(type: UInt32, preset: UInt64, to: UInt64? = nil) {
+            self.type = type; self.preset = preset; self.to = to
+        }
         /// nil for any other message, and for an answer that doesn't name it.
         init?(type: UInt32, _ body: [UInt8]) {
             let f = ProtoFields.parse(body)
@@ -240,7 +248,17 @@ public actor Session {
         reader?.cancel()
         for job in queue { job.waiters.forEach { $0.resume(returning: false) } }
         queue.removeAll()
-        for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: $0.sent ? TransportError.notConnected : .notSent("connection lost")) } }
+        var resumedGrouped = Set<UInt64>()
+        for (_, list) in waiters {
+            for w in list {
+                let err: TransportError = w.sent ? .notConnected : .notSent("connection lost")
+                if let tc = w.typedC {
+                    if resumedGrouped.insert(w.id).inserted { tc.resume(throwing: err) }
+                } else {
+                    w.c?.resume(throwing: err)
+                }
+            }
+        }
         waiters.removeAll(); cabAsked = [:]; missing = [:]
         presetGeneration &+= 1
         inFlightWrite?.task.cancel(); inFlightWrite = nil
@@ -272,6 +290,12 @@ public actor Session {
         if outdated, !lists || asked?.c == nil {
             emit.yield(.log("Ignored a state that was asked for before the presets changed"))
             asked?.c?.resume(throwing: OutdatedState())
+            return
+        }
+        if let tc = asked?.typedC {
+            tc.resume(returning: (type, body))
+            if type == 2 || type == 77 || type == 145 { return }
+            if LiveReport.types.contains(type) { return }
             return
         }
         if let c = asked?.c {
@@ -357,13 +381,28 @@ public actor Session {
     private func takeWaiter(_ type: UInt32, _ i: Int) -> Waiter {
         let w = waiters[type]!.remove(at: i)
         if waiters[type]!.isEmpty { waiters[type] = nil }
+        for otherType in w.groupTypes where otherType != type {
+            if let j = waiters[otherType]?.firstIndex(where: { $0.id == w.id }) {
+                waiters[otherType]!.remove(at: j)
+                if waiters[otherType]!.isEmpty { waiters[otherType] = nil }
+            }
+        }
         return w
     }
     private func markSent(_ request: UInt64, retry: PresetWrite?) {
-        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; waiters[type]![i].retry = retry; return } }
+        for type in Array(waiters.keys) {
+            if let i = waiters[type]?.firstIndex(where: { $0.id == request }) {
+                waiters[type]![i].sent = true
+                waiters[type]![i].retry = retry
+            }
+        }
     }
     private func markWriteCompleted(_ request: UInt64) {
-        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].writeCompleted = true; return } }
+        for type in Array(waiters.keys) {
+            if let i = waiters[type]?.firstIndex(where: { $0.id == request }) {
+                waiters[type]![i].writeCompleted = true
+            }
+        }
     }
     /// An edit the editor did not hand over, because the preset it was made for is gone.
     public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
@@ -502,7 +541,36 @@ public actor Session {
         let w = takeWaiter(type, i)
         if type == 2, w.sent, !statesAsked.isEmpty { stateAnswers = .doubtful }   // its answer may still come
         cabAsked[id] = nil
-        w.c?.resume(throwing: w.sent ? error : unsent ?? error)
+        let finalErr = w.sent ? error : unsent ?? error
+        if let tc = w.typedC { tc.resume(throwing: finalErr) } else { w.c?.resume(throwing: finalErr) }
+    }
+
+    /// Sends and waits for the first reply matching any of `types`. Used by restore save to accept
+    /// both type-4 SavePresetResponse and type-112 RenamePresetResponse (including Preset 1 omitted field 3).
+    private func requestAny(_ bytes: [UInt8], label: String, expecting types: [UInt32], timeout: TimeInterval = 10, expectedGeneration: UInt64? = nil) async throws -> (UInt32, [UInt8]) {
+        guard connected else { throw TransportError.notConnected }
+        if let expectedGeneration, expectedGeneration != presetGeneration { throw TransportError.presetChanged }
+        guard let primary = types.first else { throw TransportError.otherAnswer }
+        nextWaiterId += 1
+        let id = nextWaiterId
+        return try await withCheckedThrowingContinuation { c in
+            for t in types {
+                waiters[t, default: []].append(Waiter(id: id, c: nil, typedC: c, groupTypes: types, lists: false, requireWriteComplete: false))
+            }
+            Task {
+                let sent = await self.send(bytes, key: nil, label: label, request: id, expectedGeneration: expectedGeneration)
+                let genChanged = expectedGeneration.map { $0 != self.presetGeneration } ?? false
+                if !sent {
+                    let err: TransportError = genChanged ? .presetChanged : .notConnected
+                    let unsentErr: TransportError = (genChanged || (self.presetUnread && Self.isForThisPreset(bytes))) ? .presetChanged : .notSent(label)
+                    self.fail(waiter: id, type: primary, with: err, unsent: unsentErr)
+                }
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(timeout))
+                self.timedOut(id, type: primary, label: label)
+            }
+        }
     }
 
     // MARK: FX parameter reads
@@ -699,6 +767,40 @@ public actor Session {
     /// when the pedal changed the preset meanwhile); after any other error the pedal may have saved it. Delete and rename do the same.
     public func save(index: Int, name: String) async throws -> Bool {
         try Self.said(try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4), about: index)
+    }
+    /// Dedicated restore Save (type 3): accepts both type-4 SavePresetResponse and type-112 RenamePresetResponse,
+    /// treating an omitted field 3 as index 0 ONLY for Preset 1 (`index == 0`) when no earlier save/rename on
+    /// index 0 is unanswered. Throws `TransportError.otherAnswer` on any ambiguous reply (non-Preset-1 omitted
+    /// field 3, mismatched index, or earlier unanswered save/rename on that slot) so callers preserve dirty state.
+    public func saveForRestore(index: Int, name: String, timeout: TimeInterval = 10, expectedGeneration: UInt64? = nil) async throws -> Bool {
+        let saveKey = PresetWrite(type: 3, preset: UInt64(index))
+        let renameKey = PresetWrite(type: 111, preset: UInt64(index))
+        let earlierSaveMissing = missing[saveKey] ?? 0
+        let earlierRenameMissing = missing[renameKey] ?? 0
+        let (replyType, body) = try await requestAny(
+            Writes.save(index: index, name: name),
+            label: "Restore save preset \(index + 1)",
+            expecting: [4, 112],
+            timeout: timeout,
+            expectedGeneration: expectedGeneration
+        )
+        let f = ProtoFields.parse(body)
+        if earlierSaveMissing > 0 || (replyType == 112 && earlierRenameMissing > 0) {
+            throw TransportError.otherAnswer
+        }
+        let hasField3 = f.int(3) != nil
+        if !hasField3 && index != 0 {
+            throw TransportError.otherAnswer
+        }
+        let replyIndex = f.int(3) ?? 0
+        guard replyIndex == UInt64(index) else {
+            throw TransportError.otherAnswer
+        }
+        // Balance `missing[saveKey]` when `isHeldBack` could not decrement it (omitted field 3 on Preset 1, or type-112 answer to type-3 save).
+        if (!hasField3 || replyType == 112), let n = missing[saveKey] {
+            missing[saveKey] = n > 1 ? n - 1 : nil
+        }
+        return f.int(4) == 1
     }
     /// `{3: preset, 4: status}`. The preset has to be in it: a left-out one is not preset 1's (DECISIONS #60).
     private static func said(_ body: [UInt8], about index: Int) throws -> Bool {
