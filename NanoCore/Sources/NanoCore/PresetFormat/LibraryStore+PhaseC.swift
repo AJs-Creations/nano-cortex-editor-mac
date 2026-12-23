@@ -42,6 +42,8 @@ public struct LibraryDuplicateResult: Equatable, Sendable {
     public let id: String
     public let name: String
     public let item: LibraryBrowseItem
+    /// What the check said about the original, e.g. `format.newer` (the copy itself says the current version).
+    public let warnings: [PresetFormatFinding]
 }
 
 public struct LibraryBackupInspection: Equatable, Sendable {
@@ -67,6 +69,8 @@ public struct LibraryBackupImportResult: Equatable, Sendable {
     public let extractedCount: Int
     public let rejectedCount: Int
     public let extractedIds: [String]
+    /// What the check said about the backup as it came, e.g. `format.newer`.
+    public let warnings: [PresetFormatFinding]
 }
 
 public struct LibraryBackupExtractAllResult: Equatable, Sendable {
@@ -74,6 +78,7 @@ public struct LibraryBackupExtractAllResult: Equatable, Sendable {
     public let extractedCount: Int
     public let rejectedCount: Int
     public let extractedIds: [String]
+    public let warnings: [PresetFormatFinding]
 }
 
 public struct LibraryBackupExportResult: Equatable, Sendable {
@@ -417,7 +422,8 @@ extension LibraryStore {
                 return LibraryDuplicateResult(
                     id: newId,
                     name: copyName,
-                    item: LibraryBrowseItem(id: newId, entry: newEntry, hasLocalIr: hasIr)
+                    item: LibraryBrowseItem(id: newId, entry: newEntry, hasLocalIr: hasIr),
+                    warnings: []
                 )
             }
         }
@@ -557,7 +563,8 @@ extension LibraryStore {
             backupId: backupId,
             extractedCount: imported.extractedCount,
             rejectedCount: imported.rejectedCount,
-            extractedIds: imported.extractedIds
+            extractedIds: imported.extractedIds,
+            warnings: []
         )
     }
 
@@ -656,7 +663,8 @@ extension LibraryStore {
                         manifest: manifest,
                         extractedCount: 0,
                         rejectedCount: 0,
-                        extractedIds: []
+                        extractedIds: [],
+                        warnings: []
                     )
                 }
             }
@@ -688,7 +696,8 @@ extension LibraryStore {
             manifest: nil,
             extractedCount: batch.importedCount,
             rejectedCount: batch.rejectedCount,
-            extractedIds: ids
+            extractedIds: ids,
+            warnings: []
         )
     }
 

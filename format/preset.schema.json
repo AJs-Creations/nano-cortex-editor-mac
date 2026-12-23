@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "DRAFT: may still change. The keywords used here are the ones both editors' validators know (FORMAT.md, \"The schemas\").",
+  "$comment": "Version 1.0. The keywords used here are the ones both editors' validators know (FORMAT.md, \"The schemas\").",
   "title": "Nano Cortex preset (nano-preset)",
   "type": "object",
   "required": [
@@ -625,7 +625,8 @@
     },
     "formatVersion": {
       "type": "string",
-      "pattern": "^[0-9]+\\.[0-9]+(-draft\\.[0-9]+)?$"
+      "pattern": "^1\\.(0-draft\\.1|0|[1-9][0-9]*)(?![\\s\\S])",
+      "description": "1.0 is what editors write. Every 1.x is read, and 1.0-draft.1, which means the same as 1.0."
     },
     "origin": {
       "type": "object",

@@ -1,6 +1,6 @@
 {
   "format": "nano-backup",
-  "formatVersion": "1.0-draft.1",
+  "formatVersion": "1.0",
   "origin": {
     "app": "Nano Cortex Editor",
     "appVersion": "1.3.0",

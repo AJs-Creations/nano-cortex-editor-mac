@@ -611,6 +611,148 @@ final class LibraryPhaseCTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: failDir.appendingPathComponent("irs/my-custom-ir.wav").path))
     }
 
+    // MARK: - Format versions: everything written says 1.0, stored files stay as they are, `format.newer` is passed on
+
+    private static let versionExamples = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("format/examples", isDirectory: true)
+
+    private func example(_ name: String, version: String) throws -> Data {
+        guard case .object(var root) = try JSONValue.parse(Data(contentsOf: Self.versionExamples.appendingPathComponent(name))) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        root["formatVersion"] = .string(version)
+        return Data(JSONValue.object(root).compact.utf8)
+    }
+
+    private func examplePreset(_ version: String) throws -> Data { try example("blues-club.nano-preset.json", version: version) }
+    private func exampleBackup(_ version: String) throws -> Data { try example("whole-pedal.nano-backup.json", version: version) }
+
+    private func version(at url: URL) throws -> String? { try JSONValue.parse(Data(contentsOf: url))["formatVersion"]?.stringValue }
+
+    private func storedVersion(_ id: String) throws -> String? {
+        let entry = try XCTUnwrap(store.loadIndex().entries[id])
+        let onDisk = try version(at: tempRoot.appendingPathComponent(entry.file))
+        XCTAssertEqual(entry.summary.formatVersion, onDisk, "index.json must say what the file says")
+        XCTAssertEqual(try store.getPreset(id: id).entry.sha256, entry.sha256)
+        return onDisk
+    }
+
+    private func backupURL(_ id: String) -> URL { tempRoot.appendingPathComponent("backups/\(id)/backup.nano-backup.json") }
+
+    /// Puts a preset and a finished backup of `version` into the library as another editor would have left them.
+    private func placeStoredFiles(version: String) throws -> (presetId: String, preset: URL, backupId: String, backup: URL) {
+        try store.ensureLayout()
+        let hex = version == "1.1" ? "0a1b2c4e" : "0a1b2c3d", backupId = version == "1.1" ? "2026-12-23-101010" : "2026-12-23-080646"
+        let preset = tempRoot.appendingPathComponent("presets/stored-one-\(hex).nano-preset.json")
+        try examplePreset(version).write(to: preset)
+        let bytes = try exampleBackup(version), backup = backupURL(backupId)
+        try FileManager.default.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: backup)
+        let manifest: JSONValue = [
+            "schemaVersion": .number(1), "backupId": .string(backupId), "state": "complete", "inProgress": .bool(false),
+            "interrupted": .bool(false), "incomplete": .bool(false),
+            "startedAt": "2026-12-23T08:06:46Z", "finishedAt": "2026-12-23T08:10:00Z",
+            "counts": ["ok": .number(0), "empty": .number(0), "partial": .number(0), "failed": .number(0)],
+            "backupSha256": .string(LibraryStore.sha256Hex(bytes)),
+        ]
+        try Data(manifest.pretty.utf8).write(to: backup.deletingLastPathComponent().appendingPathComponent("manifest.json"))
+        _ = try store.rebuildIndex()
+        return ("p_\(hex)", preset, backupId, backup)
+    }
+
+    private func newer(_ warnings: [PresetFormatFinding]) -> Int { warnings.filter { $0.code == "format.newer" && $0.path == "formatVersion" }.count }
+
+    /// Every way a file gets written, from a stored and a given file of `version`.
+    private func checkEveryWriter(from version: String, warnings expected: Int) throws {
+        let stored = try placeStoredFiles(version: version)
+        let presetBytes = try Data(contentsOf: stored.preset), backupBytes = try Data(contentsOf: stored.backup)
+
+        // Reading: the file still says its own version.
+        let got = try store.getPreset(id: stored.presetId), gotBackup = try store.getBackup(backupId: stored.backupId)
+        XCTAssertEqual(got.preset["formatVersion"], .string(version))
+        XCTAssertEqual(gotBackup.backup["formatVersion"], .string(version))
+        XCTAssertEqual([newer(got.warnings), newer(gotBackup.warnings)], [expected, expected])
+        let inspection = try store.inspectBackup(backupId: stored.backupId)
+        XCTAssertTrue(inspection.digestVerified)
+        XCTAssertEqual(newer(inspection.warnings), expected)
+
+        // Presets
+        let saved = try store.savePreset(data: presetBytes), savedJSON = try store.savePreset(json: JSONValue.parse(presetBytes))
+        let duplicate = try store.duplicatePreset(id: stored.presetId)
+        let batch = try store.importPayloads([LibraryImportPayload(name: "given.nano-preset.json", bytes: presetBytes)])
+        let one = try store.extractBackupPreset(backupId: stored.backupId, presetNumber: 1)
+        let all = try store.extractBackupAll(backupId: stored.backupId)
+        let taken = try store.importBackup(data: backupBytes, mode: .extractPresets)
+        XCTAssertEqual([saved.warnings, savedJSON.warnings, duplicate.warnings, one.warnings, all.warnings, taken.warnings].map(newer),
+                       Array(repeating: expected, count: 6), "save, save JSON, duplicate, extract one, extract all, import as presets")
+        let item = try XCTUnwrap(batch.results.first)
+        XCTAssertEqual(item.warnings.filter { $0.hasPrefix("formatVersion: The file has version \(version) of the format") }.count, expected, "\(item.warnings)")
+        let ids = [saved.id, savedJSON.id, duplicate.id, one.id, try XCTUnwrap(item.presetId)] + all.extractedIds + taken.extractedIds
+        XCTAssertGreaterThan(ids.count, 6)
+        for id in ids { XCTAssertEqual(try storedVersion(id), "1.0", id) }
+
+        // Backups: 1.0, and the checksum in the manifest fits what was written.
+        let added = try store.importBackup(data: backupBytes, mode: .addBackup)
+        let created = try store.createBackup()
+        var manifest = created.manifest
+        manifest.state = .complete
+        manifest.inProgress = false
+        manifest.incomplete = false
+        let written = try store.saveBackup(backupId: created.backupId, backupData: backupBytes, manifest: manifest)
+        XCTAssertEqual([newer(added.warnings), newer(written.warnings)], [expected, expected], "add backup, saveBackup")
+        for id in [try XCTUnwrap(added.backupId), created.backupId] {
+            XCTAssertEqual(try self.version(at: backupURL(id)), "1.0")
+            XCTAssertTrue(try store.inspectBackup(backupId: id).digestVerified)
+        }
+        XCTAssertEqual(written.bytes, try Data(contentsOf: backupURL(created.backupId)).count)
+        let offered = try store.importPayloads([LibraryImportPayload(name: "given.nano-backup.json", bytes: backupBytes)])
+        XCTAssertEqual(offered.results.first?.warnings.filter { $0.hasPrefix("formatVersion: ") }.count, expected)
+
+        // Exports, and only the version differs from the source.
+        let outPreset = tempRoot.appendingPathComponent("out/a.nano-preset.json"), outBackup = tempRoot.appendingPathComponent("out/b.nano-backup.json")
+        _ = try store.exportPreset(id: stored.presetId, to: outPreset)
+        _ = try store.exportBackup(backupId: stored.backupId, to: outBackup)
+        for (out, source) in [(outPreset, presetBytes), (outBackup, backupBytes), (backupURL(created.backupId), backupBytes)] {
+            guard case .object(var expectedRoot) = try JSONValue.parse(source) else { return XCTFail("not an object") }
+            expectedRoot["formatVersion"] = "1.0"
+            XCTAssertEqual(try JSONValue.parse(Data(contentsOf: out)), .object(expectedRoot), out.lastPathComponent)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: stored.preset), presetBytes, "a stored file is never rewritten for its version")
+        XCTAssertEqual(try Data(contentsOf: stored.backup), backupBytes, "a stored backup is never rewritten for its version")
+    }
+
+    func testDraftSourcesAreReadQuietlyAndWrittenAsOnePointZero() throws { try checkEveryWriter(from: "1.0-draft.1", warnings: 0) }
+    func testNewerSourcesKeepTheirWarningAndAreWrittenAsOnePointZero() throws { try checkEveryWriter(from: "1.1", warnings: 1) }
+    func testCurrentSourcesAreQuiet() throws { try checkEveryWriter(from: "1.0", warnings: 0) }
+
+    func testACurrentFileIsStoredByteForByte() throws {
+        let bytes = try examplePreset("1.0")
+        let saved = try store.savePreset(data: bytes)
+        XCTAssertEqual(try Data(contentsOf: tempRoot.appendingPathComponent(saved.entry.file)), bytes)
+    }
+
+    func testOtherVersionsAreRefusedNotTurnedIntoOnePointZero() throws {
+        for bad in ["1.0\n", "1.0\r\n", "1.01", "1.0.0", "1.0-draft.2", "2.0"] {
+            let preset = try examplePreset(bad), backup = try exampleBackup(bad)
+            XCTAssertThrowsError(try store.savePreset(data: preset), bad.debugDescription) { err in
+                guard case LibraryStoreError.invalidPreset(let errors) = err else { return XCTFail("\(err)") }
+                XCTAssertEqual(errors.map(\.code), ["format.version"])
+            }
+            let batch = try store.importPayloads([LibraryImportPayload(name: "bad.nano-preset.json", bytes: preset)])
+            XCTAssertEqual(batch.results.map(\.code), ["format.version"])
+            for mode in [LibraryBackupImportMode.addBackup, .extractPresets] {
+                XCTAssertThrowsError(try store.importBackup(data: backup, mode: mode), bad.debugDescription) { err in
+                    guard case LibraryStoreError.invalidBackup(let errors) = err else { return XCTFail("\(err)") }
+                    XCTAssertEqual(errors.map(\.code), ["format.version"])
+                }
+            }
+        }
+        XCTAssertEqual(try store.loadIndex().entries.count, 0)
+        XCTAssertEqual(try store.listBackups().count, 0)
+    }
+
     // MARK: - 6. Backup Integrity Gate (malformed digest, manifestInvalid, in_progress null-digest — incl. Extract All!)
 
     func testBackupIntegrityFailsClosedAcrossExtractExportAndExtractAll() throws {

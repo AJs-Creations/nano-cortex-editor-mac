@@ -260,7 +260,7 @@ final class LibraryStoreTests: XCTestCase {
               "addedAt": "2026-12-20T22:00:00Z",
               "updatedAt": "2026-12-20T22:00:00Z",
               "summary": {
-                "formatVersion": "1.0-draft.1",
+                "formatVersion": "1.0",
                 "tempoBpm": 96,
                 "captureName": "Brit 2555 Rhy 12",
                 "captureSource": "unknown",

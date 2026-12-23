@@ -1,6 +1,6 @@
 // Shared nano-preset / nano-backup format tests:
 // - Bundled schema/effects parity with repo-root format/
-// - All cases in format/tests/cases.json (108 cases, exact codes + paths)
+// - All cases in format/tests/cases.json (every case, exact codes + paths)
 // - Hostile inputs, Windows reserved WAV names, 1000-finding stop limit
 // - Export JSON schema validity, filename sanitization, import planning,
 //   Electron example cross-compatibility, and read-back verification.
@@ -34,13 +34,13 @@ final class PresetFormatTests: XCTestCase {
         }
     }
 
-    // MARK: - Shared format/tests/cases.json (all 108 cases)
+    // MARK: - Shared format/tests/cases.json
 
     func testAllSharedFormatCases() throws {
         let casesData = try loadFormatFile("tests/cases.json")
         let casesJSON = try JSONValue.parse(casesData)
         let cases = try XCTUnwrap(casesJSON.arrayValue)
-        XCTAssertGreaterThanOrEqual(cases.count, 100)
+        XCTAssertGreaterThanOrEqual(cases.count, 122)
 
         let checker = NanoPresetChecker.shared
         let key: (PresetFormatFinding) -> String = { "\($0.code) \($0.path)" }
@@ -113,6 +113,78 @@ final class PresetFormatTests: XCTestCase {
         XCTAssertFalse(NanoPresetChecker.isSafeWavPath("/abs/path.wav"))
     }
 
+    // MARK: - Format versions (format/FORMAT.md, "Versions")
+
+    /// `text` with its formatVersion replaced by the JSON text `version` (nil: the field is left out).
+    private func withVersion(_ version: JSONValue?, _ file: String) throws -> Data {
+        guard case .object(var root) = try JSONValue.parse(loadFormatFile(file)) else { throw CocoaError(.fileReadCorruptFile) }
+        root["formatVersion"] = version
+        return Data(JSONValue.object(root).pretty.utf8)
+    }
+
+    func testReadsEveryOnePointXAndTheFirstDraftOnly() throws {
+        XCTAssertEqual(NanoPresetChecker.version, "1.0")
+        let checker = NanoPresetChecker.shared
+        for file in ["examples/hand-written.nano-preset.json", "examples/whole-pedal.nano-backup.json"] {
+            let plain = checker.check(try withVersion("1.0", file)).warnings
+            for quiet in ["1.0", "1.0-draft.1"] {
+                let r = checker.check(try withVersion(.string(quiet), file))
+                XCTAssertTrue(r.ok, "\(quiet) in \(file): \(r.errors)")
+                XCTAssertEqual(r.warnings, plain, "\(quiet) in \(file) must be read without a warning about it")
+                XCTAssertFalse(r.warnings.contains { $0.code == "format.newer" })
+            }
+            for newer in ["1.1", "1.2", "1.9", "1.10", "1.100", "1.99999999999999999999999"] {
+                let r = checker.check(try withVersion(.string(newer), file))
+                XCTAssertTrue(r.ok, "\(newer) in \(file): \(r.errors)")
+                XCTAssertEqual(r.warnings.filter { $0.code == "format.newer" }.map(\.path), ["formatVersion"], "\(newer) in \(file)")
+            }
+            let refused: [JSONValue?] = [
+                "1.0\n", "1.0\r", "1.0\r\n", "1.1\n", "1.1\r", "1.1\r\n", "1.0-draft.1\n", "1.0-draft.1\r\n",
+                "1.0\u{85}", "1.0\u{2028}", "1.0\u{0}", "1.0 ", " 1.0", "\n1.0",
+                "1.01", "1.00", "1.0.0", "1.1.0", "1.", "1", "", "x1.0", "v1.0", "1.-1", "1.+1", "1.1\u{301}", "1.\u{0661}", "\u{FF11}.0",
+                "1.0-draft.2", "1.0-draft.99", "1.0-draft.10", "1.0-draft", "1.1-draft.1", "0.9", "2.0", "2.1", "10.0", "11.0",
+                .number(1), .number(1.1), .bool(true), .null, .array(["1.0"]), .object([:]), nil,
+            ]
+            for version in refused {
+                let r = checker.check(try withVersion(version, file))
+                let shown = "\(version?.compact ?? "no version") in \(file)"
+                XCTAssertFalse(r.ok, shown)
+                XCTAssertEqual(r.errors.map { "\($0.code) \($0.path)" }, ["format.version formatVersion"], shown)
+                XCTAssertTrue(r.warnings.isEmpty, shown)
+            }
+        }
+    }
+
+    /// The schema refuses the same versions as the check; its pattern has no "$", which NSRegularExpression also lets
+    /// match before a last line break.
+    func testSchemaVersionPatternAgreesWithTheCheck() throws {
+        let schema = try JSONValue.parse(loadFormatFile("preset.schema.json"))
+        let pattern = try XCTUnwrap(schema["$defs"]?["formatVersion"]?["pattern"]?.stringValue)
+        XCTAssertFalse(pattern.contains("$"))
+        let re = try NSRegularExpression(pattern: pattern)
+        let versions = ["1.0", "1.0-draft.1", "1.1", "1.10", "1.01", "1.0.0", "1.0-draft.2", "1.0-draft.99", "1.1-draft.1", "2.0", "", "1.", "x1.0"]
+        let endings = ["", "\n", "\r", "\r\n", "\u{85}", "\u{2028}", " "]
+        for version in versions.flatMap({ v in endings.map { v + $0 } }) {
+            let bySchema = re.firstMatch(in: version, range: NSRange(version.startIndex..., in: version)) != nil
+            let byCheck = NanoPresetChecker.shared.check(try withVersion(.string(version), "examples/hand-written.nano-preset.json")).ok
+            XCTAssertEqual(byCheck, bySchema, version.debugDescription)
+        }
+    }
+
+    func testExportAndBackupAreWrittenAsOnePointZero() throws {
+        let snap = PresetExportSnapshot(
+            presetName: "Version",
+            state: StateDump.parse(StateEncoder.dump(DemoState.demo(), withLists: false)),
+            blocks: [:],
+            cab: .init(on: false, slot: 0, fromLibrary: false, name: "", mic: nil, position: nil, levelDb: -12, highPassHz: 120, lowPassHz: 5000, toneKnown: false),
+            tempo: 120,
+            expression: nil
+        )
+        XCTAssertEqual(try JSONValue.parse(PresetExporter.export(snap).get().data)["formatVersion"], "1.0")
+        let backup = BackupPlan.buildDocument(appVersion: nil, firmware: nil, exportedAt: Date(), pedal: BackupPedalData(), entries: [:])
+        XCTAssertEqual(try JSONValue.parse(backup.data)["formatVersion"], "1.0")
+    }
+
     func testHostileFlatArrayIsNonQuadratic() {
         // 40,000 elements (~80 KB, well under the 256 KB preset limit).
         // Quadratic CoW array copying stalls for many seconds; O(N) completes in milliseconds.
@@ -130,7 +202,7 @@ final class PresetFormatTests: XCTestCase {
     func testHostileHugeKeyWithNumericChildrenIsLinearTime() {
         let hugeKey = String(repeating: "a", count: 80_000)
         let numbers = Array(repeating: "0", count: 25_000).joined(separator: ",")
-        let body = "{\"format\":\"nano-preset\",\"formatVersion\":\"1.0-draft.1\",\"\(hugeKey)\":[\(numbers)]}"
+        let body = "{\"format\":\"nano-preset\",\"formatVersion\":\"1.0\",\"\(hugeKey)\":[\(numbers)]}"
         let data = Data(body.utf8)
         XCTAssertLessThan(data.count, NanoPresetChecker.maxBytesPreset)
 

@@ -52,6 +52,11 @@
       "meaning": "A formatVersion this editor does not read."
     },
     {
+      "code": "format.newer",
+      "level": "warning",
+      "meaning": "A later 1.x than the editor knows: it is read, and fields that version added are reported as field.unknown."
+    },
+    {
       "code": "schema.type",
       "level": "error",
       "meaning": "Another type than the schema asks for."
