@@ -143,6 +143,26 @@ final class BackupTests: XCTestCase {
         }
     }
 
+    /// The Library list was only read again while its tab was open: a backup made from the Editor tab was missing there.
+    func testAFinishedBackupIsInTheLibraryListWhicheverTabIsOpen() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store
+            try await self.prepareSmallPedal(rig)
+            await s.localLibrary.refreshAll()   // the Library tab was open before
+            XCTAssertTrue(s.localLibrary.loaded)
+            XCTAssertEqual(s.localLibrary.backups.count, 0)
+            s.tab = .editor
+            for sheet in [true, false] {
+                let res = await s.runMutedBackup(presentResultSheet: sheet)
+                let id = try XCTUnwrap(res.backupId)
+                try await rig.until("the backup in the list", seconds: 3) { s.localLibrary.backups.contains { $0.backupId == id } }
+                s.backup.result = nil
+            }
+            XCTAssertEqual(s.localLibrary.backups.count, 2)
+            try await rig.until("idle") { !s.localLibrary.loading }
+        }
+    }
+
     func testMuteOnRejectsNonOneField16AndAbortsWithZeroSwitches() async throws {
         try await StoreRig.with { rig in
             let s = rig.store

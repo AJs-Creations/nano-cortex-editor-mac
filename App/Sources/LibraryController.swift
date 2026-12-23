@@ -74,7 +74,9 @@ final class LibraryController {
     // Loaded library data
     var loaded = false
     var loading = false
+    /// Why the presets, or the backups, could not be read. Each belongs to the lists shown beside it.
     var loadError: String? = nil
+    var backupsError: String? = nil
     var presets: [LibraryBrowseItem] = []
     var folders: [String] = []
     var backups: [LibraryBackupListItem] = []
@@ -114,6 +116,9 @@ final class LibraryController {
     var exportDraft: LibraryExportDraft? = nil
 
     @ObservationIgnored private var searchDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var refreshSeq: UInt64 = 0
+    @ObservationIgnored private var presetsShown: UInt64 = 0
+    @ObservationIgnored private var backupsShown: UInt64 = 0
     @ObservationIgnored private var detailReqSeq: UInt64 = 0
     @ObservationIgnored private var backupReqSeq: UInt64 = 0
     /// Serializes rapid consecutive metadata mutations so overlapping tag/favorite/folder/note edits never clobber one another.
@@ -122,6 +127,10 @@ final class LibraryController {
     @ObservationIgnored var metaWriteDelayMs: UInt64 = 0
     /// Test hook: artificial delay before disk import commits to deterministically test folder deletion racing an in-flight import.
     @ObservationIgnored var diskImportDelayMs: UInt64 = 0
+
+    /// Test hook: awaited just before the disk is read, to put overlapping reads in a fixed order.
+    enum DiskRead: Equatable, Sendable { case refresh(UInt64), backupDetail(String) }
+    @ObservationIgnored var beforeDiskRead: (@Sendable (DiskRead) async -> Void)? = nil
 
     init(libraryStore: LibraryStore) {
         self.libraryStore = libraryStore
@@ -204,37 +213,45 @@ final class LibraryController {
 
     // MARK: - Refresh & Load Details (100% Offline)
 
+    /// Reads the presets and the backups, each with its own error. Refreshes can overlap (a tab that opens while a backup ends):
+    /// a read that began earlier never replaces a later one, and only the last one started can report a failure.
     func refreshAll(keepSelection: Bool = true) async {
+        refreshSeq &+= 1
+        let seq = refreshSeq
         loading = true
-        loadError = nil
-        let store = self.libraryStore
-        do {
-            let (browse, backupList) = try await Task.detached(priority: .userInitiated) {
-                let b = try store.browsePresets()
-                let bk = (try? store.listBackups()) ?? []
-                return (b, bk)
-            }.value
-            presets = browse.presets
-            folders = browse.folders
-            backups = backupList
-            if let sel = selectedFolder,
-               !folders.contains(where: { $0.caseInsensitiveCompare(sel) == .orderedSame }) {
-                selectedFolder = nil
+        let store = self.libraryStore, before = beforeDiskRead
+        let (browse, backupList) = await Task.detached(priority: .userInitiated) {
+            await before?(.refresh(seq))
+            return (Result { try store.browsePresets() }, Result { try store.listBackups() })
+        }.value
+
+        if seq > presetsShown {
+            switch browse {
+            case .success(let read):
+                presetsShown = seq
+                loadError = nil
+                showPresets(read, keepSelection: keepSelection)
+            case .failure(let error) where seq == refreshSeq:
+                presetsShown = seq
+                loadError = error.localizedDescription
+            case .failure: break   // a later refresh is on its way
             }
-            if !keepSelection || (selectedPresetId != nil && !presets.contains(where: { $0.id == selectedPresetId })) {
-                selectedPresetId = nil
-                selectedPresetDetail = nil
-            }
-            if let bkId = selectedBackupId,
-               !backups.contains(where: { $0.backupId == bkId }) {
-                selectedBackupId = nil
-                selectedBackupInspection = nil
-            }
-            loaded = true
-        } catch {
-            loadError = error.localizedDescription
-            loaded = true
         }
+        if seq > backupsShown {
+            switch backupList {
+            case .success(let read):
+                backupsShown = seq
+                backupsError = nil
+                showBackups(read)
+            case .failure(let error) where seq == refreshSeq:
+                backupsShown = seq
+                backupsError = error.localizedDescription
+                showBackups([])
+            case .failure: break
+            }
+        }
+        guard seq == refreshSeq else { return }
+        loaded = true
         loading = false
 
         if let id = selectedPresetId {
@@ -243,6 +260,29 @@ final class LibraryController {
         if quickView == .backups, let bkId = selectedBackupId {
             await loadBackupDetail(backupId: bkId)
         }
+    }
+
+    private func showPresets(_ browse: LibraryBrowseResult, keepSelection: Bool) {
+        presets = browse.presets
+        folders = browse.folders
+        if let sel = selectedFolder,
+           !folders.contains(where: { $0.caseInsensitiveCompare(sel) == .orderedSame }) {
+            selectedFolder = nil
+        }
+        if !keepSelection || (selectedPresetId != nil && !presets.contains(where: { $0.id == selectedPresetId })) {
+            selectedPresetId = nil
+            selectedPresetDetail = nil
+        }
+    }
+
+    private func showBackups(_ list: [LibraryBackupListItem]) {
+        backups = list
+        guard let bkId = selectedBackupId, !list.contains(where: { $0.backupId == bkId }) else { return }
+        backupReqSeq &+= 1   // its details may still be on their way
+        selectedBackupId = nil
+        selectedBackupInspection = nil
+        backupDetailLoading = false
+        backupDetailError = nil
     }
 
     func loadPresetDetail(id: String) async {
@@ -291,10 +331,11 @@ final class LibraryController {
         selectedBackupId = backupId
         backupDetailLoading = true
         backupDetailError = nil
-        let store = self.libraryStore
+        let store = self.libraryStore, before = beforeDiskRead
         do {
             let insp = try await Task.detached(priority: .userInitiated) {
-                try store.inspectBackup(backupId: backupId)
+                await before?(.backupDetail(backupId))
+                return try store.inspectBackup(backupId: backupId)
             }.value
             guard seq == backupReqSeq else { return }
             selectedBackupInspection = insp

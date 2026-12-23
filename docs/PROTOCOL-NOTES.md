@@ -171,12 +171,15 @@ Implementation: `pro/transfer.js` (`NanoTransfer.uploadCapture`), the "Send to N
   any fraction, 0.1 = raw 25.5 for example, so that is not the official scale), 54 present = gate bypassed,
   56 f32 (120.0, likely tempo), 63 tuner muted.
 - **Preset records (field 18)**, always 64, the same form on 2.2.1 and 2.3.0 (read-only session with the test kit, 2026-12-18):
-  - Empty: exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text. It is the only
-    entry the editor counts as free (DECISIONS #58). It does not mean "never saved to", nor a blank sound: a preset that had been
+  - Empty: `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. The name field is there, with an empty text. Only this and the next
+    entry count as free (DECISIONS #58, #65). It does not mean "never saved to", nor a blank sound: a preset that had been
     saved to and deleted two months before has this very entry, and loads with the names of an old capture and an old cab in 32,
     33 and 35, both bypassed (no 11, no 12).
+  - Just deleted (2.3.0, hardware, 2026-12-23): the same eight bytes, and after them the old 7, 8, 9 and 10, but no 5 and no 6. Two presets
+    deleted by a restore had this entry (139 bytes) in a list read minutes later. When the pedal drops the old names is not known.
   - Used: 1 name, 4 author, 5 capture slot from 0, 6 cab slot from 1 (both −1 = straight from the library), 7 capture name,
     8 its whole 64-character hash, 9 cab name, 10 `name/mic/position − 1`. Without a capture and a cab, 5–10 are left out.
+    In both real lists every used entry with 7–10 also has 5 and 6, and a zero in 5 is written out.
   - 7 and 8 are as saved: a preset can name a capture that is no longer in that slot. 9 and 10 often differ from the cab that is in that slot
     now, so they are as saved too.
   - **Loading a preset can change its entry, without a save.** Seen once on 2.3.0: "Crunch A" was saved with cab slot 3 (6 = 3) and

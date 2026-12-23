@@ -29,6 +29,9 @@ The release workflow copies the section of a version into its GitHub Release not
   refuses a preset while the loaded one has unsaved edits. It no longer tries again over them.
 - **Discarded effect values are not exported:** after Discard, an effect that is switched off counts as not read, because the
   pedal can't report its values.
+- **A deleted preset counts as empty right away:** firmware 2.3.0 keeps the names of the old capture and cab in its list for a while.
+  The editor took such a preset for one in use, and a restore reported that clearing it had failed.
+- **A finished backup shows up in the Library** also when another tab was open while it ran.
 
 ## [1.3.1] - December 2026
 

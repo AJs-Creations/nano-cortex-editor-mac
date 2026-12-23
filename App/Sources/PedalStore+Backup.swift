@@ -586,6 +586,8 @@ extension PedalStore {
             + " [ok=\(result.counts.ok), empty=\(result.counts.empty), partial=\(result.counts.partial), failed=\(result.counts.failed)]"
         append(summary)
 
+        Task { await localLibrary.refreshAll(keepSelection: true) }   // whichever tab is open; also one that stopped halfway
+
         if presentResultSheet {
             backup.result = result
         }
@@ -953,7 +955,7 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
         }
         store.library = freshLib
 
-        // Classify empty slots strictly from authoritative `Metadata.emptyPresets` (emptyPresetEntry bytes, NEVER name "Empty").
+        // Classify empty slots strictly from authoritative `Metadata.emptyPresets` (the entry itself, NEVER the name "Empty").
         let empty1Based = Set(freshMeta.emptyPresets.map { $0 + 1 })
         var presetNames: [Int: String] = [:]
         for idx in 0..<min(64, freshMeta.presetNames.count) {

@@ -1510,7 +1510,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             return RestoreDeleteEmptyResult(ok: false, sentDelete: true, error: "The pedal refused to delete Preset \(number).")
         }
 
-        // Re-read fresh metadata list and verify authoritative `emptyPresetEntry`!
+        // Re-read fresh metadata list and verify that its entry is an empty one!
         let listed = await store.readTheList()
         if let load { _ = await store.shiftEnds(load) }
         guard store.connected, store.session === session else {
@@ -1524,7 +1524,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             ok: verifiedEmpty,
             verifiedEmpty: verifiedEmpty,
             sentDelete: true,
-            error: verifiedEmpty ? nil : "Preset \(number) was not reported empty (emptyPresetEntry) in fresh metadata list after delete."
+            error: verifiedEmpty ? nil : "Preset \(number) is not empty in the preset list the pedal sent after the delete."
         )
     }
 

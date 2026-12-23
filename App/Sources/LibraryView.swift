@@ -50,14 +50,8 @@ struct LibraryView: View {
             handleFileDrop(providers)
         }
         .task {
-            if !lib.loaded && !lib.loading {
-                await lib.refreshAll(keepSelection: true)
-            }
-        }
-        .onChange(of: store.backup.result) { _, res in
-            if res != nil {
-                Task { await lib.refreshAll(keepSelection: true) }
-            }
+            // Every time the tab opens. A backup that ends refreshes the list itself, whichever tab is open (`runMutedBackup`).
+            await lib.refreshAll(keepSelection: true)
         }
         .sheet(item: $folderPrompt) { prompt in
             LibraryFolderSheet(prompt: prompt)
@@ -622,7 +616,20 @@ private struct LibraryBrowserPane: View {
 
     @ViewBuilder
     private var backupsContent: some View {
-        if lib.backups.isEmpty {
+        if let err = lib.backupsError {
+            VStack(spacing: 8) {
+                Text("The pedal backups can’t be read")
+                    .font(Theme.font(15, .semibold))
+                    .foregroundStyle(Theme.text)
+                Text(err)
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.danger)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 340)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("lib-backups-error")
+        } else if lib.backups.isEmpty {
             VStack(spacing: 10) {
                 Text("No pedal backups yet")
                     .font(Theme.font(15, .semibold))

@@ -88,6 +88,14 @@ needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
 
+### 2026-12-23 — Deleted presets that still name old things; the Library's backup list
+**Step:** follow-up to the pedal session of 2026-12-23 · **Model:** Opus
+**Did:** a preset just deleted on firmware 2.3.0 counts as empty although its list entry still names its old capture and cab. The fake
+pedal can delete like that (`letDeletesLeaveNames(inList: true)`). A backup that ends reads the Library list again, whichever tab is open.
+**Broke:** nothing. Nothing was sent to a real pedal.
+**Decisions:** #65, #66.
+**Next:** decide whether the pedal test kit, which still wants the eight bytes, follows.
+
 ### 2026-12-22 — Review of PR #57: unsaved edits, reloads, small reports
 **Step:** review fixes · **Model:** Opus
 **Did:** a refused preset change says whether there are unsaved edits, and a backup or a restore stops there instead of trying again
