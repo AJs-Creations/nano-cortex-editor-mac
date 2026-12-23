@@ -1467,14 +1467,17 @@ final class PedalStore {
         for i in 0..<presetNames.count where !presetIsEmpty(i) {
             do {
                 let s = try await session.selectPreset(index: i)
-                guard s.presetIndex == i else { throw TransportError.refused("the pedal is on preset \(s.presetIndex + 1)") }
+                guard s.presetIndex == i else { if s.dirty { dirty = true }; throw TransportError.refused("the pedal is on preset \(s.presetIndex + 1)") }
                 if let c = s.captureSlot { caps[c, default: []].append(i) } else if s.captureFromLibrary { caps[0, default: []].append(i) }   // 0 = straight from the library
                 if s.cabFromLibrary { cabs[0, default: []].append(i) } else if s.cabSlot > 0 { cabs[s.cabSlot, default: []].append(i) }
-            } catch { append("Slot scan stopped at preset \(i + 1): \(error)"); complete = false; unsaved = (error as? PresetRefused)?.dirty == true; break }
+            } catch { append("Slot scan stopped at preset \(i + 1): \(error)"); complete = false
+                if let no = error as? PresetRefused, let edits = await unsavedAfterRefusal(no, session: session, timeout: 2) { append("The scan did not go back to preset \(origin + 1). \(edits.reason)"); unsaved = true }
+                break
+            }
             scanning = i + 1
         }
-        // Edits made while a preset was refused stay where they are: going back would drop them.
-        if !unsaved, let back = try? await session.selectPreset(index: origin) { await applyState(back, presetLoad: true) }
+        // Edits on the preset that stayed loaded, or edits that can't be ruled out, stay: going back would drop them.
+        if !unsaved, complete || !dirtyForPrompt, let back = try? await session.selectPreset(index: origin) { await applyState(back, presetLoad: true) }
         complete = complete && self.session === session && listChanges == changes && listNumber == number   // a new session per connection, there after its first read
         if complete { usage = SlotUsage(captures: caps, cabs: cabs, date: Date()) }
         scanning = nil

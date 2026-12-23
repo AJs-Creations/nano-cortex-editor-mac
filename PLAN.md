@@ -92,7 +92,8 @@ needs only the pedal's EXIT+CAPTURE press.
 **Step:** review fixes · **Model:** Opus
 **Did:** a refused preset change says whether there are unsaved edits, and a backup or a restore stops there instead of trying again
 or going back. Loading the same preset again makes the values of its effects unknown until they are read. A report less than half a
-step away updates the exact value too. The slot scan doesn't go back over unsaved edits after a refusal either.
+step away updates the exact value too. The slot scan doesn't go back over unsaved edits after a refusal either, nor when
+it can't be read whether there are any.
 **Broke:** nothing. Nothing was sent to a real pedal.
 **Decisions:** #63, #64.
 **Next:** the same in the Electron edition, with #61 and #62; then a new full backup on the pedal.

@@ -103,10 +103,10 @@ final class RefusedPresetTests: XCTestCase {
     private func loads(_ rig: StoreRig, since from: Int) async -> [Int] {
         await rig.pedal.writes.dropFirst(from).filter { Frame.type(of: $0) == 29 }.compactMap { Frame.body(of: $0) }.map { Int(ProtoFields.parse($0).int(4) ?? 0) }
     }
-    private func checkEditIsThere(_ rig: StoreRig, file: StaticString = #filePath, line: UInt = #line) async throws {
+    private func checkEditIsThere(_ rig: StoreRig, muted: Bool = true, file: StaticString = #filePath, line: UInt = #line) async throws {
         let s = await rig.pedal.state
         XCTAssertEqual(s.amp[.gain], 99, "the edit is still on the pedal", file: file, line: line); XCTAssertTrue(s.dirty, file: file, line: line)
-        XCTAssertTrue(s.muteOutputs, "the output stays muted", file: file, line: line)
+        XCTAssertEqual(s.muteOutputs, muted, "the output stays muted", file: file, line: line)
         await rig.pedal.setHooks(FakePedal.Hooks())
         try await rig.until("unsaved in the editor", file: file, line: line) { rig.store.dirtyForPrompt }
     }
@@ -146,6 +146,18 @@ final class RefusedPresetTests: XCTestCase {
                 if preset == 15 { XCTAssertEqual(r.pauseState, unreadable ? "state_unconfirmed" : "dirty"); XCTAssertTrue(r.pauseReason?.contains("refused") == true, r.pauseReason ?? "none") }
                 else { XCTAssertTrue(r.originWarning?.contains("unsaved edits") == true, r.originWarning ?? "none") }
                 try await self.checkEditIsThere(rig)
+            }
+        }
+    }
+
+    /// The slot scan mutes nothing, but it doesn't go back to preset 1 over them either.
+    func testASlotScanStopsAtARefusalOverUnsavedEdits() async throws {
+        for unreadable in [false, true] {
+            try await StoreRig.with { rig in
+                try await self.prepare(rig, origin: 0); await self.refuseOnce(7, unreadable: unreadable, rig)
+                let from = await rig.sent(), complete = await rig.store.scanSlotUsage(); XCTAssertFalse(complete)
+                let sent = await self.loads(rig, since: from); XCTAssertEqual(sent, [0, 7], "no way back, state unreadable: \(unreadable)")
+                try await self.checkEditIsThere(rig, muted: false)
             }
         }
     }
