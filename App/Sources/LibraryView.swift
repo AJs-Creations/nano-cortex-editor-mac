@@ -616,7 +616,20 @@ private struct LibraryBrowserPane: View {
 
     @ViewBuilder
     private var backupsContent: some View {
-        if lib.backups.isEmpty {
+        if let err = lib.backupsError {
+            VStack(spacing: 8) {
+                Text("The pedal backups can’t be read")
+                    .font(Theme.font(15, .semibold))
+                    .foregroundStyle(Theme.text)
+                Text(err)
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.danger)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 340)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("lib-backups-error")
+        } else if lib.backups.isEmpty {
             VStack(spacing: 10) {
                 Text("No pedal backups yet")
                     .font(Theme.font(15, .semibold))

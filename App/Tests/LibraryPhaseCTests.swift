@@ -428,4 +428,140 @@ final class LibraryPhaseCAppTests: XCTestCase {
         let item = try XCTUnwrap(reloaded.presets.first { $0.name == "In Flight Import" })
         XCTAssertNil(item.folder, "Preset imported after selected folder deletion must land in All Presets (folder: nil)")
     }
+
+    // MARK: - 9. Refreshes that fail (review of PR #58)
+
+    /// Holds chosen disk reads until they are let through.
+    private actor ReadGate {
+        private var held: [LibraryController.DiskRead], arrived: [LibraryController.DiskRead] = []
+        init(_ held: [LibraryController.DiskRead]) { self.held = held }
+        func pass(_ read: LibraryController.DiskRead) async {
+            arrived.append(read)
+            while held.contains(read) { try? await Task.sleep(for: .milliseconds(2)) }
+        }
+        func open(_ read: LibraryController.DiskRead) { held.removeAll { $0 == read } }
+        func waits(_ read: LibraryController.DiskRead) -> Bool { arrived.contains(read) }
+    }
+    private func until(_ what: String, line: UInt = #line, _ ok: () async -> Bool) async throws {
+        let end = Date() + 5
+        while !(await ok()) {
+            guard Date() < end else { XCTFail("never came: \(what)", line: line); throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+    private func setMode(_ mode: Int, _ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    }
+    /// A library with a preset and a backup, both read, the backup selected.
+    private func loadedLibrary() async throws -> (lib: LibraryController, root: URL, backupId: String) {
+        let root = tempDir.appendingPathComponent("Nano Cortex Library", isDirectory: true)
+        let library = LibraryStore(rootURL: root)
+        _ = try library.savePreset(json: makePresetJSON(name: "Kept"))
+        let id = try library.createBackup(startedAt: Date(timeIntervalSince1970: 1766318400)).backupId
+        let lib = LibraryController(libraryStore: library)
+        lib.quickView = .backups
+        await lib.refreshAll()
+        XCTAssertEqual(lib.backups.map(\.backupId), [id])
+        await lib.loadBackupDetail(backupId: id)
+        XCTAssertEqual(lib.selectedBackupId, id)
+        return (lib, root, id)
+    }
+
+    func testAnUnreadableLibraryShowsNoOldBackupsAndSaysWhy() async throws {
+        let (lib, root, _) = try await loadedLibrary()
+        try setMode(0, root); defer { try? setMode(0o700, root) }
+        await lib.refreshAll()
+        XCTAssertNotNil(lib.loadError)
+        XCTAssertNotNil(lib.backupsError)
+        XCTAssertEqual(lib.backups, [])
+        XCTAssertNil(lib.selectedBackupId)
+        XCTAssertNil(lib.selectedBackupInspection)
+        // Readable again: both lists, no errors.
+        try setMode(0o700, root)
+        await lib.refreshAll()
+        XCTAssertNil(lib.loadError)
+        XCTAssertNil(lib.backupsError)
+        XCTAssertEqual(lib.presets.count, 1)
+        XCTAssertEqual(lib.backups.count, 1)
+    }
+
+    /// Only the backups fail: the presets stay, and it is an error, not "no backups yet".
+    func testUnreadableBackupsAreAnErrorOfTheirOwn() async throws {
+        let (lib, root, _) = try await loadedLibrary()
+        let folder = root.appendingPathComponent("backups", isDirectory: true)
+        try setMode(0, folder); defer { try? setMode(0o700, folder) }
+        await lib.refreshAll()
+        XCTAssertNil(lib.loadError)
+        XCTAssertEqual(lib.presets.count, 1)
+        XCTAssertNotNil(lib.backupsError)
+        XCTAssertEqual(lib.backups, [])
+        XCTAssertNil(lib.selectedBackupId)
+    }
+
+    /// The details of a backup that were still being read don't come back after the list dropped it.
+    func testDetailsOnTheirWayDoNotOutliveTheirBackup() async throws {
+        let (lib, root, id) = try await loadedLibrary()
+        let gate = ReadGate([.backupDetail(id)])
+        lib.beforeDiskRead = { await gate.pass($0) }
+        let details = Task { await lib.loadBackupDetail(backupId: id) }
+        try await until("the details read") { await gate.waits(.backupDetail(id)) }
+        XCTAssertTrue(lib.backupDetailLoading)
+        try setMode(0, root); defer { try? setMode(0o700, root) }
+        let refresh = Task { await lib.refreshAll() }
+        try await until("the refresh") { lib.loadError != nil && !lib.loading }
+        XCTAssertFalse(lib.backupDetailLoading)
+        try setMode(0o700, root)
+        await gate.open(.backupDetail(id)); await details.value; await refresh.value
+        XCTAssertNil(lib.selectedBackupId)
+        XCTAssertNil(lib.selectedBackupInspection)
+        XCTAssertNil(lib.backupDetailError)
+        XCTAssertFalse(lib.backupDetailLoading)
+    }
+
+    /// Two refreshes overlap and the older one fails, before or after the newer one is done: what counts is the newer one.
+    func testAnOlderFailureNeverHidesANewerSuccess() async throws {
+        for olderEndsFirst in [true, false] {
+            let (lib, root, id) = try await loadedLibrary()   // that was refresh 1
+            let gate = ReadGate([.refresh(2), .refresh(3)])
+            lib.beforeDiskRead = { await gate.pass($0) }
+            let older = Task { await lib.refreshAll() }
+            try await until("refresh 2") { await gate.waits(.refresh(2)) }
+            let newer = Task { await lib.refreshAll() }
+            try await until("refresh 3") { await gate.waits(.refresh(3)) }
+            func fail() async throws { try setMode(0, root); await gate.open(.refresh(2)); await older.value; try setMode(0o700, root) }
+            func succeed() async { await gate.open(.refresh(3)); await newer.value }
+            if olderEndsFirst {
+                try await fail()
+                XCTAssertEqual(lib.selectedBackupId, id, "the newer one decides")
+                XCTAssertTrue(lib.loading)
+                await succeed()
+            } else {
+                await succeed()
+                try await fail()
+            }
+            XCTAssertNil(lib.loadError, "older first: \(olderEndsFirst)")
+            XCTAssertNil(lib.backupsError)
+            XCTAssertEqual(lib.presets.count, 1)
+            XCTAssertEqual(lib.backups.map(\.backupId), [id])
+            XCTAssertEqual(lib.selectedBackupId, id)
+            XCTAssertFalse(lib.loading)
+            try FileManager.default.removeItem(at: root)
+        }
+    }
+
+    /// The other way round: a newer failure stays, whatever an older read still brings.
+    func testAnOlderSuccessNeverHidesANewerFailure() async throws {
+        let (lib, root, _) = try await loadedLibrary()
+        let gate = ReadGate([.refresh(2)])
+        lib.beforeDiskRead = { await gate.pass($0) }
+        let older = Task { await lib.refreshAll() }
+        try await until("refresh 2") { await gate.waits(.refresh(2)) }
+        try setMode(0, root); defer { try? setMode(0o700, root) }
+        await lib.refreshAll()
+        try setMode(0o700, root)
+        await gate.open(.refresh(2)); await older.value
+        XCTAssertNotNil(lib.loadError)
+        XCTAssertNotNil(lib.backupsError)
+        XCTAssertEqual(lib.backups, [])
+    }
 }
