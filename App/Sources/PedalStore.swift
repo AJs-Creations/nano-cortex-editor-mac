@@ -643,7 +643,7 @@ final class PedalStore {
             guard !told(positionsRefusal(since: seen)), await stopAnyAudition("the preset switch"), !told(positionsRefusal(since: seen)), saved == nil || covers(saved!, "the preset was not changed") else { return false }
             let load = loads.began(expecting: index); defer { finishLoad(load) }
             do { return await applyState(try await session.selectPreset(index: index), presetLoad: true) }
-            catch { append("Preset change failed: \(error)"); return false }
+            catch { append("Preset change failed: \(error)"); if let no = error as? PresetRefused { toast("\(no)") }; return false }
         }
     }
     /// A footswitch (or MIDI) loaded another preset: the session asks for its state. If that answer is lost, ask again.
@@ -738,7 +738,7 @@ final class PedalStore {
             append("Discarded the edits to preset \(index + 1)")
             toast("Edits discarded; preset \(index + 1) reloaded")
             return true
-        } catch { append("Discard failed: \(error)"); return false }
+        } catch { append("Discard failed: \(error)"); if let no = error as? PresetRefused { toast("\(no)") }; return false }
     }
     /// The question's "Save and switch".
     func saveAndSwitch(_ index: Int) {

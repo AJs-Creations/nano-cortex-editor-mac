@@ -498,7 +498,7 @@ public enum PresetExporter {
                     var paramEntries: [(String, OrderedJSON)] = []
                     for (i, p) in model.params.enumerated() {
                         let val = i < block.values.count ? block.values[i] : p.defaultValue
-                        let raw = sig9(Double(FXParams.normalized(val, meta: p.meta)))
+                        let raw = sig9(Double(block.float(at: i) ?? FXParams.normalized(val, meta: p.meta)))   // the pedal’s own float while it has not been changed
                         switch p.meta {
                         case .options(let opts)?:
                             let idx = max(0, min(opts.count - 1, Int(val.rounded())))

@@ -1064,6 +1064,7 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
     private func loadAndSettleOnMain(_ number: Int, timeout: TimeInterval, retries: Int, originRestore: Bool) async -> BackupPresetReadResult {
         guard let store else { return BackupPresetReadResult(ok: false, error: "Pedal disconnected.") }
         let index = number - 1
+        var why: String?   // what the pedal said, if anything: then it did respond
         for attempt in 0...max(0, retries) {
             guard store.connected, store.session === session else {
                 return BackupPresetReadResult(ok: false, error: "Pedal disconnected.")
@@ -1093,9 +1094,11 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                     return BackupPresetReadResult(ok: false, error: "Pedal disconnected.")
                 }
                 guard st.presetIndex == index else {
+                    why = "The pedal stayed on preset \(st.presetIndex + 1) instead of loading preset \(number)."
                     store.finishLoad(load)
                     continue
                 }
+                why = nil
                 let applied = await store.applyState(st, presetLoad: true)
                 store.finishLoad(load)
                 guard applied, store.connected, store.session === session, store.state?.presetIndex == index else {
@@ -1114,10 +1117,11 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                 if settled.ok { return settled }
             } catch {
                 store.finishLoad(load)
+                if let no = error as? PresetRefused { why = "\(no)" }
                 store.append("Backup preset load \(number) failed: \(error)")
             }
         }
-        return BackupPresetReadResult(ok: false, error: "Preset \(number) did not respond in time.")
+        return BackupPresetReadResult(ok: false, error: why ?? "Preset \(number) did not respond in time.", refused: why != nil)
     }
 
     func settleCurrentPreset(_ number: Int, timeout: TimeInterval, retries: Int) async -> BackupPresetReadResult {

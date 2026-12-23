@@ -88,6 +88,15 @@ needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
 
+### 2026-12-22 — Presets on IIA / IIB, refusals and raw effect values
+**Step:** follow-up to the pedal session of 2026-12-22 · **Model:** Opus
+**Did:** a preset change sends field 9 = 4 for presets on IIA and IIB, which firmware 2.3.0 refuses with 2 and 3. A refusal is an
+error of its own that names the preset asked for and the one still loaded, in the editor, a backup and a restore. The fake pedal
+refuses 2 and 3 with the recorded bytes. Exports and backups carry the pedal's own effect floats.
+**Broke:** nothing. Nothing was sent to a real pedal.
+**Decisions:** #61, #62.
+**Next:** the same two fixes in the Electron edition; then a new full backup on the pedal (8 and 16 were missing).
+
 ### 2026-12-19 — 1.3.1 prepared
 **Step:** release · **Model:** Opus
 **Did:** version and a changelog section for users (it becomes the release notes and the update window's text). Fixes only since

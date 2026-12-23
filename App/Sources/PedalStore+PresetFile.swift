@@ -789,6 +789,7 @@ extension PedalStore {
                 }
 
                 var b = Block(model: model, on: on, values: uiValues, unknownId: nil, preset: sound.preset)
+                b.take(wire: wireFloats)   // as they went out: a new export says the same
                 // Only bypassed effects whose writes ALL succeeded keep local written values as display/re-export memory
                 // (they cannot be read back); failed writes or active effects stay unloaded so failed values are never exported as known.
                 b.loaded = !on && !unread && slotWriteOk

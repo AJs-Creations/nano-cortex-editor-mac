@@ -1089,10 +1089,13 @@ public struct BackupListAndLibraryResult: Sendable {
 public struct BackupPresetReadResult: Equatable, Sendable {
     public var ok: Bool
     public var error: String?
+    /// The pedal did answer: it refused the change, or stayed on another preset. `error` says which.
+    public var refused: Bool
 
-    public init(ok: Bool, error: String? = nil) {
+    public init(ok: Bool, error: String? = nil, refused: Bool = false) {
         self.ok = ok
         self.error = error
+        self.refused = refused
     }
 }
 
@@ -2193,7 +2196,7 @@ public enum BackupRunner {
                     originRestoreWarning = "Unsaved edits appeared while returning to origin Preset \(originPreset); Mute Guitar Output was kept ON for safety."
                     errors.append(BackupErrorEntry(preset: originPreset, message: originRestoreWarning!))
                 } else if !originRestored {
-                    originRestoreWarning = "Could not return to origin Preset \(originPreset); Mute Guitar Output was kept ON for safety. Switch back to your preset and check Mute before playing."
+                    originRestoreWarning = "Could not return to origin Preset \(originPreset); Mute Guitar Output was kept ON for safety. Switch back to your preset and check Mute before playing." + (backRes.refused ? backRes.error.map { " " + $0 } ?? "" : "")
                     errors.append(BackupErrorEntry(preset: originPreset, message: originRestoreWarning!))
                 }
             }

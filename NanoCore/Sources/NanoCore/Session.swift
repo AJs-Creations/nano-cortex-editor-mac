@@ -973,12 +973,14 @@ public actor Session {
         try await statesFromNow(timeout: timeout).last!
     }
 
+    /// Loads a preset and reads its state. Throws `PresetRefused` when the pedal says no; which preset it is on is asked first then.
     public func selectPreset(index: Int, timeout: TimeInterval = 5) async throws -> StateDump {
         let wasUnread = presetUnread
         let prevLoaded = loadedIndex
         cancelFXParamReads()   // a read for the old preset must not land on the new one
         presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
-        do { _ = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30, timeout: timeout) }
+        let answer: [UInt8]
+        do { answer = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30, timeout: timeout) }
         catch TransportError.notSent(let label) {
             // Round-3 P1 (5): Switch was proven never submitted — restore prior presetUnread & loadedIndex so edits/Save still work!
             presetUnread = wasUnread
@@ -986,8 +988,16 @@ public actor Session {
             throw TransportError.notSent(label)
         }
         catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
+        guard Messages.presetChangeAccepted(answer) else {
+            loadedIndex = nil   // not the one asked for; edits wait for the state (`presetUnread`)
+            let refusal = PresetRefused(requested: index, reported: try? await requestState(timeout: timeout).presetIndex)
+            emit.yield(.log("Preset change \(index + 1): \(refusal)"))
+            throw refusal
+        }
         do {
-            return try await requestState(timeout: timeout)
+            let state = try await requestState(timeout: timeout)
+            if state.presetIndex != index { emit.yield(.log("Preset change \(index + 1): the pedal accepted it, but reports preset \(state.presetIndex + 1)")) }
+            return state
         } catch TransportError.notSent(let label) {
             // Round-4 P0 (2): Type-29 already succeeded on the pedal! Never let a follow-up type-1 `notSent`
             // (e.g., queued state-read timeout) mask the sent preset switch or look like an unsent switch!

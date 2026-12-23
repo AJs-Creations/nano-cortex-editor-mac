@@ -258,10 +258,10 @@ public actor Trial {
     func load(_ preset: Int) async throws -> StateDump {
         try await proceed()
         let f = before.footswitches
-        var footswitch = f.slot(holding: preset)?.rawValue ?? 4
+        var footswitch = f.slot(holding: preset)?.presetChangeSlot ?? FootswitchSlot.onNone
         if preset == before.activePreset {   // as it was chosen before the run: state field 40, left out for the first footswitch
             let was = Int(min(ProtoFields.parse(Hex.bytes(before.preset.state)).int(40) ?? 0, 4))
-            if was == 4 || FootswitchSlot(rawValue: was).map({ f[$0] == preset }) == true { footswitch = was }
+            if was == 4 || FootswitchSlot(rawValue: was).map({ f[$0] == preset }) == true { footswitch = FootswitchSlot(rawValue: was)?.presetChangeSlot ?? was }
         }
         try await stillMuted()
         let now = try await state()

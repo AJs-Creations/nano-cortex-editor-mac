@@ -28,6 +28,16 @@ public enum TransportError: Error, Sendable { case notConnected, timeout(String)
     case otherAnswer
 }
 
+/// The pedal answered a preset change with a no (type 30 without field 4 = 1). `reported`: the preset it said it is on when asked
+/// right after, nil when that could not be read. Both are 0-based; the text counts from 1.
+public struct PresetRefused: Error, Equatable, Sendable, CustomStringConvertible {
+    public let requested: Int, reported: Int?
+    public init(requested: Int, reported: Int?) { self.requested = requested; self.reported = reported }
+    public var description: String {
+        "The pedal refused to load preset \(requested + 1)" + (reported.map { $0 == requested ? "." : "; it is still on preset \($0 + 1)." } ?? "; which preset it is on could not be read.")
+    }
+}
+
 /// Fan-out of notification packets to any number of per-session streams.
 public final class NotificationHub: @unchecked Sendable {
     private let lock = NSLock()

@@ -23,6 +23,10 @@ public enum FootswitchSlot: Int, CaseIterable, Sendable {
     public var stateField: Int { [14, 15, 38, 39][rawValue] }
     /// Field of the type-29 message (preset change / assignment) for this slot.
     public var presetSlotsField: Int { 5 + rawValue }
+    /// Field 9 of a preset change to a preset on this slot. The phone app sent the slot, 0–3, on firmware 2.2.1. 2.3.0 refuses
+    /// 2 and 3 and loads the same presets with 4, "on none" (hardware, 2026-12-22, PROTOCOL-NOTES §10); it takes 0 and 1.
+    public var presetChangeSlot: Int { self == .iia || self == .iib ? Self.onNone : rawValue }
+    public static let onNone = 4
     public init?(label: String) { guard let s = FootswitchSlot.allCases.first(where: { $0.label.lowercased() == label.lowercased() }) else { return nil }; self = s }
 }
 
@@ -34,7 +38,7 @@ public struct Footswitches: Equatable, Sendable {
         get { [ia, ib, iia, iib][slot.rawValue] }
         set { switch slot { case .ia: ia = newValue; case .ib: ib = newValue; case .iia: iia = newValue; case .iib: iib = newValue } }
     }
-    /// The first slot holding `preset`, as the official app picks field 9 of a preset change (nil = on none).
+    /// The first slot holding `preset` (nil = on none).
     public func slot(holding preset: Int) -> FootswitchSlot? { FootswitchSlot.allCases.first { self[$0] == preset } }
     /// Fields 5–8 of a type-29 message the pedal sends when a footswitch changes the preset.
     public static func fromPresetSlots(_ f: ProtoFields) -> Footswitches {

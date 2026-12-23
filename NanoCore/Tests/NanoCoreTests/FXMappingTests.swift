@@ -466,6 +466,40 @@ final class FXMappingTests: XCTestCase {
     }
 }
 
+/// The pedal's own floats beside the values shown (`FXSlotState.float(at:)`).
+final class PedalFloatTests: XCTestCase {
+    private let model = Models.post2.first { $0.name == "Analog Delay" }!, sync = Models.post2.first { $0.name == "Analog Delay" }!.params.firstIndex { $0.name == "Sync Note" }!
+    private func read() -> FXSlotState {
+        var f = model.defaultWireFloats; f[model.params[sync].wireIndex] = 0.5; f[0] = 0.12345
+        var b = FXSlotState(model: model, on: true, preset: 3); b.applyRead(f, preset: 3); return b
+    }
+    func testAReadIsKeptExactlyAndSaved() {
+        let b = read(); XCTAssertEqual(b.values[sync], 7); XCTAssertEqual(b.float(at: sync), 0.5); XCTAssertEqual(b.float(at: 0), 0.12345)
+        XCTAssertEqual(b.floatsToSave?[model.params[sync].wireIndex], 0.5)
+        var saved = FXSavedValues(); saved.save(b.floatsToSave!, pedal: "p", preset: 3, slot: .post2, model: model)
+        var off = FXSlotState(model: model, on: false, preset: 3); XCTAssertTrue(off.applySaved(saved.entry(pedal: "p", preset: 3, slot: .post2, model: model), preset: 3))
+        XCTAssertEqual(off.float(at: sync), 0.5); XCTAssertFalse(off.valuesKnown(preset: 3), "still only shown")
+    }
+    func testOnlyTheChangedValueLosesIts() {
+        var b = read(); b.set(7, at: sync, preset: 3); XCTAssertEqual(b.float(at: sync)!, 7.0 / 13, accuracy: 1e-6, "the same value, but set here"); XCTAssertEqual(b.float(at: 0), 0.12345)
+        b = read(); b.values[sync] = 8; b.values[sync] = 7; XCTAssertEqual(b.float(at: sync)!, 7.0 / 13, accuracy: 1e-6)
+        b = read(); b.set(7, at: sync, preset: 3, float: 0.55); XCTAssertEqual(b.float(at: sync), 0.55)
+        b = read(); b.reset(preset: 4); XCTAssertEqual(b.float(at: sync), 0); XCTAssertEqual(b, FXSlotState(model: model, on: true, preset: 4))
+        b = read(); b.choose(model, preset: 3); XCTAssertEqual(b.float(at: 0), 0.5)
+    }
+    func testNumbersOutsideTheScaleAreNotKept() {
+        for odd in [Float.nan, .infinity, -0.1, 1.5] {
+            var f = model.defaultWireFloats; f[0] = odd
+            var b = FXSlotState(model: model, on: true, preset: 3); b.applyRead(f, preset: 3)
+            XCTAssertTrue((0...1).contains(b.float(at: 0)!), "\(odd)"); XCTAssertEqual(b, b)
+        }
+    }
+    /// A reply that ends early leaves the rest as it was, floats too.
+    func testAShortReadKeepsTheRest() {
+        var b = read(); b.applyRead([0.25], preset: 3); XCTAssertEqual(b.float(at: 0), 0.25); XCTAssertEqual(b.float(at: sync), 0.5)
+    }
+}
+
 /// Thread-safe list of FX replies seen by a listener task.
 final class FXReplyLog: @unchecked Sendable {
     private let lock = NSLock()

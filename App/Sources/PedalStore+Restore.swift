@@ -1238,6 +1238,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
 
         let wasLoadingBefore = store.loads.loading
         var sentAny = false
+        var why: String?   // what the pedal said, if anything: then it did respond
         for _ in 0...max(0, retries) {
             // Re-check dynamic switch guard (live Mute ON + !dirty + !cancelled + connected) BEFORE EVERY attempt & retry!
             if let abortCode = await canSwitch() {
@@ -1309,9 +1310,11 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                     return handlePostSendAbort(code: keepDirty ? "dirty" : "cancelled", message: "Restore stopped before applying Preset \(number).", preserveDirty: keepDirty)
                 }
                 guard st.presetIndex == index else {
+                    why = "The pedal stayed on preset \(st.presetIndex + 1) instead of loading preset \(number)."
                     store.finishLoad(load)
                     continue
                 }
+                why = nil
                 let applied = await store.applyState(st, presetLoad: true)
                 store.finishLoad(load)
                 guard applied, store.connected, store.session === session, store.state?.presetIndex == index else {
@@ -1357,10 +1360,11 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 // type-1 timed out!) — keep `loads.loading == true` (NEVER unlock stale old preset) and mark sentAny!
                 sentAny = true
                 store.reorder.knowledge.readFailed()
+                if let no = error as? PresetRefused { why = "\(no)" }
                 store.append("Restore preset load \(number) failed: \(error)")
             }
         }
-        return RestoreSwitchResult(ok: false, sentSwitch: sentAny, error: "Preset \(number) did not respond in time.")
+        return RestoreSwitchResult(ok: false, sentSwitch: sentAny, code: why == nil ? nil : "refused", error: why ?? "Preset \(number) did not respond in time.")
     }
 
     /// Fresh unanimous origin verification using `Session.statesFromNow` + fresh metadata list!
@@ -2081,7 +2085,7 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             readState = try await session.selectPreset(index: index, timeout: timeout)
             guard store.connected, store.session === session, readState.presetIndex == index else {
                 store.reorder.knowledge.readFailed()
-                return RestoreReadBackResult(ok: false, error: "Could not reload Preset \(number) from flash.")
+                return RestoreReadBackResult(ok: false, error: "Could not reload Preset \(number) from flash." + (readState.presetIndex == index ? "" : " The pedal is on preset \(readState.presetIndex + 1)."))
             }
             func handleReloadAbort(code: String, message: String, preserveDirty: Bool) -> RestoreReadBackResult {
                 if preserveDirty { store.dirty = true }
