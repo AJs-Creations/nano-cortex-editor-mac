@@ -104,8 +104,20 @@ final class RestoreTests: XCTestCase {
         name: String,
         gainRaw: Int = 111,
         tempoBpm: Double = 120.0,
-        pre2BypassedUnread: Bool = true
+        pre2BypassedUnread: Bool = true,
+        cabChanges: [String: JSONValue] = [:]
     ) -> JSONValue {
+        let cab: [String: JSONValue] = [
+            "on": .bool(true),
+            "source": .string("factory"),
+            "name": .string("412 V30"),
+            "slotHint": .number(1),
+            "mic": .string("Dynamic 57"),
+            "position": .number(3),
+            "level": .object(["value": .number(-10.0), "unit": .string("dB"), "raw": .number(Cab.levelDbToNormalized(-10.0))]),
+            "highPass": .object(["value": .number(20.0), "unit": .string("Hz"), "raw": .number(Cab.highPassToNormalized(20.0))]),
+            "lowPass": .object(["value": .number(20000.0), "unit": .string("Hz"), "raw": .number(Cab.lowPassToNormalized(20000.0))]),
+        ]
         var pre2: [String: JSONValue] = [
             "id": .number(27),
             "model": .string("Green 808"),
@@ -137,17 +149,7 @@ final class RestoreTests: XCTestCase {
                 "slotHint": .number(1),
                 "volume": .object(["value": .number(0.0), "unit": .string("dB"), "raw": .number(127)]),
             ]),
-            "cab": .object([
-                "on": .bool(true),
-                "source": .string("factory"),
-                "name": .string("412 V30"),
-                "slotHint": .number(1),
-                "mic": .string("Dynamic 57"),
-                "position": .number(3),
-                "level": .object(["value": .number(-10.0), "unit": .string("dB"), "raw": .number(Cab.levelDbToNormalized(-10.0))]),
-                "highPass": .object(["value": .number(20.0), "unit": .string("Hz"), "raw": .number(Cab.highPassToNormalized(20.0))]),
-                "lowPass": .object(["value": .number(20000.0), "unit": .string("Hz"), "raw": .number(Cab.lowPassToNormalized(20000.0))]),
-            ]),
+            "cab": .object(cab.merging(cabChanges) { $1 }),
             "effects": .object([
                 "pre1": .object([
                     "id": .number(27),
@@ -1927,6 +1929,79 @@ final class RestoreTests: XCTestCase {
             XCTAssertEqual(res.counts.failed, 1)
             XCTAssertFalse(rig.store.restore.applyingPreset)
             XCTAssertTrue(rig.store.dirty)
+        }
+    }
+
+    // MARK: - Unread cab tone
+
+    private static let unreadTone: [String: JSONValue] = [
+        "level": ["value": .number(0), "unit": "dB"], "highPass": ["value": .number(20), "unit": "Hz"],
+        "lowPass": ["value": .number(20000), "unit": "Hz"], "x-toneUnread": .bool(true),
+    ]
+
+    /// Restores preset 1 on a pedal whose presets hold -9 dB, 150 Hz and 6000 Hz. Gives its outcome, the cab tone fields written,
+    /// and the pedal's state with the restored preset loaded again.
+    private func restoreFirstPreset(_ rig: StoreRig, cab: [String: JSONValue]) async throws -> (RestoreSlotOutcome, [Int], DemoState) {
+        await rig.pedal.mutate { $0.cabLevelDb = -9; $0.cabHighPassHz = 150; $0.cabLowPassHz = 6000 }
+        await rig.pedal.rememberPresets()
+        rig.store.restore.settleMs = 5
+        rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+        let validated = try makeBackupOnDisk(rig: rig, usedPresets: [1: makePresetJSON(name: "Cab Tone", gainRaw: 90, cabChanges: cab)])
+        let before = await rig.sent()
+        let res = await rig.store.runMutedRestore(
+            validatedBackup: validated,
+            options: RestoreOptions(mode: .selected, selectedSlots: [1], restoreSlots: false, restoreFootswitches: false)
+        )
+        XCTAssertEqual(res.phase, .done, res.error ?? "")
+        let outcome = try XCTUnwrap(res.slotOutcomes.first { $0.number == 1 }).outcome
+        let writes = await rig.cabToneWrites(since: before)
+        await rig.pedal.pressFootswitch(to: 0)
+        return (outcome, writes, await rig.pedal.state)
+    }
+
+    func testRestoreNeverWritesUnreadCabTone() async throws {
+        let cases: [(String, [String: JSONValue], Int)] = [
+            ("cab in a slot", [:], 1),
+            ("library cab that is also in a slot", ["fromLibrary": .bool(true)], 1),
+            ("cab off", ["on": .bool(false)], 0),
+        ]
+        for (what, changes, slot) in cases {
+            try await StoreRig.with { rig in
+                let (outcome, writes, st) = try await restoreFirstPreset(rig, cab: Self.unreadTone.merging(changes) { $1 })
+                XCTAssertEqual(writes, [], "\(what): no cab level, high pass or low pass may be sent")
+                XCTAssertEqual(outcome.status, .verifiedWithWarnings, "\(what): \(outcome)")
+                XCTAssertEqual(outcome.diffs, [], what)
+                XCTAssertEqual(outcome.warnings.filter { $0.contains("Cab level and filters were unread") }.count, 1, "\(what): \(outcome.warnings)")
+                XCTAssertEqual(st.presetNames[0], "Cab Tone", what)
+                XCTAssertEqual(st.cabSlot, slot, what)
+                XCTAssertEqual(st.cabLevelDb, -9, accuracy: 0.1, what)
+                XCTAssertEqual(st.cabHighPassHz, 150, accuracy: 1, what)
+                XCTAssertEqual(st.cabLowPassHz, 6000, accuracy: 10, what)
+            }
+        }
+    }
+
+    /// The second try after a mismatch doesn't write it either.
+    func testRestoreRetryNeverWritesUnreadCabTone() async throws {
+        try await StoreRig.with { rig in
+            rig.store.restore.testHookMismatchOnce = (slot: 1, ampGainDelta: 5)
+            let (outcome, writes, st) = try await restoreFirstPreset(rig, cab: Self.unreadTone)
+            XCTAssertEqual(outcome.retries, 1, "\(outcome)")
+            XCTAssertEqual(outcome.status, .verifiedWithWarnings, "\(outcome)")
+            XCTAssertEqual(writes, [])
+            XCTAssertEqual(st.cabLevelDb, -9, accuracy: 0.1)
+        }
+    }
+
+    func testRestoreStillWritesKnownCabTone() async throws {
+        try await StoreRig.with { rig in
+            let (outcome, writes, st) = try await restoreFirstPreset(rig, cab: [:])
+            XCTAssertEqual(writes, [5, 6, 7])
+            XCTAssertEqual(outcome.diffs, [])
+            XCTAssertFalse(outcome.warnings.contains { $0.contains("Cab level and filters were unread") })
+            XCTAssertEqual(st.cabLevelDb, -10, accuracy: 0.1)
+            XCTAssertEqual(st.cabHighPassHz, 20, accuracy: 1)
+            XCTAssertEqual(st.cabLowPassHz, 20000, accuracy: 10)
         }
     }
 }

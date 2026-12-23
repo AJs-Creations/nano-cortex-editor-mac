@@ -876,6 +876,72 @@ final class PresetFileTests: XCTestCase {
             XCTAssertFalse(rig.store.importingPreset)
         }
     }
+
+    /// The hand-written example (cab "412 V30", which sits in cab slot 1) with changes to its `cab`; a nil removes the key.
+    private func handWritten(cab changes: [String: JSONValue?]) throws -> Data {
+        guard case .object(var root) = try JSONValue.parse(formatExample("hand-written.nano-preset.json")),
+              case .object(var preset)? = root["preset"], case .object(var cab)? = preset["cab"] else { throw CancellationError() }
+        for (key, value) in changes { cab[key] = value }
+        preset["cab"] = .object(cab); root["preset"] = .object(preset)
+        return Data(JSONValue.object(root).pretty.utf8)
+    }
+    private static let unreadTone: [String: JSONValue?] = [
+        "level": ["value": .number(0), "unit": "dB"], "highPass": ["value": .number(20), "unit": "Hz"],
+        "lowPass": ["value": .number(20000), "unit": "Hz"], "x-toneUnread": .bool(true),
+    ]
+
+    /// A preset marked `x-toneUnread` never sends its placeholders (0 dB, 20 Hz, 20000 Hz), whatever happens to its cab.
+    func testUnreadCabToneIsNeverWrittenOnImport() async throws {
+        let cases: [(String, [String: JSONValue?], PresetImportOptions, Int)] = [
+            ("cab in a slot", [:], .init(), 1),
+            ("library cab that is also in a slot", ["fromLibrary": .bool(true)], .init(), 1),
+            ("cab off", ["on": .bool(false)], .init(), 0),
+            ("missing cab, kept", ["name": "Nowhere Cab", "source": "unknown"], .init(), 2),
+            ("missing cab, switched off", ["name": "Nowhere Cab", "source": "unknown"], .init(missingCab: .bypass), 0),
+        ]
+        for (what, changes, options, wantSlot) in cases {
+            try await StoreRig.with { rig in
+                rig.store.importSettleMs = 5
+                await rig.pedal.mutate { $0.cabSlot = 2; $0.cabLevelDb = -9; $0.cabHighPassHz = 150; $0.cabLowPassHz = 6000 }
+                _ = await rig.store.refreshState()
+                try await rig.settled()
+                let data = try handWritten(cab: Self.unreadTone.merging(changes) { $1 })
+                let before = await rig.sent()
+                let report = await rig.store.importPreset(data: data, fileName: "unread.nano-preset.json", options: options, showReportSheet: false)
+                let writes = await rig.cabToneWrites(since: before)
+                XCTAssertEqual(writes, [], "\(what): no cab level, high pass or low pass may be sent")
+                let st = await rig.pedal.state
+                XCTAssertEqual(st.cabSlot, wantSlot, what)
+                XCTAssertEqual(st.cabLevelDb, -9, accuracy: 0.1, what)
+                XCTAssertEqual(st.cabHighPassHz, 150, accuracy: 1, what)
+                XCTAssertEqual(st.cabLowPassHz, 6000, accuracy: 10, what)
+                XCTAssertEqual(report.status, .appliedWithWarnings, what)
+                XCTAssertFalse(report.mismatches.contains { $0.field.hasPrefix("Cab") }, "\(what): \(report.mismatches)")
+                XCTAssertEqual(report.unverifiedReadbacks, [], what)
+                XCTAssertEqual(report.unapplied.filter { $0.contains("Cab level and filters were unread") }.count, 1, "\(what): \(report.unapplied)")
+            }
+        }
+    }
+
+    /// A preset that knows its cab tone still sets all three.
+    func testKnownCabToneIsStillWrittenOnImport() async throws {
+        for on in [true, false] {
+            try await StoreRig.with { rig in
+                rig.store.importSettleMs = 5
+                await rig.pedal.mutate { $0.cabLevelDb = -9; $0.cabHighPassHz = 150; $0.cabLowPassHz = 6000 }
+                let data = try handWritten(cab: ["on": .bool(on)])
+                let before = await rig.sent()
+                let report = await rig.store.importPreset(data: data, fileName: "known.nano-preset.json", showReportSheet: false)
+                let writes = await rig.cabToneWrites(since: before)
+                XCTAssertEqual(writes, [5, 6, 7], "cab on: \(on)")
+                let st = await rig.pedal.state
+                XCTAssertEqual(st.cabLevelDb, 0, accuracy: 0.1)
+                XCTAssertEqual(st.cabHighPassHz, 80, accuracy: 1)
+                XCTAssertEqual(st.cabLowPassHz, 9000, accuracy: 10)
+                XCTAssertFalse(report.unapplied.contains { $0.contains("Cab level and filters were unread") })
+            }
+        }
+    }
 }
 
 private actor AsyncSemaphore {
