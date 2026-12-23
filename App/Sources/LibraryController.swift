@@ -114,6 +114,8 @@ final class LibraryController {
     var exportDraft: LibraryExportDraft? = nil
 
     @ObservationIgnored private var searchDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var refreshSeq: UInt64 = 0
+    @ObservationIgnored private var refreshShown: UInt64 = 0
     @ObservationIgnored private var detailReqSeq: UInt64 = 0
     @ObservationIgnored private var backupReqSeq: UInt64 = 0
     /// Serializes rapid consecutive metadata mutations so overlapping tag/favorite/folder/note edits never clobber one another.
@@ -204,7 +206,10 @@ final class LibraryController {
 
     // MARK: - Refresh & Load Details (100% Offline)
 
+    /// Refreshes can overlap (a tab that opens while a backup ends): a read that began earlier never replaces a later one.
     func refreshAll(keepSelection: Bool = true) async {
+        refreshSeq &+= 1
+        let seq = refreshSeq
         loading = true
         loadError = nil
         let store = self.libraryStore
@@ -214,6 +219,8 @@ final class LibraryController {
                 let bk = (try? store.listBackups()) ?? []
                 return (b, bk)
             }.value
+            guard seq > refreshShown else { return }
+            refreshShown = seq
             presets = browse.presets
             folders = browse.folders
             backups = backupList
@@ -232,10 +239,12 @@ final class LibraryController {
             }
             loaded = true
         } catch {
+            guard seq > refreshShown else { return }
+            refreshShown = seq
             loadError = error.localizedDescription
             loaded = true
         }
-        loading = false
+        if seq == refreshSeq { loading = false }
 
         if let id = selectedPresetId {
             await loadPresetDetail(id: id)

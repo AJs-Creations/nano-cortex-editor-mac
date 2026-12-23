@@ -62,4 +62,36 @@ final class EmptyPresetTests: XCTestCase {
         XCTAssertTrue(s.presetIsEmpty(5)); XCTAssertEqual(s.captureName, capture); XCTAssertEqual(s.cab.name, cab)
         XCTAssertFalse(s.captureOn); XCTAssertNil(s.captureSlot); XCTAssertFalse(s.cab.on); XCTAssertEqual(s.cab.slot, 0); await rig.close()
     }
+
+    // MARK: Right after a delete, when the list still names the old capture and cab (firmware 2.3.0, 2026-12-23)
+
+    /// As on that pedal: 31 presets in use (one of them called "Empty"), 60 and 61 among them.
+    private func thirtyOneUsed(_ rig: StoreRig) async throws {
+        await rig.pedal.mutate { p in
+            for i in 0..<64 { p.presetNames[i] = i < 27 ? "Used \(i + 1)" : "" }
+            p.presetNames[59] = "Gone 60"; p.presetNames[60] = "Gone 61"; p.presetNames[61] = "Empty"; p.presetNames[62] = "Used 63"
+        }
+        await rig.pedal.rememberPresets(); await rig.pedal.letDeletesLeaveNames(inList: true)
+        let listed = await rig.store.readTheList(); XCTAssertTrue(listed); _ = await rig.store.refreshState(); await rig.store.readMonitoring(); try await rig.settled()
+    }
+    private func used(_ s: PedalStore) -> [Int] { s.presetNames.indices.filter { !s.presetLooksEmpty($0) } }
+
+    func testAJustDeletedPresetIsFreeEverywhere() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store; try await self.thirtyOneUsed(rig); XCTAssertEqual(self.used(s).count, 31)
+            for i in [59, 60] { let why = await s.deletePreset(index: i); XCTAssertNil(why) }
+            let listed = await s.readTheList(); XCTAssertTrue(listed)
+            XCTAssertEqual(self.used(s), Array(0..<27) + [61, 62], "29 of 64")
+            // The Save as sheet warns about, and the row menu names, only what is in use.
+            for i in [59, 60] { XCTAssertTrue(s.presetIsEmpty(i)); XCTAssertEqual(s.presetName(i), "Empty"); XCTAssertNil(s.storedName(i)) }
+            XCTAssertFalse(s.presetIsEmpty(61), "in use, and called Empty"); XCTAssertEqual(s.storedName(61), "Empty")
+            // A backup leaves them out.
+            s.backup.timing = BackupTiming(); await rig.pedal.clearLoadedPresets()
+            let r = await s.runMutedBackup(); XCTAssertTrue(r.ok, r.error ?? ""); XCTAssertEqual(r.counts, BackupCounts(ok: 29, empty: 35, partial: 0, failed: 0))
+            let loaded = await rig.pedal.loadedPresets; XCTAssertTrue(Set(loaded).isDisjoint(with: [59, 60]))
+            // A new sound in one of them, and it is in use again.
+            let why = await s.saveAs(index: 59, name: "Back again"); XCTAssertNil(why); let again = await s.readTheList(); XCTAssertTrue(again)
+            XCTAssertFalse(s.presetIsEmpty(59)); XCTAssertEqual(s.presetName(59), "Back again"); XCTAssertEqual(self.used(s).count, 30)
+        }
+    }
 }

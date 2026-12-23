@@ -245,6 +245,32 @@ final class RestoreTests: XCTestCase {
         }
     }
 
+    /// Firmware 2.3.0 keeps the old capture and cab names in the list entry of a preset it just deleted (hardware, 2026-12-23):
+    /// the restore called 60 and 61 failed though they were gone.
+    func testClearedPresetsWhoseEntryKeepsOldNamesAreVerifiedEmpty() async throws {
+        try await StoreRig.with { rig in
+            await rig.pedal.rememberPresets()
+            await rig.pedal.letDeletesLeaveNames(inList: true)
+            rig.store.restore.settleMs = 5
+            rig.store.restore.timing = RestoreTiming(muteTimeoutSeconds: 2, presetTimeoutSeconds: 3, listTimeoutSeconds: 4)
+            let validated = try makeBackupOnDisk(rig: rig, usedPresets: [2: makePresetJSON(name: "Origin Keep")])
+            let options = RestoreOptions(mode: .selected, selectedSlots: [3, 4], restoreSlots: false, restoreFootswitches: false,
+                                         applyExpression: false, ensureEmptyCleared: true)
+
+            let res = await rig.store.runMutedRestore(validatedBackup: validated, options: options)
+            XCTAssertTrue(res.ok, "\(res.phase) \(res.error ?? "") \(res.slotOutcomes)")
+            XCTAssertEqual(res.counts.failed, 0)
+            XCTAssertEqual(res.counts.verified, 2)
+            XCTAssertTrue(rig.store.presetIsEmpty(2) && rig.store.presetIsEmpty(3))
+
+            // A second restore finds nothing left to delete there.
+            let from = await rig.sent()
+            _ = await rig.store.runMutedRestore(validatedBackup: validated, options: options)
+            let types = await rig.types(since: from)
+            XCTAssertFalse(types.contains(50))
+        }
+    }
+
     // MARK: - 2. Preset 1 Omitted Field-3 Type-112 Handled & Non-Preset-1 Ambiguous Reply Preserves Dirty
 
     func testPreset1OmittedField3Type112AcceptedAndNonPreset1AmbiguousPreservesDirty() async throws {

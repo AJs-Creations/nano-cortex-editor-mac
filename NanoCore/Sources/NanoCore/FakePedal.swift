@@ -31,6 +31,9 @@ public struct DemoState: Sendable {
     /// What a preset without a capture and a cab still names, both bypassed: seen on one that had been saved to and deleted.
     public struct Leftover: Sendable, Equatable { public var capture: String, hash: String, cab: String, cabFull: String }
     public var leftover: Leftover?
+    /// Whether the list entry of this empty preset names them too (fields 7–10, without the slots in 5 and 6), as right after
+    /// a delete on firmware 2.3.0.
+    public var leftoverInList = false
     /// List entries (field 18) to send as they are, by preset from 0: ones the editor can't read or doesn't know.
     public var presetEntries: [Int: [UInt8]] = [:]
     /// The footswitch the loaded preset was chosen with (state field 40; 4 = none).
@@ -89,7 +92,7 @@ public struct DemoState: Sendable {
     public func emptied() -> DemoState {
         var s = self
         s.amp = [.gain: 127, .level: 127, .bass: 127, .mid: 127, .treble: 127]; s.captureVolumeRaw = 127
-        s.captureSlot = 0; s.cabSlot = 0; s.leftover = nil; s.cabLevelDb = 0; s.cabHighPassHz = 20; s.cabLowPassHz = 20000
+        s.captureSlot = 0; s.cabSlot = 0; s.leftover = nil; s.leftoverInList = false; s.cabLevelDb = 0; s.cabHighPassHz = 20; s.cabLowPassHz = 20000
         s.gateOn = false; s.gateReduction = 0; s.gateFraction = 0.3   // as a real one loaded (TRACE-2026-10-09 §2.5)
         // Every slot names an effect, the ones that are off too; which ones an empty preset names is not known.
         s.fxModel = [.pre1: [0x1B], .pre2: [0x1B], .post1: Varint.encode(7027), .post2: Varint.encode(6010), .post3: Varint.encode(8011)]; s.fxOn = [:]; s.fxParams = [:]
@@ -116,6 +119,7 @@ public enum StateEncoder {
     static func presetEntry(_ name: String, _ s: DemoState) -> ProtoWriter {
         let author = name.isEmpty ? "" : "demo"
         var w = ProtoWriter().string(1, name).message(4, ProtoWriter().string(1, author).string(2, author))
+        if name.isEmpty, s.leftoverInList, let old = s.leftover { return w.string(7, old.capture).string(8, old.hash).string(9, old.cab).string(10, old.cabFull) }
         if name.isEmpty || (s.captureSlot == 0 && s.cabSlot == 0) { return w }
         let capture = s.captureSlot > 0, cab = s.cabSlot > 0, none = UInt64(bitPattern: -1)
         w = w.int(5, capture ? UInt64(s.captureSlot - 1) : none).int(6, cab && s.cabSlot <= s.irNames.count ? UInt64(s.cabSlot) : none)
@@ -247,7 +251,10 @@ public actor FakePedal: NanoTransport {
     public func letAssignmentsOutliveDelete() { assignmentsOutliveDelete = true }
     /// Whether a deleted preset still names the capture and the cab it had (bypassed), as one on a real pedal did.
     private var deletesLeaveNames = false
-    public func letDeletesLeaveNames() { deletesLeaveNames = true }
+    /// `inList`: its list entry names them too, as right after a delete on firmware 2.3.0 (hardware, 2026-12-23). A preset
+    /// deleted long before had the plain empty entry, so both exist.
+    public func letDeletesLeaveNames(inList: Bool = false) { deletesLeaveNames = true; leftoversInList = inList }
+    private var leftoversInList = false
     /// Everything stored per preset, as bytes (state dump, effect values, expression): equal before and after means no
     /// preset changed.
     public func storedPresets() -> [[UInt8]] {
@@ -629,6 +636,7 @@ public actor FakePedal: NanoTransport {
                 if deletesLeaveNames, old.captureSlot > 0, old.cabSlot > 0 {
                     let cab = old.cabName
                     stored[i].leftover = .init(capture: old.captureNames[old.captureSlot - 1], hash: StateEncoder.demoHash(old.captureSlot - 1), cab: cab, cabFull: cab + "/" + old.cabMic + "/\(old.cabPosition - 1)")
+                    stored[i].leftoverInList = leftoversInList
                 }
                 state.presetTempos[i] = nil
                 if !assignmentsOutliveDelete { state.expression[i] = nil; saved.expression[i] = nil }

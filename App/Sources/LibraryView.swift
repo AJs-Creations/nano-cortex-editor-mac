@@ -50,14 +50,8 @@ struct LibraryView: View {
             handleFileDrop(providers)
         }
         .task {
-            if !lib.loaded && !lib.loading {
-                await lib.refreshAll(keepSelection: true)
-            }
-        }
-        .onChange(of: store.backup.result) { _, res in
-            if res != nil {
-                Task { await lib.refreshAll(keepSelection: true) }
-            }
+            // Every time the tab opens. A backup that ends refreshes the list itself, whichever tab is open (`runMutedBackup`).
+            await lib.refreshAll(keepSelection: true)
         }
         .sheet(item: $folderPrompt) { prompt in
             LibraryFolderSheet(prompt: prompt)
