@@ -32,6 +32,45 @@ final class AgentPresetToolsTests: XCTestCase {
         return (bridge, library, base)
     }
 
+    // MARK: - Format versions (format/FORMAT.md, "Versions")
+
+    func testFormatVersionsThroughTheTools() async throws {
+        let (bridge, library, tempDir) = try makeOfflineBridge()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        guard case .object(let root) = try formatExampleJSON("blues-club.nano-preset.json") else { return XCTFail("not an object") }
+        func preset(_ version: String) -> JSONValue {
+            var copy = root
+            copy["formatVersion"] = .string(version)
+            return .object(copy)
+        }
+
+        for (version, expected) in [("1.0", 0), ("1.0-draft.1", 0), ("1.1", 1), ("1.10", 1)] {
+            let inspected = try await bridge.call("inspect_preset", args: ["preset": preset(version)], client: "claude-code").get()
+            XCTAssertEqual(inspected["ok"], true, version)
+            XCTAssertEqual(inspected["format_version"], .string(version))
+            XCTAssertEqual(inspected["warnings"]?.arrayValue?.filter { $0["code"] == "format.newer" }.count, expected, version)
+
+            // Stored as 1.0, but the answer still says the file was newer.
+            let saved = try await bridge.call("save_preset_to_library", args: ["preset": preset(version), "name": "Renamed"], client: "claude-code").get()
+            let warnings = saved["warnings"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            XCTAssertEqual(warnings.filter { $0.hasPrefix("formatVersion: The file has version \(version) of the format") }.count, expected, "\(warnings)")
+            let id = try XCTUnwrap(saved["id"]?.stringValue)
+            XCTAssertEqual(try library.getPreset(id: id).preset["formatVersion"], "1.0")
+            let got = try await bridge.call("get_library_preset", args: ["library_id": .string(id)], client: "claude-code").get()
+            XCTAssertEqual(got["preset"]?["formatVersion"], "1.0")
+        }
+
+        for version in ["1.0\n", "1.01", "1.0-draft.2", "2.0"] {
+            let inspected = try await bridge.call("inspect_preset", args: ["preset": preset(version)], client: "claude-code").get()
+            XCTAssertEqual(inspected["ok"], false, version)
+            XCTAssertEqual(inspected["errors"]?.arrayValue?.map { $0["code"] }, ["format.version"], version)
+            if case .success = await bridge.call("save_preset_to_library", args: ["preset": preset(version)], client: "claude-code") {
+                XCTFail("\(version.debugDescription) must be refused")
+            }
+        }
+        XCTAssertEqual(try library.loadIndex().entries.count, 4)
+    }
+
     // MARK: - Offline tools (zero pedal / disconnected)
 
     func testOfflineLibraryAndInspectToolsWorkDisconnected() async throws {

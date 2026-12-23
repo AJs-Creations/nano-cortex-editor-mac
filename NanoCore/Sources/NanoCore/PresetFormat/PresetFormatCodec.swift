@@ -1,5 +1,5 @@
 // Single-preset export (serializer), filename sanitization, import planner,
-// and read-back verification for the shared nano-preset format (1.0-draft.1).
+// and read-back verification for the shared nano-preset format (1.0).
 //
 // Headless and UI-free inside NanoCore so Mac and future iOS stay aligned.
 
@@ -167,7 +167,7 @@ public struct PresetExportOutput: Equatable, Sendable {
 }
 
 public enum PresetExporter {
-    /// Serializes a pedal snapshot to canonical pretty-printed `nano-preset` `1.0-draft.1` JSON
+    /// Serializes a pedal snapshot to canonical pretty-printed `nano-preset` `1.0` JSON
     /// along with any export notes (such as fractional gate raw rounding or unread bypassed cab tone).
     /// Refuses lossy exports when required live values (gate reduction, active cab tone, unread active FX,
     /// undecodable unknown FX id, or missing active capture/cab references) were not reported by the pedal.

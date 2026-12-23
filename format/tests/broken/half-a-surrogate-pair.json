@@ -1,6 +1,6 @@
 {
   "format": "nano-preset",
-  "formatVersion": "1.0-draft.1",
+  "formatVersion": "1.0",
   "x-n": { "\udc00": 1 },
   "preset": {
     "name": "Hand \ud800 Written",

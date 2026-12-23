@@ -1,10 +1,10 @@
-# The Nano Cortex preset format (draft)
+# The Nano Cortex preset format
 
 A JSON format for one preset (`nano-preset`) and for a whole pedal (`nano-backup`), shared by both Nano Cortex editors
 (Electron and Mac). It is open: anyone can write or read these files. Unofficial, like the editors.
 
-> **Draft.** The version is `1.0-draft.1`. Some of it still has to be proven on a pedal, so it can change without
-> notice, and the editors have no import or export yet. Don't rely on it before `1.0`.
+Both editors export and import preset files, back up and restore the whole pedal, and keep a library of presets in this
+format. The version is **`1.0`**. Files that say `1.0-draft.1` mean the same and are still read ("Versions").
 
 This folder is the source of truth. The native repo keeps an unchanged copy; change it here first, then copy it whole.
 
@@ -160,10 +160,20 @@ your own use and never reported.
 
 ## Versions
 
-- A draft (`1.0-draft.N`) is read only by an editor that knows exactly that draft. Any change to what a file may say is a
-  new draft.
-- From `1.0` on, `1.1` only adds optional fields, so an editor reads every `1.x` and warns about fields it doesn't know.
-  A change in meaning is `2.0`, and older editors refuse it.
+| `formatVersion` | A check |
+|---|---|
+| `1.0` | reads it |
+| `1.1`, `1.2`, … `1.10` (no leading zero) | reads it, with the warning `format.newer` |
+| `1.0-draft.1` | reads it, without a warning |
+| anything else (`2.0`, `1.01`, `1.0.0`, `1.0-draft.2`, a number, nothing) | refuses it with `format.version` |
+
+- **Editors write `1.0`, always.** That holds for every file they write, also when what goes into it came from a
+  `1.0-draft.1` or a later `1.x` file: a copy, an import into the library, a preset taken out of a backup, an export. The
+  version is replaced only after it was found readable. A file that is only read is never rewritten.
+- `1.1` may only add optional fields, so an editor reads every `1.x` and warns about fields it doesn't know. A change in
+  meaning is `2.0`, and older editors refuse it.
+- `1.0-draft.1` is what editors wrote before `1.0`. Nothing but the version changed between the two, so there is nothing
+  to warn about. No other draft was ever written by an editor, and none is read.
 
 ## The schemas
 
@@ -172,7 +182,9 @@ The editors check them with small validators of their own, so they use only thes
 `$ref` to a `$defs` entry, also in the other file. What stands beside a `$ref` holds as well as the
 definition, as in standard JSON Schema 2020-12: it can narrow it, never widen it (`preset` is `null` only in a backup).
 `maxLength` counts Unicode code points. `$` in a `pattern` is the very end; some engines also let it match before a last
-line break, so every fixed-length text has a `maxLength` too.
+line break, so every fixed-length text has a `maxLength` too. `formatVersion` has no fixed length: its pattern ends in
+`(?![\s\S])`, "no character follows", instead of `$`. That is standard ECMA-262 and means the very end in every engine
+(JavaScript, Python, `NSRegularExpression`, Swift `Regex`), so `"1.0\n"` is refused everywhere.
 
 `scripts/check-format-schemas.py` in the Electron repo compares them with a standard validator (a development check;
 neither editor needs it).
@@ -183,7 +195,19 @@ neither editor needs it).
 codes and paths, in any order. `"padToBytes": n` appends spaces until the file has `n` bytes. With `"stops": true` the
 check hits its limit: the one error listed has to be there, with 1000 others of any kind.
 
-## Not proven on a pedal yet
+## Known hardware-verification notes (non-blocking for 1.0)
 
-The gate's scale; a full round trip of every effect; whether Save keeps expression assignments; whether the state's
-capture id is the whole hash; what saving does to IR phase and USB MIDI Out. The format stays a draft until then.
+Verified on a Nano Cortex with firmware 2.3.0: a backup of all 64 presets restored and read back equal, 64 of 64. That
+includes preset changes sent with field 9 = 4, effect values as the pedal's own floats in `raw`, presets that are empty
+after a delete, and cabs marked `"x-toneUnread": true` (the pedal did not report their level and filters: the values
+there are placeholders, which an import or a restore leaves alone).
+
+**Not verified on a pedal yet:**
+
+- the scale of the gate's reduction;
+- a full round trip of every effect in `effects.json` (the backup above covers only the effects its presets use);
+- whether Save keeps expression assignments;
+- whether the capture id in the pedal's state is the whole hash;
+- what Save does to IR phase and USB MIDI Out, which files can't say yet ("What is missing").
+
+If one of these needs a change to the format, it follows the rules under "Versions".

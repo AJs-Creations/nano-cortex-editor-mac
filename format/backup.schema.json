@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "DRAFT: may still change. The keywords used here are the ones both editors' validators know (FORMAT.md, \"The schemas\").",
+  "$comment": "Version 1.0. The keywords used here are the ones both editors' validators know (FORMAT.md, \"The schemas\").",
   "title": "Nano Cortex backup (nano-backup)",
   "type": "object",
   "required": [

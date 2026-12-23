@@ -741,8 +741,10 @@ public final class LibraryStore: @unchecked Sendable {
 
     // MARK: - Save / List / Get / Search / Update / Trash
 
+    /// Stores `data` byte for byte when it says the current format version, otherwise as the same document in that version.
+    /// The warnings are about the file as it came.
     public func savePreset(
-        data: Data,
+        data given: Data,
         sourceFileName: String? = nil,
         metadata: LibraryPresetMetadata = .init()
     ) throws -> LibrarySaveResult {
@@ -750,22 +752,23 @@ public final class LibraryStore: @unchecked Sendable {
             if let sourceFileName {
                 try Self.validateSourceFileName(sourceFileName)
             }
-            guard data.count <= Self.maxPresetBytes else {
-                throw LibraryStoreError.oversizeFile(bytes: data.count, limit: Self.maxPresetBytes)
+            guard given.count <= Self.maxPresetBytes else {
+                throw LibraryStoreError.oversizeFile(bytes: given.count, limit: Self.maxPresetBytes)
             }
 
-            let checked = checker.check(data)
+            let checked = checker.check(given)
             if checked.kind == .backup {
                 throw LibraryStoreError.notAPreset(.backup)
             }
-            guard checked.ok, let rootJSON = checked.data else {
+            guard checked.ok, let givenJSON = checked.data else {
                 throw LibraryStoreError.invalidPreset(checked.errors)
             }
             guard checked.kind == .preset else {
                 throw LibraryStoreError.notAPreset(checked.kind)
             }
 
-            try Self.validatePresetContentSafety(rootJSON, warnings: checked.warnings)
+            try Self.validatePresetContentSafety(givenJSON, warnings: checked.warnings)
+            let (rootJSON, data) = try Self.inCurrentVersion(givenJSON, bytes: given, maxBytes: Self.maxPresetBytes)
 
             let presetName = rootJSON["preset"]?["name"]?.stringValue ?? "Preset"
             let sidecarName = try Self.validatedName(metadata.name ?? presetName)
@@ -1242,8 +1245,10 @@ public final class LibraryStore: @unchecked Sendable {
 
                 if let rawBackup = backupData {
                     let checked = try validateBackupPayload(rawBackup)
-                    validatedBackupBytes = rawBackup
-                    computedSHA256 = Self.sha256Hex(rawBackup)
+                    guard let document = checked.data else { throw LibraryStoreError.invalidBackup(checked.errors) }
+                    let (_, bytes) = try Self.inCurrentVersion(document, bytes: rawBackup, maxBytes: Self.maxBackupBytes)
+                    validatedBackupBytes = bytes
+                    computedSHA256 = Self.sha256Hex(bytes)
                     backupWarnings = checked.warnings
                 }
 
@@ -2893,6 +2898,16 @@ public final class LibraryStore: @unchecked Sendable {
     private func validateEncodedMetadataSafety(_ data: Data) throws {
         let parsed = try JSONValue.parse(data)
         try Self.inspectValueForForbiddenContent(parsed, path: "")
+    }
+
+    /// What to write for a checked `document` read from `bytes`: both as they are when it says the current format version,
+    /// else the same document in that version.
+    private static func inCurrentVersion(_ document: JSONValue, bytes: Data, maxBytes: Int) throws -> (JSONValue, Data) {
+        if document["formatVersion"]?.stringValue == NanoPresetChecker.version { return (document, bytes) }
+        let current = NanoPresetChecker.asCurrentVersion(document)
+        let data = Data((current.pretty + "\n").utf8)
+        guard data.count <= maxBytes else { throw LibraryStoreError.oversizeFile(bytes: data.count, limit: maxBytes) }
+        return (current, data)
     }
 
     internal func validateBackupPayload(_ data: Data) throws -> PresetFormatCheckResult {

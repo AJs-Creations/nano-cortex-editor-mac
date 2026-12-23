@@ -42,6 +42,8 @@ public struct LibraryDuplicateResult: Equatable, Sendable {
     public let id: String
     public let name: String
     public let item: LibraryBrowseItem
+    /// What the check said about the original, e.g. `format.newer` (the copy itself says the current version).
+    public let warnings: [PresetFormatFinding]
 }
 
 public struct LibraryBackupInspection: Equatable, Sendable {
@@ -67,6 +69,8 @@ public struct LibraryBackupImportResult: Equatable, Sendable {
     public let extractedCount: Int
     public let rejectedCount: Int
     public let extractedIds: [String]
+    /// What the check said about the backup as it came, e.g. `format.newer`.
+    public let warnings: [PresetFormatFinding]
 }
 
 public struct LibraryBackupExtractAllResult: Equatable, Sendable {
@@ -74,6 +78,7 @@ public struct LibraryBackupExtractAllResult: Equatable, Sendable {
     public let extractedCount: Int
     public let rejectedCount: Int
     public let extractedIds: [String]
+    public let warnings: [PresetFormatFinding]
 }
 
 public struct LibraryBackupExportResult: Equatable, Sendable {
@@ -374,7 +379,7 @@ extension LibraryStore {
                     r["preset"] = .object(p)
                     rootObj = .object(r)
                 }
-                let copyData = Data((rootObj.pretty + "\n").utf8)
+                let copyData = Data((NanoPresetChecker.asCurrentVersion(rootObj).pretty + "\n").utf8)
                 guard copyData.count <= Self.maxPresetBytes else {
                     throw LibraryStoreError.oversizeFile(bytes: copyData.count, limit: Self.maxPresetBytes)
                 }
@@ -417,7 +422,8 @@ extension LibraryStore {
                 return LibraryDuplicateResult(
                     id: newId,
                     name: copyName,
-                    item: LibraryBrowseItem(id: newId, entry: newEntry, hasLocalIr: hasIr)
+                    item: LibraryBrowseItem(id: newId, entry: newEntry, hasLocalIr: hasIr),
+                    warnings: checked.warnings
                 )
             }
         }
@@ -544,7 +550,10 @@ extension LibraryStore {
         }
         let wrapped = Self.wrapBackupSlotAsPresetDoc(backupDoc: record.backup, slotPreset: presetObj)
         let (clean, _) = Self.stripWav(from: wrapped)
-        return try savePreset(json: clean, metadata: LibraryPresetMetadata(folder: folder))
+        let saved = try savePreset(json: clean, metadata: LibraryPresetMetadata(folder: folder))
+        // The version belongs to the backup, not to the preset taken out of it.
+        let newer = record.warnings.filter { $0.code == "format.newer" }
+        return LibrarySaveResult(id: saved.id, entry: saved.entry, warnings: newer + saved.warnings)
     }
 
     /// Extracts all non-empty presets from a verified backup into the local library.
@@ -557,7 +566,8 @@ extension LibraryStore {
             backupId: backupId,
             extractedCount: imported.extractedCount,
             rejectedCount: imported.rejectedCount,
-            extractedIds: imported.extractedIds
+            extractedIds: imported.extractedIds,
+            warnings: imported.warnings
         )
     }
 
@@ -567,7 +577,7 @@ extension LibraryStore {
     public func exportBackup(backupId: String, to targetURL: URL) throws -> LibraryBackupExportResult {
         let record = try requireVerifiedBackupRecord(backupId: backupId)
         try Self.ensureSafeExternalWriteTarget(targetURL)
-        let outData = Data((record.backup.pretty + "\n").utf8)
+        let outData = Data((NanoPresetChecker.asCurrentVersion(record.backup).pretty + "\n").utf8)
         guard outData.count <= Self.maxBackupBytes else {
             throw LibraryStoreError.oversizeFile(bytes: outData.count, limit: Self.maxBackupBytes)
         }
@@ -587,9 +597,10 @@ extension LibraryStore {
         folder: String? = nil
     ) throws -> LibraryBackupImportResult {
         let checked = try validateBackupPayload(data)
-        guard let validDoc = checked.data else {
+        guard let givenDoc = checked.data else {
             throw LibraryStoreError.invalidBackup(checked.errors)
         }
+        let validDoc = NanoPresetChecker.asCurrentVersion(givenDoc)
 
         if mode == .addBackup {
             return try withLock {
@@ -656,7 +667,8 @@ extension LibraryStore {
                         manifest: manifest,
                         extractedCount: 0,
                         rejectedCount: 0,
-                        extractedIds: []
+                        extractedIds: [],
+                        warnings: checked.warnings
                     )
                 }
             }
@@ -688,7 +700,8 @@ extension LibraryStore {
             manifest: nil,
             extractedCount: batch.importedCount,
             rejectedCount: batch.rejectedCount,
-            extractedIds: ids
+            extractedIds: ids,
+            warnings: checked.warnings
         )
     }
 
@@ -821,7 +834,7 @@ extension LibraryStore {
                     irDstURL = finalURL
                 }
 
-                let outData = Data((doc.pretty + "\n").utf8)
+                let outData = Data((NanoPresetChecker.asCurrentVersion(doc).pretty + "\n").utf8)
                 guard outData.count <= Self.maxPresetBytes else {
                     throw LibraryStoreError.oversizeFile(bytes: outData.count, limit: Self.maxPresetBytes)
                 }
@@ -1539,7 +1552,7 @@ extension LibraryStore {
                         doc = stripped
                     }
 
-                    let cleanBuf = Data((doc.pretty + "\n").utf8)
+                    let cleanBuf = Data((NanoPresetChecker.asCurrentVersion(doc).pretty + "\n").utf8)
                     guard cleanBuf.count <= Self.maxPresetBytes else {
                         rejectedCount += 1
                         results.append(LibraryImportItemResult(
@@ -1697,7 +1710,7 @@ extension LibraryStore {
         let nowIso = formatISO8601(Date())
         return .object([
             "format": .string("nano-preset"),
-            "formatVersion": backupDoc["formatVersion"] ?? .string(NanoPresetChecker.version),
+            "formatVersion": .string(NanoPresetChecker.version),
             "origin": .object([
                 "app": origin["app"] ?? .string("Nano Cortex Editor"),
                 "appVersion": origin["appVersion"] ?? .null,

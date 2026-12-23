@@ -1,6 +1,6 @@
 {
   "format": "nano-preset",
-  "formatVersion": "1.0-draft.1",
+  "formatVersion": "1.0",
   "preset": {
     "name": "DotDot Segment WAV",
     "tempo": {
