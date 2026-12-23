@@ -58,6 +58,14 @@ final class StoreRig {
     func types(since from: Int = 0) async -> [UInt32] { await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) } }
     func saves(since from: Int = 0) async -> Int { await types(since: from).filter { $0 == 3 }.count }
     func sent() async -> Int { await pedal.writes.count }
+    /// The cab level (5), high pass (6) and low pass (7) written since `from`: the fields of the type-94 frames, in order.
+    func cabToneWrites(since from: Int = 0) async -> [Int] {
+        await pedal.writes.dropFirst(from).flatMap { bytes -> [Int] in
+            guard Frame.type(of: bytes) == 94, let body = Frame.body(of: bytes) else { return [] }
+            let fields = ProtoFields.parse(body)
+            return [5, 6, 7].filter { fields.first($0)?.float32 != nil }
+        }
+    }
     /// Moves a preset with an edit that isn't saved, until the editor asks. While a frame is being written it refuses and says so; then
     /// it is tried again, as the user would. A move that goes ahead without the question fails the test.
     func moveUntilAsked(from: Int, to: Int, _ what: String, file: StaticString = #filePath, line: UInt = #line) async throws -> Task<Bool, Never> {

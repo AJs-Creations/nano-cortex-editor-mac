@@ -590,4 +590,55 @@ final class PresetFormatTests: XCTestCase {
         XCTAssertTrue(mismatchRes.mismatches.contains { $0.field == "Cab high pass" }, "\(mismatchRes.mismatches)")
         XCTAssertTrue(mismatchRes.mismatches.contains { $0.field == "Cab low pass" }, "\(mismatchRes.mismatches)")
     }
+
+    /// The planner's answer for the hand-written example (cab "412 V30") with changes to its `cab`; a nil removes the key.
+    private func planHandWritten(cab changes: [String: JSONValue?]) throws -> PresetImportPlan {
+        guard case .object(var root) = try JSONValue.parse(loadFormatFile("examples/hand-written.nano-preset.json")),
+              case .object(var preset)? = root["preset"], case .object(var cab)? = preset["cab"] else { throw CancellationError() }
+        for (key, value) in changes { cab[key] = value }
+        preset["cab"] = .object(cab); root["preset"] = .object(preset)
+        // Past the checker on purpose: it refuses a file without tone fields, and the planner must not make them up either.
+        let checked = PresetFormatCheckResult(ok: true, kind: .preset, data: .object(root), errors: [], warnings: [])
+        let demo = DemoState.demo()
+        let env = PresetImportEnvironment(captureSlotNames: demo.captureNames, cabSlotNames: demo.irNames, firmware: "2.3.0")
+        guard case .valid(let plan) = PresetImportPlanner.plan(checked: checked, environment: env) else { throw CancellationError() }
+        return plan
+    }
+
+    func testUnreadOrAbsentCabToneIsNeverPlannedOrCompared() throws {
+        let unread: [(String, [String: JSONValue?])] = [
+            ("marked, on", ["x-toneUnread": .bool(true)]),
+            ("marked, off", ["x-toneUnread": .bool(true), "on": .bool(false)]),
+            ("marked, not on this pedal", ["x-toneUnread": .bool(true), "name": "Nowhere Cab"]),
+            ("no level", ["level": .some(nil)]),
+            ("null high pass", ["highPass": .null]),
+            ("null low pass value", ["lowPass": ["value": .null, "unit": "Hz"]]),
+        ]
+        for (what, changes) in unread {
+            let plan = try planHandWritten(cab: changes)
+            XCTAssertFalse(plan.applyCabTone, what)
+            XCTAssertEqual(plan.unapplied.filter { $0.contains("Cab level and filters were unread") }.count, 1, "\(what): \(plan.unapplied)")
+        }
+        for (what, changes) in [
+            ("as written", [:]), ("marked false", ["x-toneUnread": .bool(false)]), ("off", ["on": .bool(false)]),
+            ("raw only", ["level": ["raw": .number(0.5)]]),
+        ] as [(String, [String: JSONValue?])] {
+            XCTAssertTrue(try planHandWritten(cab: changes).applyCabTone, what)
+        }
+
+        // Read-back: another tone on the pedal, or none reported, is no difference and no gap.
+        let plan = try planHandWritten(cab: ["x-toneUnread": .bool(true)])
+        var demo = DemoState.demo(); demo.cabSlot = 1
+        let state = StateDump.parse(StateEncoder.dump(demo, withLists: false))
+        let own = CabSettings(libraryIndex: 0, name: "412 V30", mic: "Dynamic 57", position: 2, levelDb: -9, highPassHz: 150, lowPassHz: 6000)
+        for cab in [own, nil] {
+            let res = PresetImportVerification.verify(
+                plan: plan,
+                actual: PresetImportReadback(state: state, cab: cab, activeFXWireFloats: [:], tempo: plan.tempoBpm, expression: nil),
+                verifyCabMic: false
+            )
+            XCTAssertFalse(res.mismatches.contains { ["Cab level", "Cab high pass", "Cab low pass"].contains($0.field) }, "\(res.mismatches)")
+            XCTAssertFalse(res.unverifiedReadbacks.contains { $0.contains("tone") }, "\(res.unverifiedReadbacks)")
+        }
+    }
 }

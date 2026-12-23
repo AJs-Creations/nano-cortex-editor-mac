@@ -796,6 +796,7 @@ public struct PresetImportPlan: Equatable, Sendable {
     public var cab: CabAction
     public var cabMicDiffers: Bool
     public var missingCabPolicy: PresetImportOptions.MissingReferencePolicy
+    /// False when the file doesn't know the cab's level and filters: the three values below are then placeholders, never to be sent.
     public var applyCabTone: Bool
     public var cabLevelNorm: Float
     public var cabHighPassNorm: Float
@@ -911,10 +912,12 @@ public enum PresetImportPlanner {
             warnings: &warnings,
             unapplied: &unapplied
         )
-        let cabToneUnread = p["cab"]?["on"]?.boolValue == false && p["cab"]?["x-toneUnread"]?.boolValue == true
-        let applyCabTone = !cabToneUnread
-        if cabToneUnread {
-            warnings.append("Bypassed cab tone was marked unread when exported, so the pedal’s existing cab level and filters were kept.")
+        // Unread: nothing may be sent or compared, whether the cab is on, off or missing.
+        let applyCabTone = !cabToneIsUnread(p["cab"])
+        if !applyCabTone {
+            let detail = "Cab level and filters were unread in the file, so the pedal’s own values were kept."
+            warnings.append(detail)
+            unapplied.append(detail)
         }
 
         let cabLevelNorm: Float = {
@@ -1089,6 +1092,14 @@ public enum PresetImportPlanner {
         warnings.append(detail)
         unapplied.append(detail)
         return (.missing(name: name, hash: hash, inLibrary: inLibrary, source: source), "none")
+    }
+
+    /// The file doesn't know the cab's level and filters: marked `x-toneUnread` (its values are placeholders), or one is missing.
+    private static func cabToneIsUnread(_ cab: JSONValue?) -> Bool {
+        if cab?["x-toneUnread"]?.boolValue == true { return true }
+        return ["level", "highPass", "lowPass"].contains { key in
+            cab?[key]?["raw"]?.numberValue == nil && cab?[key]?["value"]?.numberValue == nil
+        }
     }
 
     private static func resolveCab(
@@ -1358,7 +1369,9 @@ public enum PresetImportVerification {
                         unverified.append("Cab slot \(slot) (“\(name)”) mic/position stayed \(current) instead of \(want): on the pedal, mic and position are shared across every preset using that cab slot and are not changed automatically during live-edit import.")
                     }
                 }
-                if let c = actual.cab {
+                if !plan.applyCabTone {
+                    // Unread in the file: nothing was sent, so there is nothing to compare.
+                } else if let c = actual.cab {
                     let expLevel = Cab.levelNormalizedToDb(Double(plan.cabLevelNorm))
                     let expHPF = Cab.normalizedToHighPass(Double(plan.cabHighPassNorm))
                     let expLPF = Cab.normalizedToLowPass(Double(plan.cabLowPassNorm))

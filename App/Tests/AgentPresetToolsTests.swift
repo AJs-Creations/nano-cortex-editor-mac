@@ -580,4 +580,33 @@ final class AgentPresetToolsTests: XCTestCase {
             XCTAssertNil(post2["params"], "Failed bypassed FX writes must NOT re-export failed param values as known: \(post2)")
         }
     }
+
+    /// An unread cab tone is listed as skipped; it is neither sent nor a difference, so the import counts as verified.
+    func testImportPresetSkipsUnreadCabTone() async throws {
+        try await StoreRig.with { rig in
+            rig.store.importSettleMs = 10
+            await rig.pedal.mutate { $0.cabLevelDb = -9; $0.cabHighPassHz = 150; $0.cabLowPassHz = 6000 }
+            guard case .object(var root) = try formatExampleJSON("hand-written.nano-preset.json"),
+                  case .object(var preset)? = root["preset"], case .object(var cab)? = preset["cab"] else { return XCTFail("example") }
+            cab["level"] = ["value": .number(0), "unit": "dB"]
+            cab["highPass"] = ["value": .number(20), "unit": "Hz"]
+            cab["lowPass"] = ["value": .number(20000), "unit": "Hz"]
+            cab["x-toneUnread"] = .bool(true)
+            preset["cab"] = .object(cab); root["preset"] = .object(preset)
+            let json = JSONValue.object(root)
+
+            let before = await rig.sent()
+            let task = Task { await rig.bridge.call("import_preset", args: ["preset": json], client: "claude-code") }
+            try await rig.until("import_preset dialog opens") { rig.store.agentPrompt != nil }
+            rig.store.answerAgentPrompt(true)
+            let result = try await task.value.get()
+
+            let writes = await rig.cabToneWrites(since: before)
+            XCTAssertEqual(writes, [])
+            XCTAssertEqual(result["diffs"]?.arrayValue, [], "\(result)")
+            XCTAssertEqual(result["verified"], true, "\(result)")
+            let skipped = result["skipped"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            XCTAssertTrue(skipped.contains { $0.contains("Cab level and filters were unread") }, "\(skipped)")
+        }
+    }
 }

@@ -319,6 +319,20 @@ final class LibraryPhaseCTests: XCTestCase {
         let cab = LibraryCore.inspectOfflineBlock(presetDoc: doc, stage: .cab)
         XCTAssertTrue(cab.rows.contains { $0.label == "Microphone" && $0.value == "Dynamic 57" })
         XCTAssertTrue(cab.rows.contains { $0.label == "Mic Position" && $0.value == "3" })
+        XCTAssertTrue(cab.rows.contains { $0.label == "Level" && $0.value != "Unread" && $0.raw != nil })
+        XCTAssertTrue(cab.notes.isEmpty)
+
+        // The placeholders of an unread cab tone are not shown as values.
+        guard case .object(var root) = doc, case .object(var preset)? = root["preset"], case .object(var cabObj)? = preset["cab"] else { return XCTFail("cab") }
+        cabObj["x-toneUnread"] = .bool(true)
+        preset["cab"] = .object(cabObj); root["preset"] = .object(preset)
+        let unreadCab = LibraryCore.inspectOfflineBlock(presetDoc: .object(root), stage: .cab)
+        for label in ["Level", "High Pass", "Low Pass"] {
+            let row = unreadCab.rows.first { $0.label == label }
+            XCTAssertEqual(row?.value, "Unread", label)
+            XCTAssertNil(row?.raw, label)
+        }
+        XCTAssertEqual(unreadCab.notes.count, 1)
 
         let post2 = LibraryCore.inspectOfflineBlock(presetDoc: doc, stage: .post2)
         XCTAssertTrue(post2.unread)

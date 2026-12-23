@@ -703,13 +703,19 @@ public enum LibraryCore {
             if let slotHint = cab?["slotHint"]?.intValue {
                 rows.append(LibraryOfflineBlockRow(label: "Slot hint", value: "Slot \(slotHint)"))
             }
-            rows.append(LibraryOfflineBlockRow(label: "Level", value: formatParamValue(cab?["level"]), raw: rawString(cab?["level"])))
-            rows.append(LibraryOfflineBlockRow(label: "High Pass", value: formatParamValue(cab?["highPass"]), raw: rawString(cab?["highPass"])))
-            rows.append(LibraryOfflineBlockRow(label: "Low Pass", value: formatParamValue(cab?["lowPass"]), raw: rawString(cab?["lowPass"])))
+            let toneUnread = cab?["x-toneUnread"]?.boolValue == true   // its level and filters are placeholders
+            for (key, label) in [("level", "Level"), ("highPass", "High Pass"), ("lowPass", "Low Pass")] {
+                rows.append(LibraryOfflineBlockRow(
+                    label: label,
+                    value: toneUnread ? "Unread" : formatParamValue(cab?[key]),
+                    raw: toneUnread ? nil : rawString(cab?[key])
+                ))
+            }
             return LibraryOfflineBlockDetail(
                 key: .cab, label: stage.label, title: cab?["name"]?.stringValue ?? "Cab / IR",
                 category: "Cab", on: on, empty: false, unread: false, unknown: false,
-                cloudUUID: nil, rows: rows, notes: []
+                cloudUUID: nil, rows: rows,
+                notes: toneUnread ? ["The pedal did not report the level and filters when this was saved; importing keeps the pedal’s own values."] : []
             )
 
         case .pre1, .pre2, .post1, .post2, .post3:

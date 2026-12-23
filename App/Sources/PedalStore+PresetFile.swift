@@ -692,7 +692,7 @@ extension PedalStore {
             if cabSelected {
                 cab.on = false; cab.slot = 0; cab.fromLibrary = false; cab.known = []
                 // Cab level, high pass, and low pass are preset-scoped and applied when explicitly present
-                // in the file (skipped when exported with `x-toneUnread: true` so existing cab tone is preserved).
+                // in the file (skipped when unread there, e.g. `x-toneUnread: true`, so existing cab tone is preserved).
                 if plan.applyCabTone {
                     _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
                     guard await stillLocked() else { return makeAbort("cab high pass", plan: plan) }
@@ -708,11 +708,13 @@ extension PedalStore {
                 cab.on = true; cab.slot = slot; cab.fromLibrary = false; cab.name = name; cab.known = []
                 try? await Task.sleep(for: settle)
                 guard await stillLocked() else { return makeAbort("cab tone", plan: plan) }
-                _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
-                guard await stillLocked() else { return makeAbort("cab high pass", plan: plan) }
-                _ = await sendStep("Cab high pass") { await activeSession.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
-                guard await stillLocked() else { return makeAbort("cab low pass", plan: plan) }
-                _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
+                if plan.applyCabTone {   // unread in the file: the pedal keeps its own level and filters
+                    _ = await sendStep("Cab level") { await activeSession.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
+                    guard await stillLocked() else { return makeAbort("cab high pass", plan: plan) }
+                    _ = await sendStep("Cab high pass") { await activeSession.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
+                    guard await stillLocked() else { return makeAbort("cab low pass", plan: plan) }
+                    _ = await sendStep("Cab low pass") { await activeSession.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
+                }
             }
         case .missing:
             if plan.missingCabPolicy == .bypass {
