@@ -26,15 +26,17 @@ final class FootswitchTests: XCTestCase {
         XCTAssertNil(ProtoFields.parse(Fixtures.base64(assigns[0].dump)).first(15))
     }
 
-    /// Field 9 of a preset change names the footswitch slot holding the preset (4 = none), as the official app sends it.
+    /// Field 9 of a preset change: the slot for IA and IB, 4 for a preset on none and for IIA / IIB. The official app sent 2 and 3
+    /// for those on 2.2.1 (the recorded frames), which 2.3.0 refuses (PresetRefusalTests).
     func testPresetChangeCarriesTheFootswitchSlot() throws {
         // The pedal reported IA 14, IB 4, IIA 8, IIB 16 (1-based) in its footswitch notifications before these changes.
         let slots = Footswitches(ia: 13, ib: 3, iia: 7, iib: 15)
         let changes = Recorded.presetChanges.map(Fixtures.bytes)
-        XCTAssertTrue(changes.contains(Messages.presetChange(index: 7, footswitch: slots)), "preset 8 (IIA) with 9:2")
-        XCTAssertTrue(changes.contains(Messages.presetChange(index: 15, footswitch: slots)), "preset 16 (IIB) with 9:3")
+        XCTAssertTrue(changes.contains(Messages.presetChange(index: 7, footswitchSlot: 2)), "preset 8 (IIA) with 9:2")
+        XCTAssertTrue(changes.contains(Messages.presetChange(index: 15, footswitchSlot: 3)), "preset 16 (IIB) with 9:3")
+        for (preset, field9) in [(13, 0), (3, 1), (7, 4), (15, 4), (62, 4)] { XCTAssertEqual(Messages.presetChange(index: preset, footswitch: slots), Messages.presetChange(index: preset, footswitchSlot: field9), "preset \(preset + 1)") }
         XCTAssertTrue(changes.contains(Messages.presetChange(index: 62, footswitch: slots)), "preset 63 (none) with 9:4")
-        XCTAssertEqual(Messages.presetChange(index: 7, footswitch: slots).suffix(6), [0x48, 0x02, 0x1D, 0x00, 0x00, 0x00])
+        XCTAssertEqual(Messages.presetChange(index: 7, footswitch: slots).suffix(6), [0x48, 0x04, 0x1D, 0x00, 0x00, 0x00])
         XCTAssertEqual(Messages.presetChange(index: 3, footswitch: nil), Messages.presetChange(index: 3))
     }
 
@@ -81,7 +83,7 @@ final class FootswitchTests: XCTestCase {
         XCTAssertEqual(after.presetIndex, 5)
         XCTAssertEqual(after.footswitch, st.footswitch)
         var change = await pedal.writes.last { Frame.type(of: $0) == 29 }
-        XCTAssertEqual(change, Messages.presetChange(index: 5, footswitchSlot: 3))
+        XCTAssertEqual(change, Messages.presetChange(index: 5, footswitchSlot: 4))
         _ = try await session.selectPreset(index: 9)
         change = await pedal.writes.last { Frame.type(of: $0) == 29 }
         XCTAssertEqual(change, Messages.presetChange(index: 9, footswitchSlot: 4))

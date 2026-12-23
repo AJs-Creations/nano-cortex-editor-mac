@@ -47,7 +47,12 @@ extension Models {
 public struct FXSlotState: Equatable, Sendable {
     public var model: ModelDef?
     public var on: Bool
-    public var values: [Double]         // parameter units, UI order
+    /// Parameter units, UI order: rounded as shown. Another value here drops the float the pedal gave for it.
+    public var values: [Double] {
+        didSet { for i in pedalFloats.keys where i >= values.count || i >= oldValue.count || values[i] != oldValue[i] { pedalFloats[i] = nil } }
+    }
+    /// The pedal's own floats behind `values` (UI index), until that value is changed: 0.5 on a switch lies between two options.
+    private var pedalFloats: [Int: Float] = [:]
     /// A model id Models.swift doesn't list (newer firmware): on/off and replacing it only.
     public var unknownId: String?
     /// The values were read from the pedal or restored from saved values (`paramsLoaded`); false = the model's defaults.
@@ -66,7 +71,22 @@ public struct FXSlotState: Equatable, Sendable {
     /// The model's defaults, not read yet (another model, another preset, a discarded saved set).
     public mutating func reset(preset: Int?) {
         values = model?.params.map(\.defaultValue) ?? []
+        pedalFloats = [:]
         loaded = false; fromSaved = false; self.preset = preset; savedAt = nil; chosenHere = false
+    }
+    /// The float the pedal holds for a value: the one it reported (or was sent from a file), else the one the value stands for.
+    public func float(at index: Int) -> Float? {
+        guard let model, model.params.indices.contains(index) else { return nil }
+        let p = model.params[index]
+        return pedalFloats[index] ?? FXParams.normalized(index < values.count ? values[index] : p.defaultValue, meta: p.meta)
+    }
+    /// Shows these floats (wire order) and keeps them as the pedal's own. A value they don't reach stays as it is.
+    public mutating func take(wire floats: [Float]) {
+        guard let model else { return }
+        values = model.values(fromWire: floats, current: values)
+        for (i, p) in model.params.enumerated() where p.wireIndex < floats.count {
+            let x = floats[p.wireIndex]; pedalFloats[i] = (0...1).contains(x) ? x : nil   // never NaN: it is compared
+        }
     }
     /// The editor itself just put `model` into the slot (the effect picker, an assistant's set_effect / apply_tone):
     /// the pedal starts it from its defaults (mcp/tools.json, set_effect), so those are what it plays until a read says
@@ -81,8 +101,8 @@ public struct FXSlotState: Equatable, Sendable {
     public private(set) var chosenHere = false
     /// A full read from the pedal (138, wire order): live values, the saved mark cleared.
     public mutating func applyRead(_ floats: [Float], preset: Int) {
-        guard let model else { return }
-        values = model.values(fromWire: floats, current: values)
+        guard model != nil else { return }
+        take(wire: floats)
         loaded = true; fromSaved = false; self.preset = preset; savedAt = nil; chosenHere = false
     }
     /// Shows saved values (display only). False when they don't fit this model, or the editor just chose the model.
@@ -90,22 +110,28 @@ public struct FXSlotState: Equatable, Sendable {
     public mutating func applySaved(_ entry: FXSavedValues.Entry?, preset: Int) -> Bool {
         guard !chosenHere, let model, !model.params.isEmpty, let entry, entry.model == model.name, entry.floats.count == model.params.count,
               entry.floats.allSatisfy(\.isFinite) else { return false }
-        values = model.values(fromWire: entry.floats, current: values)
+        take(wire: entry.floats)
         loaded = true; fromSaved = true; self.preset = preset; savedAt = entry.savedAt
         return true
     }
     /// One value changed (a knob here, a report from the pedal): that one is now known, a saved set stays marked as saved.
-    public mutating func set(_ value: Double, at index: Int, preset: Int) {
+    /// `float`: the pedal's own, from its report; without it the value was set here, and what it stands for went out.
+    public mutating func set(_ value: Double, at index: Int, preset: Int, float: Float? = nil) {
         guard let model, index < model.params.count else { return }
         if values.count < model.params.count { values = model.params.map(\.defaultValue) }
         values[index] = value
+        pedalFloats[index] = float.flatMap { (0...1).contains($0) ? $0 : nil }   // also when the value shown stays the same
         if loaded { self.preset = preset }
     }
     /// True when every value was read live from the pedal for this preset (upstream's `fxValuesKnown`): what may write
     /// or export a whole effect. Saved values never are.
     public func valuesKnown(preset: Int) -> Bool { model == nil || (loaded && !fromSaved && self.preset == preset) }
     /// The values to keep for later (`FXSavedValues.save`): only once they were read or restored.
-    public var floatsToSave: [Float]? { loaded ? model?.wireFloats(values) : nil }
+    public var floatsToSave: [Float]? {
+        guard loaded, let model, var out = model.wireFloats(values) else { return nil }
+        for (i, x) in pedalFloats where model.params.indices.contains(i) && model.params[i].wireIndex < out.count { out[model.params[i].wireIndex] = x }
+        return out
+    }
     public static let stoppedNote = "The pedal left a question of the editor unanswered, so the values of effects can’t be read now. Disconnect and connect again to read them."
     /// `readNote` while the session reads no values (`SessionEvent.effectReadsStopped`).
     public func readNote(stopped: Bool) -> String? { readNote.map { stopped && on ? Self.stoppedNote : $0 } }

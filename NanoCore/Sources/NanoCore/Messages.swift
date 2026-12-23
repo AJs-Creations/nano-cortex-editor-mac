@@ -130,16 +130,18 @@ public enum Messages {
         return UploadReply(ok: f.int(3) == 1, userIndex: Int(rec?.int(1) ?? 0), name: rec?.string(2) ?? "", hash: rec?.string(3) ?? "")
     }
 
-    /// Type 29: preset change. Footswitch slots −1 = unchanged; field 9 is the footswitch slot (0–3, IA…IIB)
-    /// holding the preset, 4 when it is on none (phone trace 2026-10-09: preset 8 on IIA sent 9:2, 16 on IIB 9:3).
+    /// Type 29: preset change. Footswitch slots −1 = unchanged; field 9 is the footswitch slot holding the preset (0 IA, 1 IB),
+    /// or 4: on none, or on IIA / IIB (`FootswitchSlot.presetChangeSlot`).
     public static func presetChange(index: Int, footswitchSlot: Int = 4) -> [UInt8] {
         let body = ProtoWriter().int(3, 0).int(4, UInt64(index)).int32(5, -1).int32(6, -1).int32(7, -1).int32(8, -1).int(9, UInt64(footswitchSlot)).build()
         return Frame.single(body: body, type: MessageType.setPresetSlots.rawValue)
     }
     /// Field 9 for a change to `index`, given the current footswitch assignments.
     public static func presetChange(index: Int, footswitch: Footswitches?) -> [UInt8] {
-        presetChange(index: index, footswitchSlot: footswitch?.slot(holding: index)?.rawValue ?? 4)
+        presetChange(index: index, footswitchSlot: footswitch?.slot(holding: index)?.presetChangeSlot ?? FootswitchSlot.onNone)
     }
+    /// Whether a type-30 answer accepts the change: field 4 is 1. A refusal leaves it out, `{1: 1}`.
+    public static func presetChangeAccepted(_ body: [UInt8]) -> Bool { ProtoFields.parse(body).int(4) == 1 }
     /// Type 30 ack the app must send when the pedal reports a change (status = 1).
     public static let presetChangeAck: [UInt8] = Frame.single(body: ProtoWriter().int(4, 1).build(), type: MessageType.setPresetSlotsReply.rawValue)
 

@@ -293,6 +293,8 @@ public actor FakePedal: NanoTransport {
         public var ignoreMuteOutputWrite = false
         /// Drops type-29 preset-change replies for these 0-based preset indices.
         public var failPresetLoads: Set<Int> = []
+        /// Refuses a change to these 0-based preset indices as the pedal does (`refusedPresetChange`), whatever field 9 says.
+        public var refusePresetLoads: Set<Int> = []
         /// The write of a state question fails: `.refused`, it never reaches the pedal; `.delivered`, it did all the same.
         public enum StateWrites: Sendable { case normal, refused, delivered }
         public var stateWrites = StateWrites.normal
@@ -320,6 +322,8 @@ public actor FakePedal: NanoTransport {
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
     public func setHooks(_ h: Hooks) { hooks = h }
+    /// The answers (30) of a real pedal on 2.3.0 to a preset change: `06 C0 08 01 1E 00 00 00` and `08 C0 08 01 20 01 1E 00 00 00`.
+    static let refusedPresetChange = ProtoWriter().int(1, 1).build(), acceptedPresetChange = ProtoWriter().int(1, 1).int(4, 1).build()
     /// Runs, and is waited for, before a write reaches the pedal (the tests hold one back here); what it throws fails the write.
     public func setWriteGate(_ gate: (@Sendable ([UInt8]) async throws -> Void)?) { writeGate = gate }
     private var writeGate: (@Sendable ([UInt8]) async throws -> Void)?
@@ -644,6 +648,8 @@ public actor FakePedal: NanoTransport {
             reply(body: ProtoWriter().int(1, 1).int(4, 1).build(), type: 30)
         case 29:  // preset change (the footswitch slots stay as they are)
             let target = Int(f.int(4) ?? 0)
+            // Firmware 2.3.0 refuses the slots IIA and IIB (2, 3) in field 9 and stays where it is (hardware, 2026-12-22).
+            if [2, 3].contains(f.int(9) ?? 0) || hooks.refusePresetLoads.contains(target) { reply(body: Self.refusedPresetChange, type: 30); break }
             loadedPresets.append(target)
             // Apply the preset switch BEFORE checking failPresetLoads so tests accurately model
             // a delivered BLE switch whose type-30 reply was lost on the wire!
@@ -652,7 +658,7 @@ public actor FakePedal: NanoTransport {
             restoreSavedSound()
             state.tempo = state.presetTempos[state.presetIndex] ?? Tempo.defaultBPM; state.liveTempo = state.tempo
             if hooks.failPresetLoads.contains(target) { break }
-            reply(body: ProtoWriter().int(4, 1).build(), type: 30)
+            reply(body: Self.acceptedPresetChange, type: 30)
             dirty(false)
         case 111: // rename
             let idx = Int(f.int(3) ?? 0); if idx < state.presetNames.count, let n = f.string(4) { state.presetNames[idx] = n }

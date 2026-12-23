@@ -244,7 +244,11 @@ footswitch preset slots, footswitch I / II × bank A / B. They live in the state
 Values are 0-based preset indexes; a missing state field is 0 (protobuf default), so "preset 1" is an absent field.
 
 - **Preset change** (ours): type 29 `{3: 0, 4: index, 5..8: −1, 9: slot}`; field 9 is the slot 0–3 (IA…IIB) that
-  holds the preset, 4 when it is on none. The trace: preset 8 on IIA sent `9: 2`, preset 16 on IIB `9: 3`.
+  holds the preset, 4 when it is on none. The trace (firmware 2.2.1): preset 8 on IIA sent `9: 2`, preset 16 on IIB `9: 3`.
+  **Firmware 2.3.0 refuses 2 and 3** (hardware, 2026-12-22, preset 8 on IIA and 16 on IIB): it stays on the loaded preset and
+  answers type 30 without field 4, `06 C0 08 01 1E 00 00 00`. With `9: 4` the same presets load:
+  `08 C0 08 01 20 01 1E 00 00 00`. 0 and 1 (IA, IB) were accepted on 2.3.0. So the editor sends 0 or 1 for a preset on IA / IB
+  and 4 for all others, and takes a change as done only when field 4 of the answer is 1.
   −1 is the 10-byte varint `FF FF FF FF FF FF FF FF FF 01`.
 - **Assign**: the same message with field 4 = −1, the target slot's field = the preset, the other three −1, field 9 = 0.
   The pedal answers 115 `{1: 1}`, 31 `{1: 1}`, 30 `{1: 1, 4: 1}`; the app then re-reads the state (type 1).

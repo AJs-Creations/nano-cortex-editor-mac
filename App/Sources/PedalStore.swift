@@ -507,7 +507,8 @@ final class PedalStore {
             var b = old ?? Block(model: model, on: false, unknownId: unknown, preset: st.presetIndex)
             let wasOn = old?.on ?? false
             b.on = fx?.on ?? false; b.unknownId = unknown
-            if old == nil || old?.model?.name != model?.name || (presetChanged && b.preset != st.presetIndex) {
+            // A load that is done, also of the same preset: the pedal has what is stored, not what was edited or imported.
+            if old == nil || loaded || old?.model?.name != model?.name || (presetChanged && b.preset != st.presetIndex) {
                 b.model = model; b.reset(preset: st.presetIndex)
                 restoreSavedValues(&b, slot)
             } else if !b.loaded || b.preset != st.presetIndex {
@@ -641,10 +642,30 @@ final class PedalStore {
         return Task {
             await changeEnds()
             guard !told(positionsRefusal(since: seen)), await stopAnyAudition("the preset switch"), !told(positionsRefusal(since: seen)), saved == nil || covers(saved!, "the preset was not changed") else { return false }
-            let load = loads.began(expecting: index); defer { finishLoad(load) }
+            let known = !loads.loading, load = loads.began(expecting: index); defer { finishLoad(load) }
             do { return await applyState(try await session.selectPreset(index: index), presetLoad: true) }
-            catch { append("Preset change failed: \(error)"); return false }
+            catch { append("Preset change failed: \(error)"); await refused(error, load, known: known); return false }
         }
+    }
+    /// The pedal refused a preset change and still has the preset on screen: nothing was loaded, so its edits and values stay, and an
+    /// ordinary read follows. `known`: no other load was open before this one. Otherwise `finishLoad` finds out.
+    private func refused(_ error: any Error, _ load: Int, known: Bool) async {
+        guard let no = error as? PresetRefused else { return }
+        toast("\(no)")
+        guard known, loads.load == load, let now = state?.presetIndex, no.reported == now else { return }
+        if no.dirty == true { dirty = true }
+        loads.cancelPreservingCurrent(load)
+        await refreshState()
+    }
+    /// For a backup or a restore, after a refusal: why no other preset change may go out, nil when there is nothing to lose. Unsaved
+    /// edits are latched (`dirty`) at once. When it can't be read whether there are any, that counts as if there were.
+    func unsavedAfterRefusal(_ no: PresetRefused, session: Session, timeout: TimeInterval) async -> (code: String, reason: String)? {
+        var unsaved = no.dirty
+        if unsaved == nil { unsaved = (try? await session.statesFromNow(timeout: timeout))?.contains(where: \.dirty) }
+        if unsaved == false { return nil }
+        dirty = true
+        return unsaved == true ? ("dirty", "That preset has unsaved edits, which were left alone.")
+            : ("state_unconfirmed", "Whether that preset has unsaved edits could not be read, so no other preset was loaded.")
     }
     /// A footswitch (or MIDI) loaded another preset: the session asks for its state. If that answer is lost, ask again.
     private func pedalChangedPreset(to index: Int) {
@@ -731,14 +752,14 @@ final class PedalStore {
         guard await stopAnyAudition("Discard"), !told(firstReadRefusal(since: list)) else { return false }
         abandonTempo()
         let index = presetIndex
-        let load = loads.began(expecting: index); defer { finishLoad(load) }
+        let known = !loads.loading, load = loads.began(expecting: index); defer { finishLoad(load) }
         do {
             let st = try await session.selectPreset(index: index)
             guard await applyState(st, presetLoad: true) else { return false }
             append("Discarded the edits to preset \(index + 1)")
             toast("Edits discarded; preset \(index + 1) reloaded")
             return true
-        } catch { append("Discard failed: \(error)"); return false }
+        } catch { append("Discard failed: \(error)"); await refused(error, load, known: known); return false }
     }
     /// The question's "Save and switch".
     func saveAndSwitch(_ index: Int) {
@@ -1442,17 +1463,21 @@ final class PedalStore {
         var caps: [Int: [Int]] = [:], cabs: [Int: [Int]] = [:]
         scanning = 0; usage = nil
         let load = loads.began(expecting: origin); defer { finishLoad(load) }
-        var complete = true
+        var complete = true, unsaved = false
         for i in 0..<presetNames.count where !presetIsEmpty(i) {
             do {
                 let s = try await session.selectPreset(index: i)
-                guard s.presetIndex == i else { throw TransportError.refused("the pedal is on preset \(s.presetIndex + 1)") }
+                guard s.presetIndex == i else { if s.dirty { dirty = true }; throw TransportError.refused("the pedal is on preset \(s.presetIndex + 1)") }
                 if let c = s.captureSlot { caps[c, default: []].append(i) } else if s.captureFromLibrary { caps[0, default: []].append(i) }   // 0 = straight from the library
                 if s.cabFromLibrary { cabs[0, default: []].append(i) } else if s.cabSlot > 0 { cabs[s.cabSlot, default: []].append(i) }
-            } catch { append("Slot scan stopped at preset \(i + 1): \(error)"); complete = false; break }
+            } catch { append("Slot scan stopped at preset \(i + 1): \(error)"); complete = false
+                if let no = error as? PresetRefused, let edits = await unsavedAfterRefusal(no, session: session, timeout: 2) { append("The scan did not go back to preset \(origin + 1). \(edits.reason)"); unsaved = true }
+                break
+            }
             scanning = i + 1
         }
-        if let back = try? await session.selectPreset(index: origin) { await applyState(back, presetLoad: true) }
+        // Edits on the preset that stayed loaded, or edits that can't be ruled out, stay: going back would drop them.
+        if !unsaved, complete || !dirtyForPrompt, let back = try? await session.selectPreset(index: origin) { await applyState(back, presetLoad: true) }
         complete = complete && self.session === session && listChanges == changes && listNumber == number   // a new session per connection, there after its first read
         if complete { usage = SlotUsage(captures: caps, cabs: cabs, date: Date()) }
         scanning = nil

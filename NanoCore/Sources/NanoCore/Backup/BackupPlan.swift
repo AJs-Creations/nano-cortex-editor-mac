@@ -1089,10 +1089,16 @@ public struct BackupListAndLibraryResult: Sendable {
 public struct BackupPresetReadResult: Equatable, Sendable {
     public var ok: Bool
     public var error: String?
+    /// The pedal did answer: it refused the change, or stayed on another preset. `error` says which.
+    public var refused: Bool
+    /// The preset that stayed loaded has unsaved edits, or it could not be read whether it has: no further preset change may go out.
+    public var unsavedEdits: Bool
 
-    public init(ok: Bool, error: String? = nil) {
+    public init(ok: Bool, error: String? = nil, refused: Bool = false, unsavedEdits: Bool = false) {
+        self.unsavedEdits = unsavedEdits
         self.ok = ok
         self.error = error
+        self.refused = refused
     }
 }
 
@@ -1884,9 +1890,10 @@ public enum BackupRunner {
                 errors.append(BackupErrorEntry(preset: n, message: interruptReason))
                 break
             }
-            if await env.isDirty() {
+            let dirtyAfterRead = await env.isDirty()
+            if readRes.unsavedEdits || dirtyAfterRead {
                 dirtyDuringScan = true
-                interruptReason = "Unsaved edits appeared on the pedal while reading preset \(n); stopped switching presets immediately."
+                interruptReason = readRes.unsavedEdits ? readRes.error ?? "" : "Unsaved edits appeared on the pedal while reading preset \(n); stopped switching presets immediately."
                 errors.append(BackupErrorEntry(preset: n, message: interruptReason))
                 break
             }
@@ -2175,7 +2182,7 @@ public enum BackupRunner {
                 )
                 let stillConnAfterBack = await env.isStillConnected()
                 let muteStillOnAfterBack = await env.isMuteConfirmedOn()
-                let dirtyAfterBack = await env.isDirty()
+                let dirtyNow = await env.isDirty(), dirtyAfterBack = backRes.unsavedEdits || dirtyNow
                 originRestored = backRes.ok && stillConnAfterBack && muteStillOnAfterBack && !dirtyAfterBack
                 if originRestored {
                     unmuteExpectedPreset = originPreset
@@ -2190,10 +2197,10 @@ public enum BackupRunner {
                     errors.append(BackupErrorEntry(preset: originPreset, message: originRestoreWarning!))
                 } else if dirtyAfterBack {
                     dirtyDuringScan = true
-                    originRestoreWarning = "Unsaved edits appeared while returning to origin Preset \(originPreset); Mute Guitar Output was kept ON for safety."
+                    originRestoreWarning = "Unsaved edits appeared while returning to origin Preset \(originPreset); Mute Guitar Output was kept ON for safety." + (backRes.unsavedEdits ? backRes.error.map { " " + $0 } ?? "" : "")
                     errors.append(BackupErrorEntry(preset: originPreset, message: originRestoreWarning!))
                 } else if !originRestored {
-                    originRestoreWarning = "Could not return to origin Preset \(originPreset); Mute Guitar Output was kept ON for safety. Switch back to your preset and check Mute before playing."
+                    originRestoreWarning = "Could not return to origin Preset \(originPreset); Mute Guitar Output was kept ON for safety. Switch back to your preset and check Mute before playing." + (backRes.refused ? backRes.error.map { " " + $0 } ?? "" : "")
                     errors.append(BackupErrorEntry(preset: originPreset, message: originRestoreWarning!))
                 }
             }
