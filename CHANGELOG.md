@@ -32,6 +32,8 @@ The release workflow copies the section of a version into its GitHub Release not
 - **A deleted preset counts as empty right away:** firmware 2.3.0 keeps the names of the old capture and cab in its list for a while.
   The editor took such a preset for one in use, and a restore reported that clearing it had failed.
 - **A finished backup shows up in the Library** also when another tab was open while it ran.
+- **A cab level and filters that are marked unread are never written:** for a cab that is on, importing or restoring such a
+  preset set 0 dB, 20 Hz and 20000 Hz. The pedal's own values are now kept, a restore says so, and the Library shows "Unread".
 
 ## [1.3.1] - December 2026
 

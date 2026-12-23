@@ -1790,7 +1790,9 @@ public enum RestorePlan {
         }
 
         // Cab tone float32 0...1 controls (±1e-4 tolerance!)
-        if wantCabOn {
+        if !plan.applyCabTone {   // unread in the backup: nothing was sent, so there is nothing to compare
+            warnings.append("Cab level and filters were unread in the backup, so they were not restored; the pedal’s own values were kept.")
+        } else if wantCabOn {
             if let c = actual.cab {
                 let gotLvl = Double(c.levelNorm ?? Float(Cab.levelDbToNormalized(c.levelDb)))
                 let gotHp = Double(c.highPassNorm ?? Float(Cab.highPassToNormalized(c.highPassHz)))

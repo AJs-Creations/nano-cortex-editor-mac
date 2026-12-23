@@ -1672,11 +1672,13 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 store.cab.on = true; store.cab.slot = slot; store.cab.fromLibrary = false; store.cab.name = name; store.cab.known = []
                 try? await Task.sleep(for: settle)
                 if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped at cab tone (\(r)).") }
-                _ = await sendStep("Cab level") { await session.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
-                if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped at cab HPF (\(r)).") }
-                _ = await sendStep("Cab high pass") { await session.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
-                if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped at cab LPF (\(r)).") }
-                _ = await sendStep("Cab low pass") { await session.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
+                if plan.applyCabTone {   // unread in the file: the pedal keeps its own level and filters
+                    _ = await sendStep("Cab level") { await session.setCabLevel(normalized: plan.cabLevelNorm, expectedGeneration: generation) }
+                    if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped at cab HPF (\(r)).") }
+                    _ = await sendStep("Cab high pass") { await session.setCabHighPass(normalized: plan.cabHighPassNorm, expectedGeneration: generation) }
+                    if let r = await abortReason() { return RestoreApplyResult(ok: false, aborted: r, failedSteps: failedSteps, error: "Stopped at cab LPF (\(r)).") }
+                    _ = await sendStep("Cab low pass") { await session.setCabLowPass(normalized: plan.cabLowPassNorm, expectedGeneration: generation) }
+                }
 
                 // Optional factory cab mic/pos write ONLY if user opted in (`applyCabMic == true`):
                 // Round-3 P1 (6): Require a FRESH metadata list read + correlated post-write cab identity read-back
