@@ -1,6 +1,6 @@
 // Shared preset / backup format validator (format/FORMAT.md, format/errors.json).
 // Ports pro/preset-format.js from nano-cortex-editor so both editors agree on every
-// case in format/tests/cases.json (108 cases) and hostile-input checks.
+// case in format/tests/cases.json and hostile-input checks.
 //
 // Three steps, each only when the previous step found no error:
 //   1. File (size, UTF-8, depth <= 32, JSON syntax, duplicate/long keys, finite numbers,
@@ -104,7 +104,26 @@ public struct PresetEffectTable: Sendable {
 }
 
 public final class NanoPresetChecker: Sendable {
-    public static let version = "1.0-draft.1"
+    /// What every written file says, also one made from a `1.0-draft.1` or a later `1.x` file.
+    public static let version = "1.0"
+    /// What editors wrote before `1.0`. It means the same and is read without a warning (FORMAT.md, "Versions").
+    static let legacyVersion = "1.0-draft.1"
+    /// Every `1.x`. Not `$` at the end: NSRegularExpression also lets that match before a last line break ("1.0\n").
+    private static let readableVersion = try! NSRegularExpression(pattern: #"^1\.(0|[1-9][0-9]*)(?![\s\S])"#)
+
+    static func readsVersion(_ version: String) -> Bool {
+        version == legacyVersion
+            || readableVersion.firstMatch(in: version, range: NSRange(version.startIndex..., in: version)) != nil
+    }
+
+    /// `document` with the current version, for writing. Only for a document that passed the check as it came: checked
+    /// after this, a later `1.x` would lose its `format.newer` warning.
+    static func asCurrentVersion(_ document: JSONValue) -> JSONValue {
+        guard case .object(var root) = document else { return document }
+        root["formatVersion"] = .string(version)
+        return .object(root)
+    }
+
     public static let maxBytesPreset = 256 * 1024
     public static let maxBytesBackup = 4 * 1024 * 1024
     public static let maxFindings = 1000
@@ -183,9 +202,13 @@ public final class NanoPresetChecker: Sendable {
                         kind = k
                         parsedData = value
                         let ver = obj["formatVersion"]
-                        if ver?.stringValue != Self.version {
+                        if let text = ver?.stringValue, Self.readsVersion(text) {
+                            if text != Self.version && text != Self.legacyVersion {
+                                try warn("format.newer", "formatVersion", "The file has version \(PresetJSONScanner.short(text)) of the format; this editor knows \(Self.version) and ignores what is newer.")
+                            }
+                        } else {
                             let shown = ver.map { PresetJSONScanner.short($0.compact) } ?? "null"
-                            try add("format.version", "formatVersion", "This editor reads version \(Self.version) of the format, not \(shown).")
+                            try add("format.version", "formatVersion", "This editor reads version 1.x of the format, not \(shown).")
                         }
                     }
                 } else {

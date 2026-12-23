@@ -1,4 +1,4 @@
-// Single-preset JSON export and live-edit import (nano-preset 1.0-draft.1).
+// Single-preset JSON export and live-edit import (nano-preset 1.0).
 //
 // Export builds a NanoCore `PresetExportSnapshot` (referencing captures only,
 // keeping factory cab mic+position, never querying bypassed effects, never
