@@ -990,7 +990,9 @@ public actor Session {
         catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
         guard Messages.presetChangeAccepted(answer) else {
             loadedIndex = nil   // not the one asked for; edits wait for the state (`presetUnread`)
-            let refusal = PresetRefused(requested: index, reported: try? await requestState(timeout: timeout).presetIndex)
+            // An answer to an earlier question may not know the newest edit: all are awaited, and one that says unsaved is enough.
+            let seen = try? await statesFromNow(timeout: timeout)
+            let refusal = PresetRefused(requested: index, reported: seen?.last?.presetIndex, dirty: seen?.contains(where: \.dirty))
             emit.yield(.log("Preset change \(index + 1): \(refusal)"))
             throw refusal
         }

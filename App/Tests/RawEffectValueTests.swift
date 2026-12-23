@@ -51,6 +51,74 @@ final class RawEffectValueTests: XCTestCase {
         }
     }
 
+    /// Less than half a step away and the same option: no edit, but the float is the pedal's newest.
+    func testAReportWithinHalfAStepReplacesItToo() async throws {
+        try await StoreRig.with { rig in
+            try await self.prepare(rig); let before = rig.store.live.applied["fxParam", default: 0]
+            await rig.pedal.turnFXOnPedal(.post2, index: Self.model.params[Self.sync].wireIndex, raw: 128)
+            try await rig.until("the report") { rig.store.live.applied["fxParam", default: 0] > before }
+            let note = try await self.exported(rig); XCTAssertEqual(note["value"]?.stringValue, "1/2T")
+            XCTAssertEqual(try XCTUnwrap(note["raw"]?.numberValue), 128.0 / 255, accuracy: 1e-6)
+        }
+    }
+
+    // MARK: the same preset loaded again
+
+    /// The preset is stored with the effect as it is now, on or off; then Sync Note is turned to 1/8 and not saved.
+    private func editUnsaved(_ rig: StoreRig, storedOn: Bool) async throws {
+        try await prepare(rig)
+        await rig.pedal.mutate { $0.fxOn[.post2] = storedOn }; await rig.pedal.rememberPresets(); await rig.pedal.mutate { $0.fxOn[.post2] = true }
+        rig.store.setFXParam(.post2, index: Self.sync, value: 3, commit: true); try await rig.settled()
+        if !storedOn { rig.store.setFX(.post2, on: false); try await rig.settled() }
+        XCTAssertTrue(rig.store.blocks[.post2]!.valuesKnown(preset: rig.store.presetIndex)); XCTAssertEqual(rig.store.blocks[.post2]!.values[Self.sync], 3)
+    }
+
+    /// Off, so the pedal can't say what it has now: the discarded value is not exported as if it could.
+    func testDiscardedValuesOfAnEffectThatIsOffAreNotKnown() async throws {
+        try await StoreRig.with { rig in
+            try await self.editUnsaved(rig, storedOn: false); let s = rig.store, here = s.presetIndex
+            // An ordinary read, and Refresh, keep them.
+            _ = await s.refreshState(); XCTAssertTrue(s.blocks[.post2]!.valuesKnown(preset: here))
+            let from = await rig.sent(); s.refresh(); try await rig.until("the refresh") { await rig.sent() > from }
+            try await rig.settled(); try await Task.sleep(for: .milliseconds(100)); XCTAssertTrue(s.blocks[.post2]!.valuesKnown(preset: here))
+            let done = await s.discardEdits(); XCTAssertTrue(done); XCTAssertEqual(s.presetIndex, here); XCTAssertEqual(s.blocks[.post2]?.on, false)
+            XCTAssertFalse(s.blocks[.post2]!.valuesKnown(preset: here))
+            try await rig.settled(); let data = try await s.buildCurrentPresetExportData().get().data
+            XCTAssertNil(NanoPresetChecker.shared.check(data).data?["preset"]?["effects"]?["post2"]?["params"]?["Sync Note"])
+            let asked = await rig.pedal.bypassedReads; XCTAssertEqual(asked, 0)
+        }
+    }
+
+    /// On: not known until the pedal has said them again.
+    func testDiscardedValuesOfAnEffectThatIsOnWaitForARead() async throws {
+        try await StoreRig.with { rig in
+            try await self.editUnsaved(rig, storedOn: true); let s = rig.store, here = s.presetIndex
+            var h = FakePedal.Hooks(); h.dropFXReads = true; await rig.pedal.setHooks(h)
+            let from = await rig.sent(), done = await s.discardEdits(); XCTAssertTrue(done); XCTAssertFalse(s.blocks[.post2]!.valuesKnown(preset: here))
+            // The first read is lost, whichever effect it is for: until all that are on have been read there is no export.
+            try await rig.until("a read") { await rig.types(since: from).contains(137) }
+            if case .success = await s.buildCurrentPresetExportData() { XCTFail("exported without the pedal's values") }
+            await rig.pedal.setHooks(FakePedal.Hooks())
+            @MainActor func unread() -> [Slot] { Slot.allCases.filter { s.blocks[$0]!.on && !s.blocks[$0]!.valuesKnown(preset: here) } }
+            try await rig.until("the values", seconds: 20) {
+                for slot in unread() { s.readAfterEnable(slot) }
+                if !unread().isEmpty { try? await Task.sleep(for: .milliseconds(600)) }
+                return unread().isEmpty
+            }
+            let note = try await self.exported(rig); XCTAssertEqual(note["raw"]?.numberValue, 0.5)
+        }
+    }
+
+    /// Refused, so nothing was loaded: the edits are still on the pedal, and so are their values here.
+    func testARefusedDiscardKeepsThem() async throws {
+        try await StoreRig.with { rig in
+            try await self.editUnsaved(rig, storedOn: false); let s = rig.store, here = s.presetIndex
+            var h = FakePedal.Hooks(); h.refusePresetLoads = [here]; await rig.pedal.setHooks(h)
+            let done = await s.discardEdits(); XCTAssertFalse(done); try await rig.settled()
+            XCTAssertTrue(s.dirtyForPrompt); XCTAssertTrue(s.blocks[.post2]!.valuesKnown(preset: here)); XCTAssertEqual(s.blocks[.post2]!.values[Self.sync], 3)
+        }
+    }
+
     func testABackupAndAnImportKeepIt() async throws {
         try await StoreRig.with { rig in
             try await self.prepare(rig); await rig.pedal.rememberPresets()

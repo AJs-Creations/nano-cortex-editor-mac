@@ -1094,6 +1094,11 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                     return BackupPresetReadResult(ok: false, error: "Pedal disconnected.")
                 }
                 guard st.presetIndex == index else {
+                    if st.dirty {
+                        store.dirty = true
+                        store.finishLoad(load)
+                        return BackupPresetReadResult(ok: false, error: "The pedal stayed on preset \(st.presetIndex + 1), which has unsaved edits. They were left alone.", refused: true, unsavedEdits: true)
+                    }
                     why = "The pedal stayed on preset \(st.presetIndex + 1) instead of loading preset \(number)."
                     store.finishLoad(load)
                     continue
@@ -1116,9 +1121,15 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
                 let settled = await store.settlePresetForBackup(number, session: session, timeout: timeout)
                 if settled.ok { return settled }
             } catch {
-                store.finishLoad(load)
-                if let no = error as? PresetRefused { why = "\(no)" }
                 store.append("Backup preset load \(number) failed: \(error)")
+                if let no = error as? PresetRefused {
+                    why = "\(no)"
+                    if let edits = await store.unsavedAfterRefusal(no, session: session, timeout: timeout) {
+                        store.finishLoad(load)
+                        return BackupPresetReadResult(ok: false, error: "\(no) \(edits.reason)", refused: true, unsavedEdits: true)
+                    }
+                }
+                store.finishLoad(load)
             }
         }
         return BackupPresetReadResult(ok: false, error: why ?? "Preset \(number) did not respond in time.", refused: why != nil)

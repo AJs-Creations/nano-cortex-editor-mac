@@ -25,6 +25,10 @@ The release workflow copies the section of a version into its GitHub Release not
 - **Exact effect values in exported presets and backups:** the `raw` value of an effect is now the pedal's own number until you
   change that value. Before, it was worked out from the rounded value on screen, which could move a switch such as an Analog
   Delay's Sync Note.
+- **Unsaved edits survive a refused preset change:** a backup or a restore stops, with the output still muted, when the pedal
+  refuses a preset while the loaded one has unsaved edits. It no longer tries again over them.
+- **Discarded effect values are not exported:** after Discard, an effect that is switched off counts as not read, because the
+  pedal can't report its values.
 
 ## [1.3.1] - December 2026
 

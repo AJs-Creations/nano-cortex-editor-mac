@@ -1360,8 +1360,13 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
                 // type-1 timed out!) — keep `loads.loading == true` (NEVER unlock stale old preset) and mark sentAny!
                 sentAny = true
                 store.reorder.knowledge.readFailed()
-                if let no = error as? PresetRefused { why = "\(no)" }
                 store.append("Restore preset load \(number) failed: \(error)")
+                if let no = error as? PresetRefused {
+                    why = "\(no)"
+                    if let edits = await store.unsavedAfterRefusal(no, session: session, timeout: timeout) {
+                        return RestoreSwitchResult(ok: false, aborted: true, sentSwitch: true, code: edits.code, error: "\(no) \(edits.reason)")
+                    }
+                }
             }
         }
         return RestoreSwitchResult(ok: false, sentSwitch: sentAny, code: why == nil ? nil : "refused", error: why ?? "Preset \(number) did not respond in time.")
@@ -2084,6 +2089,11 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
         do {
             readState = try await session.selectPreset(index: index, timeout: timeout)
             guard store.connected, store.session === session, readState.presetIndex == index else {
+                if store.connected, store.session === session, readState.dirty {
+                    store.dirty = true
+                    store.reorder.knowledge.readFailed()
+                    return RestoreReadBackResult(ok: false, aborted: true, code: "dirty", error: "The pedal is on preset \(readState.presetIndex + 1), which has unsaved edits. They were left alone.")
+                }
                 store.reorder.knowledge.readFailed()
                 return RestoreReadBackResult(ok: false, error: "Could not reload Preset \(number) from flash." + (readState.presetIndex == index ? "" : " The pedal is on preset \(readState.presetIndex + 1)."))
             }
@@ -2136,6 +2146,10 @@ private final class StoreRestoreEnvironment: RestoreEnvironment, @unchecked Send
             return RestoreReadBackResult(ok: false, aborted: true, code: "cancelled_after_submit", error: "Reload of Preset \(number) cancelled after submission; pedal state must be re-synced.")
         } catch {
             store.reorder.knowledge.readFailed()
+            if let no = error as? PresetRefused, let edits = await store.unsavedAfterRefusal(no, session: session, timeout: timeout) {
+                store.append("Restore reload of preset \(number) failed: \(no)")
+                return RestoreReadBackResult(ok: false, aborted: true, code: edits.code, error: "\(no) \(edits.reason)")
+            }
             return RestoreReadBackResult(ok: false, error: "Could not reload Preset \(number) after saving: \(error)")
         }
 

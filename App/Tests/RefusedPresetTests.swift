@@ -84,6 +84,81 @@ final class RefusedPresetTests: XCTestCase {
         RestoreOptions(mode: .selected, selectedSlots: slots, restoreSlots: false, restoreFootswitches: false, applyExpression: false, ensureEmptyCleared: false)
     }
 
+    // MARK: unsaved edits on the preset that stayed loaded (only the state read after the refusal says so, no report does)
+
+    /// The change to `preset` is refused once, after `skip` that were not; right before, the gain is turned to 99 on the pedal.
+    /// A second try would be let through, and the edit would be gone. `unreadable`: nor is a state answered from then on.
+    private func refuseOnce(_ preset: Int, after skip: Int = 0, unreadable: Bool = false, _ rig: StoreRig) async {
+        let pedal = rig.pedal, count = Count()
+        await pedal.setWriteGate { bytes in
+            guard Frame.type(of: bytes) == 29, let body = Frame.body(of: bytes), Int(ProtoFields.parse(body).int(4) ?? 0) == preset else { return }
+            var h = FakePedal.Hooks()
+            if count.next() == skip {
+                h.refusePresetLoads = [preset]; h.dropStateReads = unreadable
+                await pedal.mutate { $0.amp[.gain] = 99; $0.dirty = true }
+            }
+            await pedal.setHooks(h)
+        }
+    }
+    private func loads(_ rig: StoreRig, since from: Int) async -> [Int] {
+        await rig.pedal.writes.dropFirst(from).filter { Frame.type(of: $0) == 29 }.compactMap { Frame.body(of: $0) }.map { Int(ProtoFields.parse($0).int(4) ?? 0) }
+    }
+    private func checkEditIsThere(_ rig: StoreRig, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let s = await rig.pedal.state
+        XCTAssertEqual(s.amp[.gain], 99, "the edit is still on the pedal", file: file, line: line); XCTAssertTrue(s.dirty, file: file, line: line)
+        XCTAssertTrue(s.muteOutputs, "the output stays muted", file: file, line: line)
+        await rig.pedal.setHooks(FakePedal.Hooks())
+        try await rig.until("unsaved in the editor", file: file, line: line) { rig.store.dirtyForPrompt }
+    }
+
+    func testABackupStopsAtARefusalOverUnsavedEdits() async throws {
+        for unreadable in [false, true] {
+            try await StoreRig.with { rig in
+                try await self.prepare(rig, origin: 0); await self.refuseOnce(7, unreadable: unreadable, rig)
+                let from = await rig.sent(), r = await rig.store.runMutedBackup()
+                let sent = await self.loads(rig, since: from); XCTAssertEqual(sent, [7], "no second try, no other preset, no way back")
+                XCTAssertFalse(r.ok); XCTAssertFalse(r.muteRestored); XCTAssertTrue(r.errors.contains { $0.message.contains("refused") && $0.message.contains("unsaved edits") }, "\(r.errors)")
+                try await self.checkEditIsThere(rig)
+            }
+        }
+    }
+
+    func testABackupOnItsWayBackStopsAtARefusalOverUnsavedEdits() async throws {
+        try await StoreRig.with { rig in
+            try await self.prepare(rig, origin: 0); await self.refuseOnce(0, rig)
+            let from = await rig.sent(), r = await rig.store.runMutedBackup()
+            let sent = await self.loads(rig, since: from); XCTAssertEqual(sent, [7, 15, 0])
+            XCTAssertFalse(r.originRestored); XCTAssertFalse(r.muteRestored); XCTAssertTrue(r.originRestoreWarning?.contains("unsaved edits") == true, r.originRestoreWarning ?? "none")
+            try await self.checkEditIsThere(rig)
+        }
+    }
+
+    /// The load before writing, the reload after the save, and the way back to preset 1.
+    func testARestoreStopsAtARefusalOverUnsavedEdits() async throws {
+        for (preset, skip, unreadable, expected) in [(15, 0, false, [15]), (15, 0, true, [15]), (15, 1, false, [15, 15]), (0, 0, false, [15, 15, 0])] {
+            try await StoreRig.with { rig in
+                try await self.prepare(rig, origin: 0)
+                let made = await rig.store.runMutedBackup(), valid = try rig.store.loadAndValidateBackupForRestore(backupId: try XCTUnwrap(made.backupId)).get()
+                try await rig.settled(); await self.refuseOnce(preset, after: skip, unreadable: unreadable, rig)
+                let from = await rig.sent(), r = await rig.store.runMutedRestore(validatedBackup: valid, options: self.options([16]))
+                let sent = await self.loads(rig, since: from); XCTAssertEqual(sent, expected, "preset \(preset + 1), \(skip) before")
+                XCTAssertFalse(r.originVerified); XCTAssertFalse(r.muteRestored)
+                if preset == 15 { XCTAssertEqual(r.pauseState, unreadable ? "state_unconfirmed" : "dirty"); XCTAssertTrue(r.pauseReason?.contains("refused") == true, r.pauseReason ?? "none") }
+                else { XCTAssertTrue(r.originWarning?.contains("unsaved edits") == true, r.originWarning ?? "none") }
+                try await self.checkEditIsThere(rig)
+            }
+        }
+    }
+
+    /// Without unsaved edits a refusal is tried once more, as before.
+    func testARefusalWithNothingToLoseIsTriedAgain() async throws {
+        try await StoreRig.with { rig in
+            try await self.prepare(rig, origin: 0); await self.refuse([7], rig)
+            let from = await rig.sent(); _ = await rig.store.runMutedBackup()
+            let sent = await self.loads(rig, since: from); XCTAssertEqual(sent, [7, 7, 15, 0])
+        }
+    }
+
     /// A click on a preset: the editor stays on the one the pedal has, says so, and can be used.
     func testARefusedClickIsToldAndChangesNothing() async throws {
         try await StoreRig.with { rig in
@@ -94,4 +169,9 @@ final class RefusedPresetTests: XCTestCase {
             await self.refuse([], rig); s.selectPreset(7); try await rig.until("preset 8") { s.presetIndex == 7 && !s.loads.loading }
         }
     }
+}
+
+private final class Count: @unchecked Sendable {
+    private let lock = NSLock(); private var n = -1
+    func next() -> Int { lock.withLock { n += 1; return n } }
 }

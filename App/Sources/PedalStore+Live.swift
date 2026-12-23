@@ -269,11 +269,11 @@ extension PedalStore {
         count("fxParam")
         live.recentFXParam = (raw, Date())
         let value = Self.paramValue(Double(raw) / 255, meta: p.meta)
-        // Half a step of the pedal's is the same value, rounded.
+        // Half a step of the pedal's counts as the same value, rounded: it is no edit. The float is taken over all the same.
         let moved = b.float(at: index).map { abs(Double($0) * 255 - Double(raw)) > 0.5 } ?? true
         let differs = index >= b.values.count || b.values[index] != value && moved
         if turned("fx:\(slot.rawValue):\(index)", differs: differs, read: { self.readAfterEnable(slot) }) { return true }   // the state doesn't have it
-        guard index >= b.values.count || b.values[index] != value || moved else { return true }
+        guard index >= b.values.count || b.values[index] != value || b.float(at: index) != raw / 255 else { return true }
         b.set(value, at: index, preset: presetIndex, float: raw / 255)
         blocks[slot] = b
         saveCurrentValues(slot)   // only this value is now known: a saved set stays marked as saved

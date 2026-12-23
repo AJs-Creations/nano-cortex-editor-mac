@@ -53,6 +53,17 @@ final class PresetRefusalTests: XCTestCase {
         let st = try await session.selectPreset(index: 7); XCTAssertEqual(st.presetIndex, 7)
     }
 
+    /// The state read after a refusal is the only one that says there are unsaved edits: the error carries it.
+    func testARefusalSaysWhetherThereAreUnsavedEdits() async throws {
+        let p = await pedal(), session = Session(transport: p); _ = try await session.connect()
+        for (dirty, dropped) in [(true, false), (false, false), (true, true)] {
+            await p.mutate { $0.dirty = dirty }
+            var h = FakePedal.Hooks(); h.refusePresetLoads = [7]; h.dropStateReads = dropped; await p.setHooks(h)
+            do { _ = try await session.selectPreset(index: 7, timeout: 0.5); XCTFail("it was refused") }
+            catch { XCTAssertEqual(error as? PresetRefused, PresetRefused(requested: 7, reported: dropped ? nil : 26, dirty: dropped ? nil : dirty)) }
+        }
+    }
+
     /// The state cannot be read after a refusal either: still a refusal, and no edit goes out until a state has come.
     func testARefusalWithoutAStateIsStillOne() async throws {
         let p = await pedal(), session = Session(transport: p); _ = try await session.connect()

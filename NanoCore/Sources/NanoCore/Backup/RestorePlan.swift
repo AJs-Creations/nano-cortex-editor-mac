@@ -3294,7 +3294,7 @@ public enum RestoreRunner {
                     }
                 } else {
                     originVerified = false
-                    originWarning = "Could not confirm return to origin Preset \(originPreset) (state_unconfirmed); Mute Guitar Output was kept ON for safety." + (backRes.code == "refused" ? backRes.error.map { " " + $0 } ?? "" : "")
+                    originWarning = "Could not confirm return to origin Preset \(originPreset) (state_unconfirmed); Mute Guitar Output was kept ON for safety." + (["refused", "dirty", "state_unconfirmed"].contains(backRes.code) ? backRes.error.map { " " + $0 } ?? "" : "")
                 }
             }
 

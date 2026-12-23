@@ -88,6 +88,15 @@ needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
 
+### 2026-12-22 — Review of PR #57: unsaved edits, reloads, small reports
+**Step:** review fixes · **Model:** Opus
+**Did:** a refused preset change says whether there are unsaved edits, and a backup or a restore stops there instead of trying again
+or going back. Loading the same preset again makes the values of its effects unknown until they are read. A report less than half a
+step away updates the exact value too. The slot scan doesn't go back over unsaved edits after a refusal either.
+**Broke:** nothing. Nothing was sent to a real pedal.
+**Decisions:** #63, #64.
+**Next:** the same in the Electron edition, with #61 and #62; then a new full backup on the pedal.
+
 ### 2026-12-22 — Presets on IIA / IIB, refusals and raw effect values
 **Step:** follow-up to the pedal session of 2026-12-22 · **Model:** Opus
 **Did:** a preset change sends field 9 = 4 for presets on IIA and IIB, which firmware 2.3.0 refuses with 2 and 3. A refusal is an
