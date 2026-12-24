@@ -29,6 +29,11 @@ with a proper metronome. Unofficial and free (MIT).
   instrument icons; **Info…** shows a capture's author and tags; a usage scan shows which presets use each slot.
 - **Save, Save as, Rename, Delete, Discard**: edits are live; **Save** (⌘S) commits them. Save as copies the
   current sound into another slot; Discard reloads the preset as saved.
+- **Preset files**: export the current preset to a small open JSON file, or import one as unsaved live edits.
+- **Library** (works offline): keep as many presets as you like on your computer, with folders, tags, search and a preview
+  of the whole chain, and **Send to Pedal** as unsaved live edits. Both editions share it.
+- **Backup and restore**: back up all 64 presets with the guitar output muted, then restore all or only selected ones after
+  a review of what would change. Captures and IRs are named in the files, never copied from the pedal.
 - **Footswitch assignment** for the four 4-Preset-mode footswitch slots (IA, IB, IIA, IIB).
 - **Expression pedal assignments** per preset: sweeps with heel and toe values, and on/off switches.
 - **Preset tempo** with − / +, typing and **Tap**.
@@ -39,9 +44,9 @@ with a proper metronome. Unofficial and free (MIT).
   **Device** page for the pedal's LED brightness and USB playback volume.
 - **Cortex Cloud** tab: the Cortex Cloud website with your own login; on a capture's page, **Send to Nano Cortex**
   puts it on the pedal.
-- **AI assistants** (new in 1.3.0, off by default): Claude, Codex, the ChatGPT desktop app, Cursor and other
-  assistants on this computer can read the pedal and build tones as live edits ("a Tim Henson style clean from
-  what's on my pedal"). Saving and anything stored on the pedal still needs your click in the editor. Setup in
+- **AI assistants** (off by default): Claude, Codex, the ChatGPT desktop app, Cursor and other assistants on this
+  computer can read the pedal and build tones as live edits ("a Tim Henson style clean from what's on my pedal") and
+  search your Library. Saving and anything stored on the pedal still needs your click in the editor. Setup in
   Settings → Advanced → AI assistants; see [the manual](docs/MANUAL.md#18-ai-assistants).
 - **Developer tools** (Settings → Advanced, off by default): session recording of the Bluetooth traffic and the
   **Activity** log. The log file is always written (capped at about 2 MB) for bug reports: **Help → Show Log File**.

@@ -242,7 +242,7 @@ extension PedalStore {
         } else {
             exp = nil
         }
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+        let appVersion = AppVersion.current
 
         let snapshot = PresetExportSnapshot(
             presetName: name,

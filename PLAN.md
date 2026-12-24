@@ -48,7 +48,7 @@ IBM Plex Sans, purple #6954FF for actions, Quad Cortex category colours for bloc
 | 13 | [~] Context menus: preset rows (Load, Rename…, Save current sound here…), chain nodes (Bypass/Enable, Change effect…, Clear slot), capture/cab slot cells (Load, Load from library into this slot…); same in Electron | Opus | UI test + demo screenshots; Electron UX checks |
 | 14 | [x] Delete a preset: type 50 `{1: 2, 3: index}` → 31, 51 (decoded from Anup's phone-app trace, PROTOCOL-NOTES §9); confirmation sheet, row menu, Pedal menu; Electron too (#20) | Fable | On the pedal 2026-10-09: Save as into the empty slot 64, delete, the pedal lists the slot empty again (24 presets), back on preset 2 |
 | 15 | [x] Distinct Dock icon for the native app: same mark, LED ring in teal→green instead of purple (Anup, 2026-10-08) | Sonnet | Both apps side by side in the Dock |
-| 16 | [ ] Preset backup/restore to files (JSON of the state dump + FX params; restore = replay the writes into any slot, then save) | Opus | Round trip on the pedal: back up 64, change it, restore, state matches |
+| 16 | [~] Preset files, Library, backup and restore, for 1.4.0 (shared `format/` 1.0; PRs #51–#60): single-preset export and import, muted backup of the 64 presets, offline Library with Send to Pedal, full and selected restore with dry run, read-back and resume, assistants' contract v2 (37 tools). Left: ⚠️ a new full backup and a restore on the pedal with this build | Opus | `PresetFormatTests`, `BackupTests`, `LibraryPhaseCAppTests`, `RestoreTests`, `AgentPresetToolsTests`; round trip on the pedal: back up, change, restore, state matches |
 | 46 | [~] Pedal test kit (2026-12-18): `nano-pedal-kit`, a developer tool for the hardware tests of the preset-format work (`docs/PEDAL-TEST-KIT.md`). A read-only session, and seven writing tests that stay locked until a review allows them one by one; the first read-only session matched the pedal and the official app, and corrected the form of an empty preset's list entry; the fake pedal answers in the real form now. Left: a review, ⚠️ a new read-only session with the corrected kit (a saved preset, capture and cab both from a slot), allowing test 4 on that firmware in `Reviewed.tests`, then ⚠️ that test | Opus | `LookTests`, `LastCheckTests`, `SecondReviewTests`, `ThirdReviewTests`, `TrialTests`; CI dry-runs it |
 | 17 | [>] (see row 30) Footswitch assignment: show which presets the four footswitch positions select (state fields 14/15/38/39) and set them (type 29 fields 5–8) | Fable | ⚠️ Real pedal: change one assignment, press the switch |
 | 18 | [ ] Setlists: ordered preset lists per gig, performance view with big prev/next, ⌘[ ⌘] | Opus | Demo + UI test |
@@ -87,6 +87,13 @@ Every row 1–9 `[x]`; the app passes the Electron UX-test checklist by hand on 
 needs only the pedal's EXIT+CAPTURE press.
 
 ## Session log (newest first)
+
+### 2026-12-23 — 1.4.0 prepared
+**Step:** release, row 16 · **Model:** Opus
+**Did:** version, a changelog section for users, manual and README. `origin.appVersion` in files comes from the bundle (`AppVersion`) and
+is null when there is none, so no version number is left in the code. The `.mcpb` bundles of 1.3.x don't work with contract v2.
+**Broke:** nothing. Nothing was sent to a real pedal.
+**Next:** the same version in the Electron edition, the pedal session of row 16, then `staging` → `main` and the tag.
 
 ### 2026-12-23 — Deleted presets that still name old things; the Library's backup list
 **Step:** follow-up to the pedal session of 2026-12-23 · **Model:** Opus

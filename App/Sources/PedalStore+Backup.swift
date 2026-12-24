@@ -695,7 +695,7 @@ extension PedalStore {
             toneKnown: cab.loaded
         )
         let exp: ExpressionAssignments? = (expressionPreset == index) ? expression : nil
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+        let appVersion = AppVersion.current
 
         let snapshot = PresetExportSnapshot(
             presetName: name,
@@ -902,7 +902,7 @@ private final class StoreBackupEnvironment: BackupEnvironment, @unchecked Sendab
     }
 
     func appVersion() async -> String? {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+        AppVersion.current
     }
 
     func stopAudition() async -> Bool {
