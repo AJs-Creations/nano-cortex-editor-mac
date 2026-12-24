@@ -1,0 +1,711 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Version 1.0. The keywords used here are the ones both editors' validators know (FORMAT.md, \"The schemas\").",
+  "title": "Nano Cortex preset (nano-preset)",
+  "type": "object",
+  "required": [
+    "format",
+    "formatVersion",
+    "preset"
+  ],
+  "properties": {
+    "format": {
+      "type": "string",
+      "enum": [
+        "nano-preset"
+      ]
+    },
+    "formatVersion": {
+      "$ref": "#/$defs/formatVersion"
+    },
+    "meta": {
+      "$ref": "#/$defs/meta"
+    },
+    "origin": {
+      "$ref": "#/$defs/origin"
+    },
+    "preset": {
+      "$ref": "#/$defs/preset",
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "knob": {
+      "type": "object",
+      "description": "An amp knob, 0–10 as shown. raw is the pedal's byte (0–255 = 0–10).",
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 10
+        },
+        "unit": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      }
+    },
+    "gain": {
+      "type": "object",
+      "description": "Capture volume in dB. raw is the pedal's byte (0–128 = −24–0 dB, 128–255 = 0–12 dB).",
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": -24,
+          "maximum": 12
+        },
+        "unit": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      }
+    },
+    "gateAmount": {
+      "type": "object",
+      "description": "Gate reduction in %. raw is the pedal's byte; 108–208 is known as 0–100 %. Outside that range value is null and raw alone says what the preset holds.",
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "unit": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      }
+    },
+    "cabLevel": {
+      "type": "object",
+      "description": "Cab/IR level in dB. raw is the pedal's 0–1 value.",
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": -96,
+          "maximum": 12
+        },
+        "unit": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "cabHighPass": {
+      "type": "object",
+      "description": "High pass in Hz. raw is the pedal's 0–1 value.",
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 20,
+          "maximum": 800
+        },
+        "unit": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "cabLowPass": {
+      "type": "object",
+      "description": "Low pass in Hz. raw is the pedal's 0–1 value.",
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 1000,
+          "maximum": 20000
+        },
+        "unit": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "param": {
+      "type": "object",
+      "description": "An effect parameter: a number in the unit effects.json gives, or the text of a switch's option. raw is the pedal's 0–1 value.",
+      "properties": {
+        "value": {
+          "type": [
+            "number",
+            "string",
+            "null"
+          ]
+        },
+        "unit": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "effect": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "null is an empty slot. model is the name in effects.json; id is the pedal's number and may be left out. An effect effects.json doesn't list is kept by its id.",
+      "required": [
+        "on"
+      ],
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "The pedal's number for the effect; at most 2147483647, so that every language reads it exactly."
+        },
+        "on": {
+          "type": "boolean"
+        },
+        "unread": {
+          "type": "boolean",
+          "description": "true: the parameters could not be read (the pedal doesn't report an effect that is off); params is left out then."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/param"
+          }
+        }
+      }
+    },
+    "raw255": {
+      "type": "object",
+      "required": [
+        "raw"
+      ],
+      "properties": {
+        "raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        }
+      }
+    },
+    "sweep": {
+      "type": "object",
+      "description": "The expression pedal sweeps a control from heel to toe.",
+      "required": [
+        "heel",
+        "toe"
+      ],
+      "properties": {
+        "heel": {
+          "$ref": "#/$defs/raw255"
+        },
+        "toe": {
+          "$ref": "#/$defs/raw255"
+        },
+        "inverted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "switch": {
+      "type": "object",
+      "description": "The expression pedal switches a block on and off. delayMs is for heelToe and stop, latch for switch.",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "heelToe",
+            "switch",
+            "stop"
+          ]
+        },
+        "inverted": {
+          "type": "boolean"
+        },
+        "delayMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000
+        },
+        "latch": {
+          "type": "boolean"
+        }
+      }
+    },
+    "expression": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "null or left out: not known, so an import leaves the assignments alone. Empty sweeps and switches: no assignments.",
+      "required": [
+        "sweeps",
+        "switches"
+      ],
+      "properties": {
+        "sweeps": {
+          "type": "object",
+          "properties": {
+            "gain": {
+              "$ref": "#/$defs/sweep"
+            },
+            "bass": {
+              "$ref": "#/$defs/sweep"
+            },
+            "mid": {
+              "$ref": "#/$defs/sweep"
+            },
+            "treble": {
+              "$ref": "#/$defs/sweep"
+            },
+            "captureVolume": {
+              "$ref": "#/$defs/sweep"
+            },
+            "gate": {
+              "$ref": "#/$defs/sweep"
+            },
+            "pre1": {
+              "$ref": "#/$defs/sweep"
+            },
+            "pre2": {
+              "$ref": "#/$defs/sweep"
+            },
+            "post1": {
+              "$ref": "#/$defs/sweep"
+            },
+            "post2": {
+              "$ref": "#/$defs/sweep"
+            },
+            "post3": {
+              "$ref": "#/$defs/sweep"
+            }
+          }
+        },
+        "switches": {
+          "type": "object",
+          "properties": {
+            "capture": {
+              "$ref": "#/$defs/switch"
+            },
+            "cab": {
+              "$ref": "#/$defs/switch"
+            },
+            "gate": {
+              "$ref": "#/$defs/switch"
+            },
+            "pre1": {
+              "$ref": "#/$defs/switch"
+            },
+            "pre2": {
+              "$ref": "#/$defs/switch"
+            },
+            "post1": {
+              "$ref": "#/$defs/switch"
+            },
+            "post2": {
+              "$ref": "#/$defs/switch"
+            },
+            "post3": {
+              "$ref": "#/$defs/switch"
+            }
+          }
+        }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "description": "The capture is only named, never included.",
+      "required": [
+        "on",
+        "source",
+        "volume"
+      ],
+      "properties": {
+        "on": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "The pedal's 64-digit id of the capture, in lowercase."
+        },
+        "cloudId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 36,
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "description": "The product id on Cortex Cloud, in lowercase."
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "slotHint": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 25,
+          "description": "The slot on the pedal it came from; a hint only."
+        },
+        "fromLibrary": {
+          "type": "boolean",
+          "description": "The preset played it straight from the library, not from a slot."
+        },
+        "volume": {
+          "$ref": "#/$defs/gain"
+        }
+      }
+    },
+    "cab": {
+      "type": "object",
+      "description": "The cab or IR is named, never included. mic and position are for factory cabs, wav for an IR from Cortex Cloud.",
+      "required": [
+        "on",
+        "source",
+        "level",
+        "highPass",
+        "lowPass"
+      ],
+      "properties": {
+        "on": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cloudId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 36,
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "description": "The product id on Cortex Cloud, in lowercase."
+        },
+        "wav": {
+          "$ref": "#/$defs/wav"
+        },
+        "slotHint": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 5
+        },
+        "fromLibrary": {
+          "type": "boolean"
+        },
+        "mic": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 6,
+          "description": "1 = centre … 6 = edge."
+        },
+        "level": {
+          "$ref": "#/$defs/cabLevel"
+        },
+        "highPass": {
+          "$ref": "#/$defs/cabHighPass"
+        },
+        "lowPass": {
+          "$ref": "#/$defs/cabLowPass"
+        }
+      }
+    },
+    "preset": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "name",
+        "tempo",
+        "gate",
+        "amp",
+        "capture",
+        "cab",
+        "effects"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "tempo": {
+          "type": "object",
+          "required": [
+            "value",
+            "unit"
+          ],
+          "properties": {
+            "value": {
+              "type": "number",
+              "minimum": 30,
+              "maximum": 300
+            },
+            "unit": {
+              "type": "string",
+              "enum": [
+                "BPM"
+              ]
+            }
+          }
+        },
+        "gate": {
+          "type": "object",
+          "required": [
+            "on",
+            "reduction"
+          ],
+          "properties": {
+            "on": {
+              "type": "boolean"
+            },
+            "reduction": {
+              "$ref": "#/$defs/gateAmount"
+            }
+          }
+        },
+        "amp": {
+          "type": "object",
+          "required": [
+            "gain",
+            "bass",
+            "mid",
+            "treble",
+            "level"
+          ],
+          "properties": {
+            "gain": {
+              "$ref": "#/$defs/knob"
+            },
+            "bass": {
+              "$ref": "#/$defs/knob"
+            },
+            "mid": {
+              "$ref": "#/$defs/knob"
+            },
+            "treble": {
+              "$ref": "#/$defs/knob"
+            },
+            "level": {
+              "$ref": "#/$defs/knob"
+            }
+          }
+        },
+        "capture": {
+          "$ref": "#/$defs/capture"
+        },
+        "cab": {
+          "$ref": "#/$defs/cab"
+        },
+        "effects": {
+          "type": "object",
+          "required": [
+            "pre1",
+            "pre2",
+            "post1",
+            "post2",
+            "post3"
+          ],
+          "properties": {
+            "pre1": {
+              "$ref": "#/$defs/effect"
+            },
+            "pre2": {
+              "$ref": "#/$defs/effect"
+            },
+            "post1": {
+              "$ref": "#/$defs/effect"
+            },
+            "post2": {
+              "$ref": "#/$defs/effect"
+            },
+            "post3": {
+              "$ref": "#/$defs/effect"
+            }
+          }
+        },
+        "expression": {
+          "$ref": "#/$defs/expression"
+        },
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What the pedal's preset may hold that this file can't say yet, for example irPhase and usbMidiOut."
+        }
+      }
+    },
+    "formatVersion": {
+      "type": "string",
+      "pattern": "^1\\.(0-draft\\.1|0|[1-9][0-9]*)(?![\\s\\S])",
+      "description": "1.0 is what editors write. Every 1.x is read, and 1.0-draft.1, which means the same as 1.0."
+    },
+    "origin": {
+      "type": "object",
+      "description": "Where the file came from. Never a serial number or the pedal's name.",
+      "properties": {
+        "app": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "appVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "firmware": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exportedAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "ISO 8601, UTC."
+        }
+      }
+    },
+    "meta": {
+      "type": "object",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 100
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 2000
+        }
+      }
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "factory",
+        "cloud",
+        "pedal",
+        "unknown"
+      ],
+      "description": "Where it is: factory (on every Nano), cloud (on Cortex Cloud, with its cloudId), pedal (only on the pedal it came from), unknown."
+    },
+    "wav": {
+      "type": "object",
+      "description": "A saved WAV of an IR from Cortex Cloud: its path from the folder this file is in, and its MD5. The audio itself is never in this file.",
+      "required": [
+        "file",
+        "md5"
+      ],
+      "properties": {
+        "file": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "md5": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      }
+    }
+  }
+}

@@ -25,6 +25,8 @@ public enum SessionEvent: Sendable {
     /// Something changed on the pedal itself: a knob, a bypass, the expression pedal (LiveReports.swift).
     case live(LiveReport)
     case log(String)
+    /// FIFO causal barrier yielded via `emitEventFence(_:)` so callers can drain all earlier stream events.
+    case fence(UInt64)
     case disconnected
 }
 
@@ -38,8 +40,93 @@ public actor Session {
     public private(set) var connected = false
 
     // Write queue
-    private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>]; var request: UInt64? = nil; var assistant = false }
+    private struct Job { var key: String?; var label: String; var bytes: [UInt8]; var waiters: [CheckedContinuation<Bool, Never>]; var request: UInt64? = nil; var assistant = false; var expectedGeneration: UInt64? = nil; var gateToken: UInt64? = nil }
     private var queue: [Job] = []
+    /// Incremented on every preset load (device or editor) and disconnect so preset-scoped bulk edits
+    /// (such as preset import) can never leak onto another preset even if its state dump arrives early.
+    private var presetGeneration: UInt64 = 0
+    public var currentPresetGeneration: UInt64 { presetGeneration }
+    /// Lock-protected synchronous cancellation handle for the currently in-flight gated write so
+    /// closing the write gate cancels `writeTask` (and `BluetoothTransport.PendingWrite`) SYNCHRONOUSLY
+    /// on the caller's thread with ZERO actor hop and ZERO race between `Task.init` and registration!
+    private final class ActiveGatedFlightBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextId: UInt64 = 0
+        private var activeId: UInt64 = 0
+        private var registered = false
+        private var readyWaiter: CheckedContinuation<Void, Never>?
+        private var token: UInt64?
+        private var task: Task<Void, Error>?
+
+        func prepareFlight() -> UInt64 {
+            lock.withLock {
+                nextId &+= 1
+                if nextId == 0 { nextId = 1 }
+                activeId = nextId
+                registered = false
+                readyWaiter = nil
+                token = nil
+                task = nil
+                return nextId
+            }
+        }
+
+        func awaitRegistered(flightId: UInt64, _ c: CheckedContinuation<Void, Never>) {
+            let resumeNow: Bool = lock.withLock {
+                if activeId != flightId || registered {
+                    return true
+                }
+                readyWaiter = c
+                return false
+            }
+            if resumeNow { c.resume() }
+        }
+
+        func register(flightId: UInt64, token: UInt64, task: Task<Void, Error>, gate: (@Sendable () -> Bool)?) {
+            let result: (shouldCancel: Bool, waiter: CheckedContinuation<Void, Never>?) = lock.withLock {
+                guard activeId == flightId else { return (false, nil) }
+                let closed = (gate != nil && gate!() == false)
+                if !closed {
+                    self.token = token
+                    self.task = task
+                }
+                registered = true
+                let w = readyWaiter
+                readyWaiter = nil
+                return (closed, w)
+            }
+            if result.shouldCancel {
+                task.cancel()
+            }
+            result.waiter?.resume()
+        }
+
+        func clear(flightId: UInt64) {
+            let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+                guard activeId == flightId else { return nil }
+                token = nil
+                task = nil
+                registered = true
+                let w = readyWaiter
+                readyWaiter = nil
+                return w
+            }
+            waiter?.resume()
+        }
+
+        func cancelSync(token: UInt64) {
+            let toCancel: Task<Void, Error>? = lock.withLock {
+                guard self.token == token else { return nil }
+                return self.task
+            }
+            toCancel?.cancel()
+        }
+    }
+    private let activeGatedFlight = ActiveGatedFlightBox()
+    /// The write currently awaiting `transport.write(...)`, so a preset switch, timeout, scoped restore abort,
+    /// or disconnect can cancel a held write at the last cancellable transport boundary before it hits the radio.
+    /// (A BLE GATT packet already submitted to CoreBluetooth is tracked via `TransportError.cancelledAfterSubmission`.)
+    private var inFlightWrite: (task: Task<Void, Error>, isPresetScoped: Bool, isGated: Bool, isMonitoringWrite: Bool, request: UInt64?, gateToken: UInt64?)?
     /// What waits to go out, in order (for the tests).
     var waiting: [String] { queue.map(\.label) }
     private var pumping = false
@@ -65,7 +152,16 @@ public actor Session {
     /// never one still in the queue. `c` nil: a question of the session's own, its answer goes to the event stream.
     /// `lists`: asked for the lists too. Their answer has the same type as one with only the state, but each goes to its own question.
     private struct Waiter {
-        let id: UInt64; let c: CheckedContinuation<[UInt8], Error>?; var lists = false; var sent = false
+        let id: UInt64
+        let c: CheckedContinuation<[UInt8], Error>?
+        var typedC: CheckedContinuation<(UInt32, [UInt8]), Error>? = nil
+        var groupTypes: [UInt32] = []
+        var lists = false
+        var sent = false
+        /// When true, only replies arriving strictly AFTER `transport.write` completes satisfy this waiter
+        /// (prevents a delayed pre-write type-66 notification from falsely confirming a post-write type-65 readback).
+        var requireWriteComplete = false
+        var writeCompleted = false
         /// A message of `PresetWrite` that went out while answers to earlier ones like it were missing. `good`: no answer since was a no.
         var retry: PresetWrite? = nil, good = true
     }
@@ -74,6 +170,9 @@ public actor Session {
     private struct PresetWrite: Hashable {
         static let answers: [UInt32: UInt32] = [4: 3, 51: 50, 112: 111, PresetMove.reply: PresetMove.request]
         let type: UInt32, preset: UInt64, to: UInt64?
+        init(type: UInt32, preset: UInt64, to: UInt64? = nil) {
+            self.type = type; self.preset = preset; self.to = to
+        }
         /// nil for any other message, and for an answer that doesn't name it.
         init?(type: UInt32, _ body: [UInt8]) {
             let f = ProtoFields.parse(body)
@@ -104,6 +203,7 @@ public actor Session {
     }
     /// Cab questions (95) that are out: waiter → what they came with.
     private var cabAsked: [UInt64: Int] = [:]
+    private var submittedCancelledWaiters: Set<UInt64> = []
     private var nextWaiterId: UInt64 = 0
     // FX parameter reads (137 → 138), one at a time: a reply doesn't say which slot it answers (`readFXParams`).
     private var fxQueue: [Slot] = []
@@ -188,6 +288,11 @@ public actor Session {
         return try await readAll()
     }
 
+    /// Yields a FIFO causal fence into `events` so consumers can drain all earlier buffered events deterministically.
+    public func emitEventFence(_ id: UInt64) {
+        emit.yield(.fence(id))
+    }
+
     /// Re-reads everything the initial sync reads: preset, capture and IR names plus the current state.
     public func readAll() async throws -> (Metadata, StateDump) {
         let (lists, reply) = try await askForLists(timeout: 10)
@@ -228,8 +333,20 @@ public actor Session {
         reader?.cancel()
         for job in queue { job.waiters.forEach { $0.resume(returning: false) } }
         queue.removeAll()
-        for (_, list) in waiters { list.forEach { $0.c?.resume(throwing: $0.sent ? TransportError.notConnected : .notSent("connection lost")) } }
-        waiters.removeAll(); cabAsked = [:]; missing = [:]
+        var resumedGrouped = Set<UInt64>()
+        for (_, list) in waiters {
+            for w in list {
+                let err: TransportError = w.sent ? .notConnected : .notSent("connection lost")
+                if let tc = w.typedC {
+                    if resumedGrouped.insert(w.id).inserted { tc.resume(throwing: err) }
+                } else {
+                    w.c?.resume(throwing: err)
+                }
+            }
+        }
+        waiters.removeAll(); cabAsked = [:]; submittedCancelledWaiters = []; missing = [:]
+        presetGeneration &+= 1
+        inFlightWrite?.task.cancel(); inFlightWrite = nil
         resetFXReads(); fxOn = [:]; loadedIndex = nil; statesAsked = []; stateAnswers = .certain; unsettled = [:]; listsAsked = []
         emit.yield(.disconnected)
     }
@@ -248,7 +365,7 @@ public actor Session {
         let lists = type == 2 && Metadata.hasLists(body)
         if lists, !listsAsked.isEmpty { listsAsked.removeFirst() }
         if isHeldBack(type, body) { return }
-        let asked = waiters[type]?.firstIndex { $0.sent && $0.lists == lists }.map { takeWaiter(type, $0) }
+        let asked = waiters[type]?.firstIndex { $0.sent && (!$0.requireWriteComplete || $0.writeCompleted) && $0.lists == lists }.map { takeWaiter(type, $0) }
         if type == 2, !statesAsked.isEmpty {
             let at = statesAsked.removeFirst().clock
             if stateAnswers == .doubtful { if statesAsked.isEmpty { stateAnswers = .checking; askForState() } }
@@ -258,6 +375,12 @@ public actor Session {
         if outdated, !lists || asked?.c == nil {
             emit.yield(.log("Ignored a state that was asked for before the presets changed"))
             asked?.c?.resume(throwing: OutdatedState())
+            return
+        }
+        if let tc = asked?.typedC {
+            tc.resume(returning: (type, body))
+            if type == 2 || type == 77 || type == 145 { return }
+            if LiveReport.types.contains(type) { return }
             return
         }
         if let c = asked?.c {
@@ -313,9 +436,11 @@ public actor Session {
 
     /// Queues a write. Jobs with the same key replace a not-yet-sent one (coalescing).
     @discardableResult
-    public func send(_ bytes: [UInt8], key: String? = nil, label: String) async -> Bool { await send(bytes, key: key, label: label, request: nil) }
-    private func send(_ bytes: [UInt8], key: String?, label: String, request: UInt64?) async -> Bool {
-        await withCheckedContinuation { c in enqueue(bytes, key: key, label: label, waiter: c, request: request) }
+    public func send(_ bytes: [UInt8], key: String? = nil, label: String, expectedGeneration: UInt64? = nil) async -> Bool {
+        await send(bytes, key: key, label: label, request: nil, expectedGeneration: expectedGeneration)
+    }
+    private func send(_ bytes: [UInt8], key: String?, label: String, request: UInt64?, expectedGeneration: UInt64? = nil) async -> Bool {
+        await withCheckedContinuation { c in enqueue(bytes, key: key, label: label, waiter: c, request: request, expectedGeneration: expectedGeneration) }
     }
 
     /// Asks for the state on the session's own account, unless that is waiting to go out already.
@@ -341,10 +466,36 @@ public actor Session {
     private func takeWaiter(_ type: UInt32, _ i: Int) -> Waiter {
         let w = waiters[type]!.remove(at: i)
         if waiters[type]!.isEmpty { waiters[type] = nil }
+        for otherType in w.groupTypes where otherType != type {
+            if let j = waiters[otherType]?.firstIndex(where: { $0.id == w.id }) {
+                waiters[otherType]!.remove(at: j)
+                if waiters[otherType]!.isEmpty { waiters[otherType] = nil }
+            }
+        }
         return w
     }
     private func markSent(_ request: UInt64, retry: PresetWrite?) {
-        for (type, list) in waiters { if let i = list.firstIndex(where: { $0.id == request }) { waiters[type]![i].sent = true; waiters[type]![i].retry = retry; return } }
+        for type in Array(waiters.keys) {
+            if let i = waiters[type]?.firstIndex(where: { $0.id == request }) {
+                waiters[type]![i].sent = true
+                waiters[type]![i].retry = retry
+            }
+        }
+    }
+    private func markUnsent(_ request: UInt64) {
+        for type in Array(waiters.keys) {
+            if let i = waiters[type]?.firstIndex(where: { $0.id == request }) {
+                waiters[type]![i].sent = false
+                waiters[type]![i].retry = nil
+            }
+        }
+    }
+    private func markWriteCompleted(_ request: UInt64) {
+        for type in Array(waiters.keys) {
+            if let i = waiters[type]?.firstIndex(where: { $0.id == request }) {
+                waiters[type]![i].writeCompleted = true
+            }
+        }
     }
     /// An edit the editor did not hand over, because the preset it was made for is gone.
     public func editNotSent() { unsentEdits += 1; emit.yield(.log("Edit dropped: another preset was loaded before it went out")) }
@@ -363,15 +514,97 @@ public actor Session {
     /// A save (3) writes what plays now, so it too is only right for the preset it was asked for.
     private static func isForThisPreset(_ bytes: [UInt8]) -> Bool { isEdit(bytes) || Frame.type(of: bytes) == 3 }
 
-    private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil) {
+    /// Optional thread-safe write gate installed by muted restore / Stop so a cancel, dirty edit, footswitch
+    /// switch, timeout, or unsolicited Mute OFF synchronously blocks AND cancels mutating + Mute OFF (and
+    /// optionally all monitoring) BLE frames before `transport.write` delivers them.
+    private var mutatingWriteGateToken: UInt64 = 0
+    private var mutatingWriteGate: (@Sendable () -> Bool)?
+    private var mutatingWriteGateAllMonitoring = false
+    /// Read-only queries, keepalive, preset-change ack, and non-Mute-OFF monitoring writes bypass `mutatingWriteGate`.
+    private static let nonMutatingTypes: Set<UInt32> = [1, 17, 30, 46, 60, 65, 67, 76, 91, 95, 137]
+
+    private static func isMuteOffFrame(_ bytes: [UInt8]) -> Bool {
+        guard Frame.type(of: bytes) == MessageType.saveSettings.rawValue,
+              let body = Frame.body(of: bytes) else { return false }
+        return ProtoFields.parse(body).int(13) == 0
+    }
+
+    private static func isGatedWrite(_ bytes: [UInt8], expectedGeneration: UInt64?, gateAllMonitoring: Bool) -> Bool {
+        guard let t = Frame.type(of: bytes) else { return false }
+        // Round-4 P0 (1): Any Mute OFF (type 67 field 13 == 0) is ALWAYS gated (covers both automatic
+        // restore/backup Mute OFF AND Restore Mute & Stop OFF even when expectedGeneration is nil!).
+        // When `gateAllMonitoring` is true (Restore Mute & Stop), ALL type-67 monitoring writes are gated.
+        if t == MessageType.saveSettings.rawValue {
+            return gateAllMonitoring || isMuteOffFrame(bytes)
+        }
+        return !nonMutatingTypes.contains(t)
+    }
+
+    @discardableResult
+    public func setMutatingWriteGate(_ gate: (@Sendable () -> Bool)?, gateAllMonitoring: Bool = false) -> UInt64 {
+        mutatingWriteGateToken &+= 1
+        if mutatingWriteGateToken == 0 { mutatingWriteGateToken = 1 }
+        mutatingWriteGate = gate
+        mutatingWriteGateAllMonitoring = gateAllMonitoring
+        return mutatingWriteGateToken
+    }
+
+    public func clearMutatingWriteGate(token: UInt64) {
+        guard mutatingWriteGateToken == token else { return }
+        mutatingWriteGate = nil
+        mutatingWriteGateAllMonitoring = false
+    }
+
+    /// Round-4 P0 (3): SYNCHRONOUS, actor-hop-free cancellation of any currently in-flight gated write
+    /// owned by `token`. Invokes `writeTask.cancel()` (and therefore `BluetoothTransport.PendingWrite.cancel()`)
+    /// synchronously on the caller's thread before returning!
+    public nonisolated func cancelGatedWriteSync(token: UInt64) {
+        activeGatedFlight.cancelSync(token: token)
+    }
+
+    /// Immediately cancels any in-flight held gated write AND drops queued gated writes owned by `token`
+    /// before BLE delivery. Scoped strictly to `token` so it can never cancel a subsequent run's writes!
+    public func cancelGatedWrites(token: UInt64) {
+        activeGatedFlight.cancelSync(token: token)
+        if let flight = inFlightWrite, flight.isGated, flight.gateToken == token {
+            flight.task.cancel()
+        }
+        var kept: [Job] = []
+        for job in queue {
+            if Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration, gateAllMonitoring: mutatingWriteGateAllMonitoring), job.gateToken == token {
+                if Self.isEdit(job.bytes) { unsentEdits += 1 }
+                emit.yield(.log("Cancelled queued gated write: " + job.label))
+                job.waiters.forEach { $0.resume(returning: false) }
+            } else {
+                kept.append(job)
+            }
+        }
+        queue = kept
+    }
+
+    private func enqueue(_ bytes: [UInt8], key: String?, label: String, waiter: CheckedContinuation<Bool, Never>? = nil, request: UInt64? = nil, expectedGeneration: UInt64? = nil) {
         if let (slot, on) = Self.effectSwitch(bytes), !on { dropFXRead(of: slot) }
+        let gated = Self.isGatedWrite(bytes, expectedGeneration: expectedGeneration, gateAllMonitoring: mutatingWriteGateAllMonitoring)
+        let activeGateToken: UInt64? = (mutatingWriteGate != nil && gated) ? mutatingWriteGateToken : nil
+        if let gate = mutatingWriteGate, gated, !gate() {
+            if Self.isEdit(bytes) { unsentEdits += 1 }
+            emit.yield(.log("Not sent, restore write gate closed: " + label))
+            waiter?.resume(returning: false)
+            return
+        }
+        if let expectedGeneration, expectedGeneration != presetGeneration {
+            if Self.isEdit(bytes) { unsentEdits += 1 }
+            emit.yield(.log("Not sent, preset changed: " + label))
+            waiter?.resume(returning: false)
+            return
+        }
         if presetUnread, Self.isForThisPreset(bytes) { if Self.isEdit(bytes) { unsentEdits += 1 }; emit.yield(.log("Not sent, another preset is loading: " + label)); waiter?.resume(returning: false); return }
         if let key, let i = queue.firstIndex(where: { $0.key == key }) {
             if queue[i].assistant, !Self.forAssistant { replacedEdits += 1 }
-            queue[i].bytes = bytes; queue[i].label = label; queue[i].assistant = Self.forAssistant
+            queue[i].bytes = bytes; queue[i].label = label; queue[i].assistant = Self.forAssistant; queue[i].expectedGeneration = expectedGeneration; queue[i].gateToken = activeGateToken
             if let waiter { queue[i].waiters.append(waiter) }
         } else {
-            queue.append(Job(key: key, label: label, bytes: bytes, waiters: waiter.map { [$0] } ?? [], request: request, assistant: Self.forAssistant))
+            queue.append(Job(key: key, label: label, bytes: bytes, waiters: waiter.map { [$0] } ?? [], request: request, assistant: Self.forAssistant, expectedGeneration: expectedGeneration, gateToken: activeGateToken))
         }
         if !pumping { pumping = true; Task { await self.pump() } }
     }
@@ -381,10 +614,35 @@ public actor Session {
         if let i = queue.firstIndex(where: { $0.key == key }) { queue[i].key = nil }
     }
 
+    private static func isProvenUnsentWriteError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        switch error as? TransportError {
+        case .notSent, .presetChanged, .notConnected:
+            return true
+        case .cancelledAfterSubmission, .disconnectedAfterSubmission, .timeout, .refused, .otherAnswer, .none:
+            return false
+        }
+    }
+
     private func pump() async {
         while !queue.isEmpty {
             let job = queue.removeFirst()
             var ok = false
+            let gated = Self.isGatedWrite(job.bytes, expectedGeneration: job.expectedGeneration, gateAllMonitoring: mutatingWriteGateAllMonitoring)
+            let isMonitoringWrite = Frame.type(of: job.bytes) == MessageType.saveSettings.rawValue
+            let effectiveGateToken: UInt64? = job.gateToken ?? ((mutatingWriteGate != nil && gated) ? mutatingWriteGateToken : nil)
+            if let gate = mutatingWriteGate, gated, !gate() {
+                if Self.isEdit(job.bytes) { unsentEdits += 1 }
+                emit.yield(.log("Not sent, restore write gate closed: " + job.label))
+                job.waiters.forEach { $0.resume(returning: false) }
+                continue
+            }
+            if let g = job.expectedGeneration, g != presetGeneration {
+                if Self.isEdit(job.bytes) { unsentEdits += 1 }
+                emit.yield(.log("Not sent, preset changed: " + job.label))
+                job.waiters.forEach { $0.resume(returning: false) }
+                continue
+            }
             if Frame.type(of: job.bytes) == Self.fxRead, !mayReadEffect(job.bytes) { job.waiters.forEach { $0.resume(returning: false) }; continue }
             let effect = Self.effectSwitch(job.bytes)
             if let effect { switched(effect.slot, false) }   // on only once that write is through
@@ -402,11 +660,61 @@ public actor Session {
                     stateNumber += 1; statesAsked.append((stateNumber, clock))
                     if job.bytes == Writes.metadataRequest { listsAsked.append(clock) }
                 }
-                do { try await transport.write(job.bytes); ok = true }
+                do {
+                    // Guard the last cancellable transport boundary: wrap the write in a cancellable task so
+                    // a preset switch (presetLoads) or disconnect (lost) cancels a held/queued preset-scoped
+                    // write before it reaches the pedal. Once a BLE GATT packet has actually left the radio
+                    // over the air, hardware delivery is physically irreversible.
+                    let transport = self.transport
+                    let payload = job.bytes
+                    let cancelOnPresetChange = job.expectedGeneration != nil
+                    let writeTask: Task<Void, Error>
+                    let flightId: UInt64?
+                    if gated, let tok = effectiveGateToken {
+                        let box = self.activeGatedFlight
+                        let gateSnapshot = mutatingWriteGate
+                        let fid = box.prepareFlight()
+                        flightId = fid
+                        writeTask = Task {
+                            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                                box.awaitRegistered(flightId: fid, c)
+                            }
+                            if let gateSnapshot, !gateSnapshot() { throw CancellationError() }
+                            try Task.checkCancellation()
+                            try await transport.write(payload)
+                        }
+                        box.register(flightId: fid, token: tok, task: writeTask, gate: gateSnapshot)
+                    } else {
+                        flightId = nil
+                        writeTask = Task { try await transport.write(payload) }
+                    }
+                    inFlightWrite = (writeTask, cancelOnPresetChange, gated, isMonitoringWrite, job.request, effectiveGateToken)
+                    defer {
+                        if let fid = flightId { activeGatedFlight.clear(flightId: fid) }
+                        inFlightWrite = nil
+                    }
+                    try await writeTask.value
+                    ok = true
+                    if let r = job.request { markWriteCompleted(r) }
+                }
                 catch {
                     emit.yield(.log("ERROR: write failed for \(job.label): \(error)"))
+                    // Round-3 P0 (1): ONLY `CancellationError` proves pre-submission cancellation!
+                    // `TransportError.cancelledAfterSubmission` (e.g. CoreBluetooth after `writeValue`) MUST remain
+                    // marked `sent = true` so callers treat it as possibly-sent and NEVER unlock stale state!
+                    if error is CancellationError, let r = job.request {
+                        markUnsent(r)
+                    } else if case TransportError.cancelledAfterSubmission = error, let r = job.request {
+                        submittedCancelledWaiters.insert(r)
+                    }
                     if asksState { stateNotAsked(stateNumber, own: job.key == "state") }
-                    if let write, missing[write] ?? 0 > earlier { missing[write] = earlier > 0 ? earlier : nil }   // the pedal has nothing to answer
+                    if let write, missing[write] ?? 0 > earlier, Self.isProvenUnsentWriteError(error) {
+                        // Delta Fix 1: ONLY roll back `missing[write]` when the write is PROVEN unsent
+                        // (pre-submission cancel, notSent, presetChanged, or pre-submission notConnected).
+                        // Post-submission errors (including generic CoreBluetooth didWriteValueFor errors)
+                        // MUST leave `missing[write]` incremented so a late reply cannot confirm a retry!
+                        missing[write] = earlier > 0 ? earlier : nil
+                    }
                 }
             }
             // Off is always believed. On only if nothing newer was heard while the write was under way: a switch, or a load.
@@ -423,15 +731,21 @@ public actor Session {
 
     /// Sends and waits for a reply of `type`. `timeout` runs from here: it covers the wait in the queue and the write too,
     /// so a write that never completes can't hold the caller. What has not gone out by then never does.
-    public func request(_ bytes: [UInt8], label: String, expecting type: UInt32, timeout: TimeInterval = 5) async throws -> [UInt8] {
+    public func request(_ bytes: [UInt8], label: String, expecting type: UInt32, timeout: TimeInterval = 5, expectedGeneration: UInt64? = nil, requireWriteComplete: Bool = false) async throws -> [UInt8] {
         guard connected else { throw TransportError.notConnected }
+        if let expectedGeneration, expectedGeneration != presetGeneration { throw TransportError.presetChanged }
         nextWaiterId += 1
         let id = nextWaiterId
         return try await withCheckedThrowingContinuation { c in
-            waiters[type, default: []].append(Waiter(id: id, c: c, lists: bytes == Writes.metadataRequest))
+            waiters[type, default: []].append(Waiter(id: id, c: c, lists: bytes == Writes.metadataRequest, requireWriteComplete: requireWriteComplete))
             Task {
-                let sent = await self.send(bytes, key: nil, label: label, request: id)
-                if !sent { self.fail(waiter: id, type: type, with: TransportError.notConnected, unsent: self.presetUnread && Self.isForThisPreset(bytes) ? .presetChanged : .notSent(label)) }
+                let sent = await self.send(bytes, key: nil, label: label, request: id, expectedGeneration: expectedGeneration)
+                let genChanged = expectedGeneration.map { $0 != self.presetGeneration } ?? false
+                if !sent {
+                    let err: TransportError = genChanged ? .presetChanged : .notConnected
+                    let unsentErr: TransportError = (genChanged || (self.presetUnread && Self.isForThisPreset(bytes))) ? .presetChanged : .notSent(label)
+                    self.fail(waiter: id, type: type, with: err, unsent: unsentErr)
+                }
             }
             Task {
                 try? await Task.sleep(for: .seconds(timeout))
@@ -441,6 +755,12 @@ public actor Session {
     }
     private func timedOut(_ id: UInt64, type: UInt32, label: String) {
         if let i = queue.firstIndex(where: { $0.request == id }) { queue.remove(at: i).waiters.forEach { $0.resume(returning: false) } }
+        // Round-3 P0 (3) + Round-4 P0 (1): If a held gated, preset-scoped, or monitoring (type-67 Mute) request
+        // is STILL in-flight when its timeout fires, cancel the in-flight task immediately so it cannot land later!
+        if let flight = inFlightWrite, flight.request == id,
+           (flight.isGated || flight.isPresetScoped || flight.isMonitoringWrite) {
+            flight.task.cancel()
+        }
         let retry = waiters[type]?.first { $0.id == id }?.retry != nil
         fail(waiter: id, type: type, with: retry ? TransportError.otherAnswer : .timeout(label), unsent: .notSent(label))   // a no-op once this waiter was answered
     }
@@ -451,7 +771,37 @@ public actor Session {
         let w = takeWaiter(type, i)
         if type == 2, w.sent, !statesAsked.isEmpty { stateAnswers = .doubtful }   // its answer may still come
         cabAsked[id] = nil
-        w.c?.resume(throwing: w.sent ? error : unsent ?? error)
+        let wasCancelledAfterSubmit = submittedCancelledWaiters.remove(id) != nil
+        let finalErr: Error = wasCancelledAfterSubmit ? TransportError.cancelledAfterSubmission : (w.sent ? error : unsent ?? error)
+        if let tc = w.typedC { tc.resume(throwing: finalErr) } else { w.c?.resume(throwing: finalErr) }
+    }
+
+    /// Sends and waits for the first reply matching any of `types`. Used by restore save to accept
+    /// both type-4 SavePresetResponse and type-112 RenamePresetResponse (including Preset 1 omitted field 3).
+    private func requestAny(_ bytes: [UInt8], label: String, expecting types: [UInt32], timeout: TimeInterval = 10, expectedGeneration: UInt64? = nil) async throws -> (UInt32, [UInt8]) {
+        guard connected else { throw TransportError.notConnected }
+        if let expectedGeneration, expectedGeneration != presetGeneration { throw TransportError.presetChanged }
+        guard let primary = types.first else { throw TransportError.otherAnswer }
+        nextWaiterId += 1
+        let id = nextWaiterId
+        return try await withCheckedThrowingContinuation { c in
+            for t in types {
+                waiters[t, default: []].append(Waiter(id: id, c: nil, typedC: c, groupTypes: types, lists: false, requireWriteComplete: false))
+            }
+            Task {
+                let sent = await self.send(bytes, key: nil, label: label, request: id, expectedGeneration: expectedGeneration)
+                let genChanged = expectedGeneration.map { $0 != self.presetGeneration } ?? false
+                if !sent {
+                    let err: TransportError = genChanged ? .presetChanged : .notConnected
+                    let unsentErr: TransportError = (genChanged || (self.presetUnread && Self.isForThisPreset(bytes))) ? .presetChanged : .notSent(label)
+                    self.fail(waiter: id, type: primary, with: err, unsent: unsentErr)
+                }
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(timeout))
+                self.timedOut(id, type: primary, label: label)
+            }
+        }
     }
 
     // MARK: FX parameter reads
@@ -484,6 +834,8 @@ public actor Session {
     private func switched(_ slot: Slot, _ on: Bool) { clock += 1; switchedAt[slot] = clock; fxOn[slot] = on; if !on { dropFXRead(of: slot) } }
     /// Another preset is loading, or the same one again: nothing is known about its effects until its state has been read.
     private func presetLoads(_ index: Int?) {
+        presetGeneration &+= 1
+        if let flight = inFlightWrite, flight.isPresetScoped { flight.task.cancel() }
         clock += 1; loadedAt = clock; switchedAt = [:]; fxOn = [:]; loadedIndex = index
         cancelFXParamReads()
     }
@@ -600,21 +952,63 @@ public actor Session {
         }
     }
 
-    /// The state as it is after everything that went out before. Answers carry no number, so one question more than may still be
-    /// answered: the last answer is to one asked from here on.
-    public func stateFromNow() async throws -> StateDump {
-        let old = statesAsked.count
-        var now = try await requestState()
-        for _ in 0..<old { now = try await requestState() }
-        return now
+    /// Reads enough state replies to cover every outstanding state request plus one fresh request, returning ALL
+    /// observed replies in arrival order so callers that must fail closed on any disagreement never discard a
+    /// fresh changed-preset reply if a delayed earlier reply arrives out of order after it.
+    public func statesFromNow(timeout: TimeInterval = 5) async throws -> [StateDump] {
+        let old = statesAsked.count + queue.filter { Frame.type(of: $0.bytes) == 1 }.count
+        let end = Date() + timeout
+        var seen: [StateDump] = [try await requestState(timeout: max(0.1, end.timeIntervalSinceNow))]
+        for _ in 0..<old {
+            let remaining = end.timeIntervalSinceNow
+            guard remaining > 0 else { throw TransportError.timeout("Current preset state request") }
+            seen.append(try await requestState(timeout: remaining))
+        }
+        return seen
     }
 
-    public func selectPreset(index: Int) async throws -> StateDump {
+    /// The state as it is after everything that went out before. Answers carry no number, so one question more than may still be
+    /// answered: the last answer is to one asked from here on.
+    public func stateFromNow(timeout: TimeInterval = 5) async throws -> StateDump {
+        try await statesFromNow(timeout: timeout).last!
+    }
+
+    /// Loads a preset and reads its state. Throws `PresetRefused` when the pedal says no; which preset it is on is asked first then.
+    public func selectPreset(index: Int, timeout: TimeInterval = 5) async throws -> StateDump {
+        let wasUnread = presetUnread
+        let prevLoaded = loadedIndex
         cancelFXParamReads()   // a read for the old preset must not land on the new one
         presetUnread = true    // nor an edit made from here until the new one has been read; those already waiting go out first
-        do { _ = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30) }
+        let answer: [UInt8]
+        do { answer = try await request(Messages.presetChange(index: index, footswitch: settledFootswitch), label: "Preset change \(index + 1)", expecting: 30, timeout: timeout) }
+        catch TransportError.notSent(let label) {
+            // Round-3 P1 (5): Switch was proven never submitted — restore prior presetUnread & loadedIndex so edits/Save still work!
+            presetUnread = wasUnread
+            loadedIndex = prevLoaded
+            throw TransportError.notSent(label)
+        }
         catch { loadedIndex = nil; throw error }   // which one is loaded is for the next state to say
-        return try await requestState()
+        guard Messages.presetChangeAccepted(answer) else {
+            loadedIndex = nil   // not the one asked for; edits wait for the state (`presetUnread`)
+            // An answer to an earlier question may not know the newest edit: all are awaited, and one that says unsaved is enough.
+            let seen = try? await statesFromNow(timeout: timeout)
+            let refusal = PresetRefused(requested: index, reported: seen?.last?.presetIndex, dirty: seen?.contains(where: \.dirty))
+            emit.yield(.log("Preset change \(index + 1): \(refusal)"))
+            throw refusal
+        }
+        do {
+            let state = try await requestState(timeout: timeout)
+            if state.presetIndex != index { emit.yield(.log("Preset change \(index + 1): the pedal accepted it, but reports preset \(state.presetIndex + 1)")) }
+            return state
+        } catch TransportError.notSent(let label) {
+            // Round-4 P0 (2): Type-29 already succeeded on the pedal! Never let a follow-up type-1 `notSent`
+            // (e.g., queued state-read timeout) mask the sent preset switch or look like an unsent switch!
+            loadedIndex = nil
+            throw TransportError.timeout(label)
+        } catch {
+            loadedIndex = nil
+            throw error
+        }
     }
     /// Puts preset `presetIndex` on a footswitch slot (type 29, field 4 = −1), then re-reads the state: only that says whether
     /// the pedal took it. Throws when that could not be read either, or when it may be an answer from before.
@@ -635,6 +1029,40 @@ public actor Session {
     public func save(index: Int, name: String) async throws -> Bool {
         try Self.said(try await request(Writes.save(index: index, name: name), label: "save preset \(index + 1)", expecting: 4), about: index)
     }
+    /// Dedicated restore Save (type 3): accepts both type-4 SavePresetResponse and type-112 RenamePresetResponse,
+    /// treating an omitted field 3 as index 0 ONLY for Preset 1 (`index == 0`) when no earlier save/rename on
+    /// index 0 is unanswered. Throws `TransportError.otherAnswer` on any ambiguous reply (non-Preset-1 omitted
+    /// field 3, mismatched index, or earlier unanswered save/rename on that slot) so callers preserve dirty state.
+    public func saveForRestore(index: Int, name: String, timeout: TimeInterval = 10, expectedGeneration: UInt64? = nil) async throws -> Bool {
+        let saveKey = PresetWrite(type: 3, preset: UInt64(index))
+        let renameKey = PresetWrite(type: 111, preset: UInt64(index))
+        let earlierSaveMissing = missing[saveKey] ?? 0
+        let earlierRenameMissing = missing[renameKey] ?? 0
+        let (replyType, body) = try await requestAny(
+            Writes.save(index: index, name: name),
+            label: "Restore save preset \(index + 1)",
+            expecting: [4, 112],
+            timeout: timeout,
+            expectedGeneration: expectedGeneration
+        )
+        let f = ProtoFields.parse(body)
+        if earlierSaveMissing > 0 || (replyType == 112 && earlierRenameMissing > 0) {
+            throw TransportError.otherAnswer
+        }
+        let hasField3 = f.int(3) != nil
+        if !hasField3 && index != 0 {
+            throw TransportError.otherAnswer
+        }
+        let replyIndex = f.int(3) ?? 0
+        guard replyIndex == UInt64(index) else {
+            throw TransportError.otherAnswer
+        }
+        // Balance `missing[saveKey]` when `isHeldBack` could not decrement it (omitted field 3 on Preset 1, or type-112 answer to type-3 save).
+        if (!hasField3 || replyType == 112), let n = missing[saveKey] {
+            missing[saveKey] = n > 1 ? n - 1 : nil
+        }
+        return f.int(4) == 1
+    }
     /// `{3: preset, 4: status}`. The preset has to be in it: a left-out one is not preset 1's (DECISIONS #60).
     private static func said(_ body: [UInt8], about index: Int) throws -> Bool {
         let f = ProtoFields.parse(body)
@@ -652,13 +1080,15 @@ public actor Session {
         try Self.said(try await request(Messages.renamePreset(index: index, name: name), label: "Rename preset \(index + 1) to \"\(name)\"", expecting: 112), about: index)
     }
 
-    @discardableResult public func setAmp(_ knob: AmpKnob, _ value: Int) async -> Bool { await send(Writes.amp(knob, value), key: "amp:\(knob.rawValue)", label: "Amp \(knob.rawValue) = \(value)") }
-    @discardableResult public func setCaptureVolume(db: Double) async -> Bool { await send(Writes.captureVolume(db: db), key: "capture-volume", label: "Capture volume \(db) dB") }
-    @discardableResult public func setGate(on: Bool) async -> Bool { await send(Writes.gateEnabled(on), label: on ? "Gate ON" : "Gate OFF") }
-    @discardableResult public func setGateReduction(percent: Int) async -> Bool { await send(Writes.gateReduction(percent: percent), key: "gate-reduction", label: "Gate reduction \(percent)%") }
-    @discardableResult public func setFX(_ slot: Slot, on: Bool) async -> Bool { await send(Writes.fxEnabled(slot, on), label: "\(slot.title) \(on ? "ON" : "OFF")") }
-    @discardableResult public func setFXParam(_ slot: Slot, index: Int, normalized: Float) async -> Bool { await send(Writes.fxParam(slot, index: index, normalized: normalized), key: "fx:\(slot.rawValue):\(index)", label: "\(slot.title) param \(index)") }
-    @discardableResult public func setFXModel(_ slot: Slot, _ model: ModelDef) async -> Bool { guard let id = model.id else { return false }; return await send(Writes.fxModel(slot, id: id), label: "\(slot.title) model select \(model.name)") }
+    @discardableResult public func setAmp(_ knob: AmpKnob, _ value: Int, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.amp(knob, value), key: "amp:\(knob.rawValue)", label: "Amp \(knob.rawValue) = \(value)", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setCaptureVolume(db: Double, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.captureVolume(db: db), key: "capture-volume", label: "Capture volume \(db) dB", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setCaptureVolume(raw: Int, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.captureVolume(raw: raw), key: "capture-volume", label: "Capture volume raw \(raw)", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setGate(on: Bool, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.gateEnabled(on), label: on ? "Gate ON" : "Gate OFF", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setGateReduction(percent: Int, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.gateReduction(percent: percent), key: "gate-reduction", label: "Gate reduction \(percent)%", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setGateReduction(raw: Int, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.gateReduction(raw: raw), key: "gate-reduction", label: "Gate reduction raw \(raw)", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setFX(_ slot: Slot, on: Bool, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.fxEnabled(slot, on), label: "\(slot.title) \(on ? "ON" : "OFF")", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setFXParam(_ slot: Slot, index: Int, normalized: Float, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.fxParam(slot, index: index, normalized: normalized), key: "fx:\(slot.rawValue):\(index)", label: "\(slot.title) param \(index)", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setFXModel(_ slot: Slot, _ model: ModelDef, expectedGeneration: UInt64? = nil) async -> Bool { guard let id = model.id else { return false }; return await send(Writes.fxModel(slot, id: id), label: "\(slot.title) model select \(model.name)", expectedGeneration: expectedGeneration) }
     /// Reads the current parameter values of these slots, one after the other; each arrives as `.fxParams`. Only ask for
     /// effects that are on: reading a bypassed block crashed the Nano. `replacing` drops what was still queued (and
     /// cancels a read in flight) first, like upstream's `queueFXParamRefreshes`; otherwise the slots join the queue
@@ -670,22 +1100,25 @@ public actor Session {
         nextFXRead()
     }
 
-    @discardableResult public func selectCapture(slot: Int) async -> Bool { await send(Writes.captureSelect(slot: slot), label: "capture change \(slot)") }
-    @discardableResult public func bypassCapture() async -> Bool { await send(Writes.captureBypass, label: "Capture bypass") }
-    @discardableResult public func selectCab(slot: Int) async -> Bool { await send(Writes.cabSelect(slot: slot), label: "Cab/IR slot select \(slot)") }
+    @discardableResult public func selectCapture(slot: Int, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.captureSelect(slot: slot), label: "capture change \(slot)", expectedGeneration: expectedGeneration) }
+    @discardableResult public func bypassCapture(expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.captureBypass, label: "Capture bypass", expectedGeneration: expectedGeneration) }
+    @discardableResult public func selectCab(slot: Int, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.cabSelect(slot: slot), label: "Cab/IR slot select \(slot)", expectedGeneration: expectedGeneration) }
     /// The answer comes as `.cab`. Doesn't wait for the write: whoever applies a state must not hang on it.
     /// `asked` comes back with it. An answer after `cabReadTimeout` is nobody's, or the next question's.
     public static let cabReadTimeout: Duration = .milliseconds(1500)
-    public func refreshCab(slot: Int, asked: Int = 0) {
+    public func refreshCab(slot: Int, asked: Int = 0, requireWriteComplete: Bool = false) {
         nextWaiterId += 1
         let id = nextWaiterId, label = "Cab/IR param refresh slot \(slot)"
-        waiters[96, default: []].append(Waiter(id: id, c: nil)); cabAsked[id] = asked
+        waiters[96, default: []].append(Waiter(id: id, c: nil, requireWriteComplete: requireWriteComplete)); cabAsked[id] = asked
         enqueue(Writes.cabRefresh(slot: slot), key: nil, label: label, request: id)
         Task { try? await Task.sleep(for: Self.cabReadTimeout); self.timedOut(id, type: 96, label: label) }
     }
-    @discardableResult public func setCabLevel(db: Double) async -> Bool { await send(Writes.cabLevel(db: db), key: "cab-level", label: "Cab/IR level \(db) dB") }
-    @discardableResult public func setCabHighPass(hz: Double) async -> Bool { await send(Writes.cabHighPass(hz: hz), key: "cab-hpf", label: "Cab/IR high pass \(hz) Hz") }
-    @discardableResult public func setCabLowPass(hz: Double) async -> Bool { await send(Writes.cabLowPass(hz: hz), key: "cab-lpf", label: "Cab/IR low pass \(hz) Hz") }
+    @discardableResult public func setCabLevel(db: Double, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.cabLevel(db: db), key: "cab-level", label: "Cab/IR level \(db) dB", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setCabLevel(normalized: Float, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.cabLevel(normalized: normalized), key: "cab-level", label: "Cab/IR level norm \(normalized)", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setCabHighPass(hz: Double, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.cabHighPass(hz: hz), key: "cab-hpf", label: "Cab/IR high pass \(hz) Hz", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setCabHighPass(normalized: Float, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.cabHighPass(normalized: normalized), key: "cab-hpf", label: "Cab/IR high pass norm \(normalized)", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setCabLowPass(hz: Double, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.cabLowPass(hz: hz), key: "cab-lpf", label: "Cab/IR low pass \(hz) Hz", expectedGeneration: expectedGeneration) }
+    @discardableResult public func setCabLowPass(normalized: Float, expectedGeneration: UInt64? = nil) async -> Bool { await send(Writes.cabLowPass(normalized: normalized), key: "cab-lpf", label: "Cab/IR low pass norm \(normalized)", expectedGeneration: expectedGeneration) }
     @discardableResult public func setCabMic(libraryIndex: Int, cabName: String, mic: String, position: Int) async -> Bool { await send(Writes.cabMicPosition(libraryIndex: libraryIndex, cabName: cabName, mic: mic, position: position), label: "Cab mic/position \(mic) pos \(position)") }
 
     public func requestLibrary() async throws -> Library { Library.parse(try await request(Writes.libraryRequest, label: "Library content request", expecting: 77, timeout: 10)) }
@@ -748,8 +1181,12 @@ public actor Session {
         if let k = try? await request(Writes.keepAlive, label: "Keep-alive", expecting: 92, timeout: 3) { info.merge(keepAlive: k) }
         return info
     }
-    public func readDeviceSettings() async throws -> DeviceSettings {
-        DeviceSettings.parse(try await request(Writes.settingsRequest, label: "Settings request", expecting: 66))
+    public func readDeviceSettings(timeout: TimeInterval = 5) async throws -> DeviceSettings {
+        DeviceSettings.parse(try await request(Writes.settingsRequest, label: "Settings request", expecting: 66, timeout: timeout))
+    }
+    /// Sends a fresh type-65 request and ONLY accepts a type-66 reply arriving strictly AFTER that type-65 write completes.
+    public func readFreshDeviceSettings(timeout: TimeInterval = 3) async throws -> DeviceSettings {
+        DeviceSettings.parse(try await request(Writes.settingsRequest, label: "Settings request (fresh)", expecting: 66, timeout: timeout, requireWriteComplete: true))
     }
     /// Writes LED brightness and USB playback volume together (one type-67 message, like the phone app) and waits for 68.
     public func writeDeviceSettings(brightness: Int, usbVolumeDb: Float) async throws -> Bool {
@@ -767,14 +1204,14 @@ public actor Session {
     /// preset (the pedal reports dirty; Save commits it), the order the official app uses. Later live writes queue
     /// behind the commit instead of overtaking it. `play` false: only into the preset, whatever plays goes on. True once
     /// both frames have gone out.
-    @discardableResult public func setTempo(bpm: Double, live: Bool, play: Bool = true) async -> Bool {
+    @discardableResult public func setTempo(bpm: Double, live: Bool, play: Bool = true, expectedGeneration: UInt64? = nil) async -> Bool {
         let v = Tempo.clamp(bpm), shown = v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
         if live {
-            return await send(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)")
+            return await send(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)", expectedGeneration: expectedGeneration)
         } else {
-            if play { enqueue(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)") }
+            if play { enqueue(Writes.tempo(bpm: v, live: true), key: "tempo", label: "Tempo \(shown) BPM (live)", expectedGeneration: expectedGeneration) }
             seal(key: "tempo")
-            let lost = lostTempos, kept = await send(Writes.tempo(bpm: v, live: false), label: "Preset tempo \(shown) BPM")
+            let lost = lostTempos, kept = await send(Writes.tempo(bpm: v, live: false), label: "Preset tempo \(shown) BPM", expectedGeneration: expectedGeneration)
             return kept && lostTempos == lost
         }
     }
@@ -787,9 +1224,9 @@ public actor Session {
         ExpressionAssignments.parse(reply: try await request(Writes.expressionRead(index: index), label: "Expression assignments request (preset \(index + 1))", expecting: 61))
     }
     /// Type 62 → 63: replaces the whole set (empty clears it). Live in the edit buffer; Save commits (unverified).
-    public func saveExpression(index: Int, _ set: ExpressionAssignments) async throws -> Bool {
+    public func saveExpression(index: Int, _ set: ExpressionAssignments, expectedGeneration: UInt64? = nil) async throws -> Bool {
         let label = set.isEmpty ? "Expression assignments cleared (preset \(index + 1))" : "Expression assignments (preset \(index + 1)): \(set.count)"
-        let reply = try await request(Writes.expressionSave(index: index, set), label: label, expecting: 63)
+        let reply = try await request(Writes.expressionSave(index: index, set), label: label, expecting: 63, expectedGeneration: expectedGeneration)
         return ProtoFields.parse(reply).int(3) == 1
     }
 

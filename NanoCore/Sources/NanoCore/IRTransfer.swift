@@ -24,6 +24,12 @@ public struct WAVFormat: Equatable, Sendable {
 }
 
 public enum WAVCheck {
+    /// Standard Microsoft KSDATAFORMAT_SUBTYPE GUID tail: `0000-0010-8000-00aa00389b71`
+    /// (follows the 2-byte format tag + 2 zero bytes in a 16-byte WAVE_FORMAT_EXTENSIBLE SubFormat GUID).
+    private static let extensibleGuidTail: [UInt8] = [
+        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+    ]
+
     /// Reads the RIFF chunks; returns the format or throws the reason the pedal can't use the file.
     public static func check(_ b: [UInt8]) throws -> WAVFormat {
         func ascii(_ at: Int, _ n: Int) -> String { String(decoding: b[at..<at + n], as: UTF8.self) }
@@ -31,6 +37,7 @@ public enum WAVCheck {
         func u32(_ at: Int) -> Int { Int(LE.u32(b, at)) }
         guard b.count >= 44, ascii(0, 4) == "RIFF", ascii(8, 4) == "WAVE" else { throw IRError("The Cloud IR payload is not a WAV file.") }
         var fmt: WAVFormat?
+        var blockAlign = 0
         var dataBytes = 0
         var off = 12
         while off + 8 <= b.count {
@@ -41,8 +48,23 @@ public enum WAVCheck {
             if id == "fmt " {
                 guard size >= 16 else { throw IRError("The WAV format chunk is too short.") }
                 var f = WAVFormat(format: u16(body), channels: u16(body + 2), sampleRate: u32(body + 4), bits: u16(body + 14), dataBytes: 0)
-                // WAVE_FORMAT_EXTENSIBLE: the real format is the first two bytes of the sub-format GUID.
-                if f.format == 0xFFFE, size >= 40 { f.format = u16(body + 24) }
+                blockAlign = u16(body + 12)
+                // WAVE_FORMAT_EXTENSIBLE: validate cbSize >= 22, validBitsPerSample, and full 16-byte PCM/IEEE-float SubFormat GUID.
+                if f.format == 0xFFFE {
+                    guard size >= 40, u16(body + 16) >= 22 else {
+                        throw IRError("The WAV extensible format chunk is too short.")
+                    }
+                    let validBits = u16(body + 18)
+                    if validBits > 0, validBits > f.bits {
+                        throw IRError("The WAV extensible format chunk has invalid validBitsPerSample (\(validBits) > \(f.bits)).")
+                    }
+                    let subFormat = u16(body + 24)
+                    let guidTail = Array(b[(body + 26)..<(body + 40)])
+                    guard guidTail == Self.extensibleGuidTail, (subFormat == 1 || subFormat == 3) else {
+                        throw IRError("The IR uses an unsupported WAVE_FORMAT_EXTENSIBLE sub-format, so the pedal can’t use it.")
+                    }
+                    f.format = subFormat
+                }
                 fmt = f
             } else if id == "data" {
                 dataBytes = size
@@ -55,6 +77,10 @@ public enum WAVCheck {
         guard (pcm ? [16, 24, 32] : [32, 64]).contains(f.bits) else { throw IRError("The IR uses \(f.bits)-bit \(pcm ? "PCM" : "float") samples, which the pedal can’t read.") }
         guard (1...2).contains(f.channels) else { throw IRError("The IR has \(f.channels) channels; the pedal takes mono or stereo IRs.") }
         guard (8000...192000).contains(f.sampleRate) else { throw IRError("The IR’s sample rate (\(f.sampleRate) Hz) is outside 8–192 kHz.") }
+        let expectedBlockAlign = f.channels * (f.bits / 8)
+        guard blockAlign == expectedBlockAlign else {
+            throw IRError("The WAV block alignment (\(blockAlign) bytes) does not match \(f.channels) ch × \(f.bits)-bit samples.")
+        }
         guard dataBytes > 0 else { throw IRError("The WAV file has no audio data.") }
         f.dataBytes = dataBytes
         return f

@@ -3,6 +3,56 @@
 All notable changes to Nano Cortex Editor for Mac. Versions follow [Semantic Versioning](https://semver.org).
 The release workflow copies the section of a version into its GitHub Release notes and into the update alert.
 
+## [1.4.0] - December 2026
+
+Your presets can now live on your computer: export and import single presets, back up the whole pedal, keep a library of
+presets offline, and restore a backup in full or in part. **If you use Claude Desktop with the `.mcpb` bundle of 1.3.0 or
+1.3.1, replace it with `nano-cortex-1.4.0.mcpb`** (see AI assistants below).
+
+### Added
+
+- **Export and import a preset:** **Export Preset…** (⇧⌘E) saves the current preset as a `.nano-preset.json` file.
+  **Import Preset…** (⌘O) checks a file completely before anything is sent, then applies it as **unsaved live edits**. It
+  stops if the pedal changes presets or disconnects, warns about a missing capture or cab, and reads the result back to
+  report any difference.
+- **Back up the pedal:** **File → Back Up Pedal…** (⇧⌘B) reads all 64 presets and the footswitch and slot assignments into
+  one file. The guitar output (Outputs 1L/2R) is muted while it steps through your presets and is set back afterwards. If a
+  backup is interrupted, a banner offers to put the mute back.
+- **Library tab** (⌘2; Cortex Cloud is now ⌘3): keep as many presets as you like on your computer and browse them without
+  a pedal, with folders, tags, favorites, notes, search and filters, and a preview of the whole signal chain. Drag files in
+  to import them. **Send to Pedal** applies a preset as unsaved live edits. The folder is `Documents/Nano Cortex Library`,
+  shared with the Electron edition.
+- **Restore a backup:** **File → Restore from Backup…** restores the whole pedal or only the presets you select. You first see
+  what would change, and nothing is written until you confirm. The output is muted meanwhile, every preset is read back and
+  compared, and a restore that was interrupted can be resumed. Capture and cab slots and expression assignments are
+  restored only if you turn that on.
+- **An open file format, version 1.0,** the same in both editions. Files made with test builds (`1.0-draft.1`) still open,
+  and files of a later 1.x version open with a warning.
+- **What the files don't hold:** captures and IRs are named, not copied. Exporting from the pedal and backing it up never
+  save a capture file, an IR WAV or your pedal's serial number. Values that the pedal doesn't report (an effect that is
+  switched off, the level and filters of some cabs) are marked as unread, and importing or restoring never overwrites the
+  pedal's own cab level and filters with a guess.
+- **AI assistants** can export, check and import presets and search and add to your library: 37 tools instead of 30.
+  Importing still needs your click in the editor, and it only makes unsaved live edits.
+
+### Changed
+
+- **AI assistants, Claude Desktop bundle:** the editor and the assistant's helper now speak version 2 of their protocol, so
+  the `.mcpb` bundles of 1.3.x no longer connect. Install `nano-cortex-1.4.0.mcpb` from the release page in their place.
+  Entries made with **Add to Claude Desktop…** or **Add to ChatGPT…** use the helper inside the app: just restart the
+  assistant after updating. Update both editions if you use both.
+
+### Fixed
+
+- **Presets on footswitch IIA or IIB load again:** firmware 2.3.0 refused the way the editor asked for them, so clicking such
+  a preset did nothing.
+- **A refused preset change is called that:** the editor says that the pedal refused the preset and which one it is still on.
+  When that leaves unsaved edits, a backup, a restore or a slot usage scan stops instead of trying again over them.
+- **A deleted preset counts as empty right away:** firmware 2.3.0 keeps the names of the old capture and cab in its list for a
+  while, and the editor took such a preset for one in use.
+- **Exact effect values:** the editor keeps the pedal's own number until you change a value, so files hold exactly what the pedal
+  has. Worked out from the rounded value on screen, a switch such as an Analog Delay's Sync Note could move.
+
 ## [1.3.1] - December 2026
 
 This release is about trust: the editor says that something is done only once the pedal has confirmed it, and a change

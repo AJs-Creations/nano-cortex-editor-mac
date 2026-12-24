@@ -7,18 +7,23 @@ final class StoreRig {
     let store: PedalStore
     let pedal: FakePedal
     let bridge: AgentBridge
+    let library: LibraryStore
     let gate = WriteGate()
     private let log: URL
+    private let libraryDir: URL
 
     /// `firmware` "2.2.1": the tempo frames from before 2.3.
     init(firmware: String = "2.3.0") async throws {
         UserDefaults.standard.set(true, forKey: "ai.noActivate")   // of the test runner, not the app's
-        log = FileManager.default.temporaryDirectory.appending(path: "nano-store-\(UUID().uuidString)/activity.log")
-        store = PedalStore(logFile: log)
+        let base = FileManager.default.temporaryDirectory.appending(path: "nano-store-\(UUID().uuidString)")
+        log = base.appending(path: "activity.log")
+        libraryDir = base.appending(path: "Nano Cortex Library", directoryHint: .isDirectory)
+        library = LibraryStore(rootURL: libraryDir)
+        store = PedalStore(logFile: log, libraryStore: library)
         await store.connect(demo: true, firmware: firmware, demoReplyMs: 2)
         pedal = try XCTUnwrap(store.demoPedal)
         let contract = try XCTUnwrap(Bundle(for: StoreRig.self).url(forResource: "tools", withExtension: "json"))
-        bridge = AgentBridge(store: store, cloud: CloudController(offline: true), contract: try MCPContract(data: Data(contentsOf: contract)))
+        bridge = AgentBridge(store: store, cloud: CloudController(offline: true), contract: try MCPContract(data: Data(contentsOf: contract)), library: library)
         XCTAssertNotNil(store.state, "connected and read")
         await pedal.setModelOnPedal(.pre2, id: EditKind.overdrive.id!)   // an effect that is off (the demo has none)
         await pedal.mutate { $0.fxOn[.pre2] = false }
@@ -53,6 +58,14 @@ final class StoreRig {
     func types(since from: Int = 0) async -> [UInt32] { await pedal.writes.dropFirst(from).compactMap { Frame.type(of: $0) } }
     func saves(since from: Int = 0) async -> Int { await types(since: from).filter { $0 == 3 }.count }
     func sent() async -> Int { await pedal.writes.count }
+    /// The cab level (5), high pass (6) and low pass (7) written since `from`: the fields of the type-94 frames, in order.
+    func cabToneWrites(since from: Int = 0) async -> [Int] {
+        await pedal.writes.dropFirst(from).flatMap { bytes -> [Int] in
+            guard Frame.type(of: bytes) == 94, let body = Frame.body(of: bytes) else { return [] }
+            let fields = ProtoFields.parse(body)
+            return [5, 6, 7].filter { fields.first($0)?.float32 != nil }
+        }
+    }
     /// Moves a preset with an edit that isn't saved, until the editor asks. While a frame is being written it refuses and says so; then
     /// it is tried again, as the user would. A move that goes ahead without the question fails the test.
     func moveUntilAsked(from: Int, to: Int, _ what: String, file: StaticString = #filePath, line: UInt = #line) async throws -> Task<Bool, Never> {
@@ -97,7 +110,10 @@ final class WriteGate: @unchecked Sendable {
             failing[type] = n - 1
             return true
         }
-        while lock.withLock({ held.contains(type) }) { try? await Task.sleep(for: .milliseconds(2)) }
+        while lock.withLock({ held.contains(type) }) {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        try Task.checkCancellation()
         if fails { throw TransportError.notConnected }
     }
 }

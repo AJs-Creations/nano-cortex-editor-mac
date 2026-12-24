@@ -13,7 +13,7 @@ let package = Package(
         .library(name: "PedalTestKit", targets: ["PedalTestKit"]),
     ],
     targets: [
-        .target(name: "NanoCore"),
+        .target(name: "NanoCore", resources: [.copy("Resources/format")]),
         .target(name: "PedalTestKit", dependencies: ["NanoCore"]),
         .testTarget(name: "NanoCoreTests", dependencies: ["NanoCore"]),
         .testTarget(name: "PedalTestKitTests", dependencies: ["PedalTestKit", "NanoCore"]),

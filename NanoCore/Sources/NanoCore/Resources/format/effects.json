@@ -1,0 +1,512 @@
+{
+  "$comment": "GENERATED from pro/core.js by scripts/build-effects.js. Do not edit by hand.",
+  "slots": ["pre1","pre2","post1","post2","post3"],
+  "effects": [
+    { "name": "Obsessive Drive", "id": 2, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Drive","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Peak","options":["LP","HP"],"default":"LP","wireIndex":1},
+      {"name":"Tone","min":0,"max":10,"step":0.1,"default":5,"wireIndex":2},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":3}
+    ] },
+    { "name": "OD250", "id": 3, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Gain","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1}
+    ] },
+    { "name": "Rodent Drive", "id": 4, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Distortion","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Filter","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":2}
+    ] },
+    { "name": "Exotic", "id": 6, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Gain","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Bass","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Treble","min":0,"max":10,"step":0.1,"default":5,"wireIndex":2},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":3}
+    ] },
+    { "name": "Chief OD1", "id": 13, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Gain","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Level","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1}
+    ] },
+    { "name": "Chief BD2", "id": 18, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Gain","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Tone","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":2}
+    ] },
+    { "name": "Facial Fuzz", "id": 22, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Fuzz","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Pickup","options":["HB","Single"],"default":"HB","wireIndex":2},
+      {"name":"Pickup Level","min":0,"max":10,"step":0.1,"default":5,"wireIndex":3}
+    ] },
+    { "name": "Exotic Z Boost", "id": 23, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Gain","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Bass","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Treble","min":0,"max":10,"step":0.1,"default":5,"wireIndex":2},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":3}
+    ] },
+    { "name": "Green 808", "id": 27, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Overdrive","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Tone","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Level","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2}
+    ] },
+    { "name": "Microtubes B3K", "id": 3000, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Drive","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Growl","options":["Off","On"],"default":"Off","wireIndex":1},
+      {"name":"Midboost","options":["Off","On"],"default":"Off","wireIndex":2},
+      {"name":"Tone","min":0,"max":10,"step":0.1,"default":5,"wireIndex":3},
+      {"name":"Level","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"Blend","min":0,"max":10,"step":0.1,"default":5,"wireIndex":5}
+    ] },
+    { "name": "Exotic Bass Z Boost", "id": 3007, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Gain","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Bass","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Treble","min":0,"max":10,"step":0.1,"default":5,"wireIndex":2},
+      {"name":"Volume","min":0,"max":10,"step":0.1,"default":5,"wireIndex":3}
+    ] },
+    { "name": "Parametric 3", "id": 4001, "aliases": [], "slots": ["pre1","pre2","post1","post2","post3"], "params": [
+      {"name":"1 Gain","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":0},
+      {"name":"1 Freq","unit":"Hz","min":20,"max":20000,"step":1,"default":10010,"curve":{"power":3.3333333333333335},"wireIndex":1},
+      {"name":"1 Q","min":0.1,"max":10,"step":0.1,"default":5,"wireIndex":2},
+      {"name":"1 Type","options":["Peak","Hi Pass","Lo Pass","Hi Shelf","Lo Shelf"],"default":"Peak","wireIndex":3},
+      {"name":"1 Active","options":["Off","On"],"default":"Off","wireIndex":4},
+      {"name":"2 Gain","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":5},
+      {"name":"2 Freq","unit":"Hz","min":20,"max":20000,"step":1,"default":10010,"curve":{"power":3.3333333333333335},"wireIndex":6},
+      {"name":"2 Q","min":0.1,"max":10,"step":0.1,"default":5,"wireIndex":7},
+      {"name":"2 Type","options":["Peak","Hi Pass","Lo Pass","Hi Shelf","Lo Shelf"],"default":"Peak","wireIndex":8},
+      {"name":"2 Active","options":["Off","On"],"default":"Off","wireIndex":9},
+      {"name":"3 Gain","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":10},
+      {"name":"3 Freq","unit":"Hz","min":20,"max":20000,"step":1,"default":10010,"curve":{"power":3.3333333333333335},"wireIndex":11},
+      {"name":"3 Q","min":0.1,"max":10,"step":0.1,"default":5,"wireIndex":12},
+      {"name":"3 Type","options":["Peak","Hi Pass","Lo Pass","Hi Shelf","Lo Shelf"],"default":"Peak","wireIndex":13},
+      {"name":"3 Active","options":["Off","On"],"default":"Off","wireIndex":14},
+      {"name":"Output","unit":"dB","min":-20,"max":20,"step":0.1,"default":0,"wireIndex":15}
+    ] },
+    { "name": "Low-High Cut", "id": 4003, "aliases": [], "slots": ["pre1","pre2","post1","post2","post3"], "params": [
+      {"name":"HPF Slope","options":["Flat","-6","-12","-18","-24","-30","-36","-42","-48"],"default":"Flat","wireIndex":0},
+      {"name":"HPF Freq","unit":"Hz","min":20,"max":20000,"step":1,"default":10010,"curve":{"power":3.3333333333333335},"wireIndex":1},
+      {"name":"LPF Slope","options":["Flat","-6","-12","-18","-24","-30","-36","-42","-48"],"default":"Flat","wireIndex":2},
+      {"name":"LPF Freq","unit":"Hz","min":20,"max":20000,"step":1,"default":10010,"curve":{"power":3.3333333333333335},"wireIndex":3},
+      {"name":"Output","unit":"dB","min":-20,"max":20,"step":0.1,"default":0,"wireIndex":4}
+    ] },
+    { "name": "Graphic 9", "id": 4005, "aliases": [], "slots": ["pre1","pre2","post1","post2","post3"], "params": [
+      {"name":"65Hz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":1},
+      {"name":"125Hz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":2},
+      {"name":"250Hz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":3},
+      {"name":"500hz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":4},
+      {"name":"1kHz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":5},
+      {"name":"2kHz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":6},
+      {"name":"4kHz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":7},
+      {"name":"8kHz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":8},
+      {"name":"16kHz","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":9},
+      {"name":"HPF","unit":"Hz","min":20,"max":500,"step":1,"default":260,"curve":{"power":1.6666666666666667},"wireIndex":0},
+      {"name":"LPF","unit":"Hz","min":1000,"max":20000,"step":1,"default":10500,"curve":{"power":1.6666666666666667},"wireIndex":10},
+      {"name":"Output","unit":"dB","min":-20,"max":20,"step":0.1,"default":0,"wireIndex":11}
+    ] },
+    { "name": "Legendary 87 (M)", "id": 5001, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Input","unit":"dB","min":-48,"max":0,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","options":["4","8","12","20","All"],"default":"4","wireIndex":1},
+      {"name":"Attack","unit":"ms","min":0.02,"max":0.8,"step":0.01,"default":0.41,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Release","unit":"s","min":0.06,"max":1.1,"step":0.01,"default":0.58,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "Solid State Comp (M)", "id": 5004, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Threshold","unit":"dB","min":-60,"max":12,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","options":["2","4","10"],"default":"2","wireIndex":1},
+      {"name":"Attack","unit":"ms","min":0.1,"max":30,"step":0.01,"default":15.05,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Release","unit":"s","min":0.01,"max":1.2,"step":0.01,"default":0.61,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "VCA Comp (M)", "id": 5005, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Threshold","unit":"dB","min":-60,"max":12,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","min":2,"max":10,"step":0.01,"default":6,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Attack","unit":"ms","min":1,"max":250,"step":0.01,"default":125.5,"wireIndex":2},
+      {"name":"Release","unit":"ms","min":50,"max":1200,"step":1,"default":625,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "Opto Comp (M)", "id": 5007, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Threshold","unit":"dB","min":-60,"max":12,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","min":2,"max":20,"step":0.01,"default":11,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Attack","unit":"ms","min":1,"max":250,"step":0.01,"default":125.5,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Release","unit":"ms","min":50,"max":1200,"step":1,"default":625,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "Legendary 87 (ST)", "id": 5012, "aliases": [], "slots": ["post1","post2","post3"], "params": [
+      {"name":"Input","unit":"dB","min":-48,"max":0,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","options":["4","8","12","20","All"],"default":"4","wireIndex":1},
+      {"name":"Attack","unit":"ms","min":0.02,"max":0.8,"step":0.01,"default":0.41,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Release","unit":"s","min":0.06,"max":1.1,"step":0.01,"default":0.58,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "Solid State Comp (ST)", "id": 5013, "aliases": [], "slots": ["post1","post2","post3"], "params": [
+      {"name":"Threshold","unit":"dB","min":-60,"max":12,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","options":["2","4","10"],"default":"2","wireIndex":1},
+      {"name":"Attack","unit":"ms","min":0.1,"max":30,"step":0.01,"default":15.05,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Release","unit":"s","min":0.01,"max":1.2,"step":0.01,"default":0.61,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "VCA Comp (ST)", "id": 5014, "aliases": [], "slots": ["post1","post2","post3"], "params": [
+      {"name":"Threshold","unit":"dB","min":-60,"max":12,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","min":2,"max":10,"step":0.01,"default":6,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Attack","unit":"ms","min":1,"max":250,"step":0.01,"default":125.5,"wireIndex":2},
+      {"name":"Release","unit":"ms","min":50,"max":1200,"step":1,"default":625,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "Opto Comp (ST)", "id": 5015, "aliases": [], "slots": ["post1","post2","post3"], "params": [
+      {"name":"Threshold","unit":"dB","min":-60,"max":12,"step":0.1,"default":-24,"wireIndex":0},
+      {"name":"Ratio","min":2,"max":20,"step":0.01,"default":11,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Attack","unit":"ms","min":1,"max":250,"step":0.01,"default":125.5,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Release","unit":"ms","min":50,"max":1200,"step":1,"default":625,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Makeup","unit":"dB","min":-48,"max":48,"step":0.01,"default":0,"wireIndex":4},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "Tape Delay", "id": 6004, "aliases": [], "slots": ["post2"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Feedback","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"High Pass","unit":"Hz","min":80,"max":800,"step":1,"default":440,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Low Pass","unit":"Hz","min":800,"max":6000,"step":1,"default":3400,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Drive","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":4},
+      {"name":"Delay Time","unit":"ms","min":7,"max":6000,"step":1,"default":3004,"curve":{"power":1.6666666666666667},"wireIndex":5},
+      {"name":"Wow","min":0,"max":10,"step":0.1,"default":5,"wireIndex":6},
+      {"name":"Flutter","min":0,"max":10,"step":0.1,"default":5,"wireIndex":7},
+      {"name":"Ping Pong","options":["Off","On"],"default":"Off","wireIndex":8},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":9},
+      {"name":"Sync Note","options":["1/64T","1/64","1/32T","1/64D","1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/64T","wireIndex":10}
+    ] },
+    { "name": "Analog Delay", "id": 6010, "aliases": [], "slots": ["post2"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Feedback","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Low Pass","unit":"Hz","min":1000,"max":16000,"step":1,"default":8500,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Ping Pong","options":["Off","On"],"default":"Off","wireIndex":4},
+      {"name":"Delay Time","unit":"ms","min":200,"max":1100,"step":0.1,"default":650,"curve":{"power":1.6666666666666667},"wireIndex":5},
+      {"name":"Mod Rate","unit":"Hz","min":0.1,"max":10,"step":0.1,"default":5,"curve":{"power":1.6666666666666667},"wireIndex":6},
+      {"name":"Mod Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":7},
+      {"name":"Width","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":8},
+      {"name":"Drive","min":0,"max":10,"step":0.1,"default":5,"wireIndex":9},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":10},
+      {"name":"Sync Note","options":["1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/16","wireIndex":11}
+    ] },
+    { "name": "Digital Delay (ST)", "id": 6011, "aliases": [], "slots": ["post2"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Feedback","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Low Pass","unit":"Hz","min":1000,"max":16000,"step":1,"default":8500,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Ping Pong","options":["Off","On"],"default":"Off","wireIndex":4},
+      {"name":"Delay Time","unit":"ms","min":7,"max":6000,"step":1,"default":3004,"curve":{"power":1.6666666666666667},"wireIndex":5},
+      {"name":"Mod Rate","unit":"Hz","min":0.1,"max":10,"step":0.1,"default":5,"curve":{"power":1.6666666666666667},"wireIndex":6},
+      {"name":"Mod Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":7},
+      {"name":"Width","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":8},
+      {"name":"Dyn Depth","unit":"dB","min":0,"max":60,"step":0.1,"default":30,"curve":{"power":1.6666666666666667},"wireIndex":9},
+      {"name":"Dyn Mode","options":["Off","Duck","Gate"],"default":"Off","wireIndex":10},
+      {"name":"Threshold","unit":"dB","min":-65,"max":-10,"step":0.1,"default":-37.5,"wireIndex":11},
+      {"name":"Attack","unit":"ms","min":1,"max":2000,"step":1,"default":1001,"curve":{"power":1.6666666666666667},"wireIndex":12},
+      {"name":"Release","unit":"ms","min":1,"max":2000,"step":1,"default":1001,"curve":{"power":1.6666666666666667},"wireIndex":13},
+      {"name":"Knee","unit":"dB","min":1,"max":20,"step":0.01,"default":10.5,"wireIndex":14},
+      {"name":"Feedback Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":15},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":16},
+      {"name":"Sync Note","options":["1/64T","1/64","1/32T","1/64D","1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/64T","wireIndex":17}
+    ] },
+    { "name": "Dual Delay", "id": 6012, "aliases": [], "slots": ["post2"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Delay Time L","unit":"ms","min":7,"max":6000,"step":1,"default":3004,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Feedback L","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"X-Feedback","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3},
+      {"name":"Delay Time R","unit":"ms","min":7,"max":6000,"step":1,"default":3004,"curve":{"power":1.6666666666666667},"wireIndex":4},
+      {"name":"Feedback R","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":6},
+      {"name":"Low Pass","unit":"Hz","min":1000,"max":16000,"step":1,"default":8500,"curve":{"power":1.6666666666666667},"wireIndex":7},
+      {"name":"Mod Rate","unit":"Hz","min":0.1,"max":10,"step":0.1,"default":5,"curve":{"power":1.6666666666666667},"wireIndex":8},
+      {"name":"Mod Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":9},
+      {"name":"Link FBack","options":["Off","On"],"default":"Off","wireIndex":10},
+      {"name":"Dyn Depth","unit":"dB","min":0,"max":60,"step":0.1,"default":30,"curve":{"power":1.6666666666666667},"wireIndex":11},
+      {"name":"Dyn Mode","options":["Off","Duck","Gate"],"default":"Off","wireIndex":12},
+      {"name":"Threshold","unit":"dB","min":-65,"max":-10,"step":0.1,"default":-37.5,"wireIndex":13},
+      {"name":"Attack","unit":"ms","min":1,"max":2000,"step":1,"default":1001,"curve":{"power":1.6666666666666667},"wireIndex":14},
+      {"name":"Release","unit":"ms","min":1,"max":2000,"step":1,"default":1001,"curve":{"power":1.6666666666666667},"wireIndex":15},
+      {"name":"Knee","unit":"dB","min":1,"max":20,"step":0.01,"default":10.5,"wireIndex":16},
+      {"name":"Feedback Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":17},
+      {"name":"Sync L","options":["Off","On"],"default":"Off","wireIndex":18},
+      {"name":"Sync Note L","options":["1/64T","1/64","1/32T","1/64D","1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/64T","wireIndex":19},
+      {"name":"Sync R","options":["Off","On"],"default":"Off","wireIndex":20},
+      {"name":"Sync Note R","options":["1/64T","1/64","1/32T","1/64D","1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/64T","wireIndex":21}
+    ] },
+    { "name": "Dual Reverse Delay", "id": 6014, "aliases": [], "slots": ["post2"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Delay Time L","unit":"ms","min":20,"max":4000,"step":1,"default":2010,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Feedback L","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"X-Feedback","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3},
+      {"name":"Feedback Mode","options":["Reverse","Flip"],"default":"Reverse","wireIndex":4},
+      {"name":"Delay Time R","unit":"ms","min":20,"max":4000,"step":1,"default":2010,"curve":{"power":1.6666666666666667},"wireIndex":5},
+      {"name":"Feedback R","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":6},
+      {"name":"Overlap","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":7},
+      {"name":"Trig Threshold","unit":"dB","min":-40,"max":0,"step":0.1,"default":-20,"wireIndex":8},
+      {"name":"Dyn Depth","unit":"dB","min":0,"max":60,"step":0.1,"default":30,"curve":{"power":1.6666666666666667},"wireIndex":9},
+      {"name":"Dyn Mode","options":["Off","Duck","Gate"],"default":"Off","wireIndex":10},
+      {"name":"Threshold","unit":"dB","min":-65,"max":-10,"step":0.1,"default":-37.5,"wireIndex":11},
+      {"name":"Attack","unit":"ms","min":1,"max":2000,"step":1,"default":1001,"curve":{"power":1.6666666666666667},"wireIndex":12},
+      {"name":"Release","unit":"ms","min":1,"max":2000,"step":1,"default":1001,"curve":{"power":1.6666666666666667},"wireIndex":13},
+      {"name":"Knee","unit":"dB","min":1,"max":20,"step":0.01,"default":10.5,"wireIndex":14},
+      {"name":"Feedback Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":15},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":16},
+      {"name":"Low Pass","unit":"Hz","min":1000,"max":20000,"step":1,"default":10500,"curve":{"power":1.6666666666666667},"wireIndex":17},
+      {"name":"Link FBack","options":["Off","On"],"default":"Off","wireIndex":18},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":19},
+      {"name":"Sync Note L","options":["1/64T","1/64","1/32T","1/64D","1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/64T","wireIndex":20},
+      {"name":"Sync Note R","options":["1/64T","1/64","1/32T","1/64D","1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/64T","wireIndex":21}
+    ] },
+    { "name": "Circular Delay", "id": 6015, "aliases": [], "slots": ["post2"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Tap Preset","options":["1","2","3","4","4 Alt","5","5 Alt","6","6 Alt"],"default":"1","wireIndex":1},
+      {"name":"Delay Time","unit":"ms","min":27,"max":2000,"step":0.01,"default":1013.5,"wireIndex":2},
+      {"name":"Feedback","unit":"%","min":0,"max":95,"step":0.01,"default":47.5,"wireIndex":3},
+      {"name":"Diffusion","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"High Pass","unit":"Hz","min":20,"max":13000,"step":1,"default":6510,"curve":{"power":1.6666666666666667},"wireIndex":5},
+      {"name":"Low Pass","unit":"Hz","min":170,"max":20000,"step":1,"default":10085,"curve":{"power":1.6666666666666667},"wireIndex":6},
+      {"name":"Mod Rate","unit":"Hz","min":0.01,"max":10,"step":0.01,"default":5.01,"curve":{"power":3.3333333333333335},"wireIndex":7},
+      {"name":"Mod Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":8},
+      {"name":"Vintage Mode","options":["Off","On"],"default":"Off","wireIndex":9},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":10},
+      {"name":"Sync Note","options":["1/64T","1/64","1/32T","1/64D","1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/64T","wireIndex":11}
+    ] },
+    { "name": "Tremolo", "id": 7004, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Rate","unit":"Hz","min":0.1,"max":20,"step":0.1,"default":10.1,"curve":{"power":1.6666666666666667},"wireIndex":0},
+      {"name":"Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"Waveform","options":["Sine","Triangle","Square","Saw Up","Saw Dn"],"default":"Sine","wireIndex":2},
+      {"name":"Duty Cycle","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3},
+      {"name":"Width","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"Smoothing","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5},
+      {"name":"LFO Active","options":["Off","On"],"default":"Off","wireIndex":6},
+      {"name":"Fade In","unit":"ms","min":1,"max":5000,"step":1,"default":2501,"curve":{"power":1.6666666666666667},"wireIndex":7},
+      {"name":"Fade Out","unit":"ms","min":1,"max":5000,"step":1,"default":2501,"curve":{"power":1.6666666666666667},"wireIndex":8},
+      {"name":"Boost","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":9},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":10},
+      {"name":"Sync Note","options":["1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/32","wireIndex":11}
+    ] },
+    { "name": "MX Flanger", "id": 7021, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Manual","min":0,"max":10,"step":0.1,"default":5,"wireIndex":1},
+      {"name":"Width","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"Speed","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":3},
+      {"name":"Regen","min":0,"max":10,"step":0.1,"default":5,"wireIndex":4},
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":5},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":6},
+      {"name":"Sync Note","options":["1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/16","wireIndex":7}
+    ] },
+    { "name": "Dream Chorus", "id": 7022, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Speed","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":1},
+      {"name":"Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"Mode","options":["CHO1","CHO2"],"default":"CHO1","wireIndex":3},
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":4},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":5},
+      {"name":"Sync Note","options":["1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/16","wireIndex":6}
+    ] },
+    { "name": "Chorus 229T", "id": 7023, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Rate","unit":"Hz","min":0.2,"max":3,"step":0.01,"default":1.6,"curve":{"power":2},"wireIndex":1},
+      {"name":"Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"Width","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3},
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":4},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":5},
+      {"name":"Sync Note","options":["1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/8","wireIndex":6}
+    ] },
+    { "name": "Chief CE2W (ST)", "id": 7024, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Rate","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":1},
+      {"name":"Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"Type","options":["CE2-C","CE1-C","CE1-V"],"default":"CE2-C","wireIndex":3},
+      {"name":"Width","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":5},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":6},
+      {"name":"Sync Note","options":["1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/16","wireIndex":7}
+    ] },
+    { "name": "Chief DC2W (ST)", "id": 7027, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Mode","options":["1","2","3","4","1+2","1+3","1+4","2+3","2+4","3+4"],"default":"1","wireIndex":1},
+      {"name":"Mode Type","options":["S","SDD-320"],"default":"S","wireIndex":2},
+      {"name":"Drive","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":3},
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":4}
+    ] },
+    { "name": "MX Phase 95", "id": 7028, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Speed","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":1},
+      {"name":"Type","options":["90","45"],"default":"90","wireIndex":2},
+      {"name":"Mode","options":["Block","Script"],"default":"Block","wireIndex":3},
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":4},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":5},
+      {"name":"Sync Note","options":["1/32","1/16T","1/32D","1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/32","wireIndex":6}
+    ] },
+    { "name": "MX Vibe", "id": 7029, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Vibe","options":["Off","On"],"default":"Off","wireIndex":1},
+      {"name":"Speed","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":2},
+      {"name":"Level","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3},
+      {"name":"Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":5},
+      {"name":"Sync","options":["Off","On"],"default":"Off","wireIndex":6},
+      {"name":"Sync Note","options":["1/16","1/8T","1/16D","1/8","1/4T","1/8D","1/4","1/2T","1/4D","1/2","1/1T","1/2D","1/1","1/1D"],"default":"1/16","wireIndex":7}
+    ] },
+    { "name": "Room", "id": 8000, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"Decay","unit":"s","min":0.1,"max":2,"step":0.01,"default":1.05,"curve":{"power":1.6666666666666667},"wireIndex":0},
+      {"name":"Pre Delay","unit":"ms","min":0.1,"max":100,"step":0.1,"default":50,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Low Pass","unit":"Hz","min":800,"max":12000,"step":1,"default":6400,"curve":{"power":1.6666666666666667},"wireIndex":3}
+    ] },
+    { "name": "Hall", "id": 8003, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"Decay","unit":"s","min":1,"max":10,"step":0.01,"default":5.5,"curve":{"power":1.6666666666666667},"wireIndex":0},
+      {"name":"Pre Delay","unit":"ms","min":1,"max":100,"step":0.1,"default":50.5,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Low Pass","unit":"Hz","min":800,"max":12000,"step":1,"default":6400,"curve":{"power":1.6666666666666667},"wireIndex":3}
+    ] },
+    { "name": "Modulated", "id": 8007, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":6},
+      {"name":"Decay","unit":"s","min":1,"max":10,"step":0.01,"default":5.5,"curve":{"power":1.6666666666666667},"wireIndex":0},
+      {"name":"Pre Delay","unit":"ms","min":1,"max":200,"step":0.1,"default":100.5,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Mod Speed","unit":"Hz","min":0.1,"max":5,"step":0.01,"default":2.55,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Mod Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":4},
+      {"name":"Low Pass","unit":"Hz","min":800,"max":12000,"step":1,"default":6400,"curve":{"power":1.6666666666666667},"wireIndex":5}
+    ] },
+    { "name": "Ambience", "id": 8008, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":4},
+      {"name":"Size","options":["Small","Medium","Large"],"default":"Small","wireIndex":0},
+      {"name":"Pre Delay","unit":"ms","min":0,"max":100,"step":0.1,"default":50,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Low Pass","unit":"Hz","min":800,"max":12000,"step":1,"default":6400,"curve":{"power":1.6666666666666667},"wireIndex":3}
+    ] },
+    { "name": "Cave", "id": 8009, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5},
+      {"name":"Decay","unit":"s","min":5,"max":20,"step":0.01,"default":12.5,"curve":{"power":1.6666666666666667},"wireIndex":0},
+      {"name":"Pre Delay","unit":"ms","min":1,"max":200,"step":0.1,"default":100.5,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Damping","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Low Pass","unit":"Hz","min":800,"max":8000,"step":1,"default":4400,"curve":{"power":1.6666666666666667},"wireIndex":4}
+    ] },
+    { "name": "Shimmer", "id": 8010, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Decay","unit":"s","min":4,"max":20,"step":0.01,"default":12,"curve":{"power":1.6666666666666667},"wireIndex":1},
+      {"name":"Brightness","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"Feedback","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3},
+      {"name":"Pitch","unit":"Sem","min":-24,"max":24,"step":1,"default":0,"wireIndex":4},
+      {"name":"Pre Delay","unit":"ms","min":1,"max":200,"step":1,"default":101,"curve":{"power":1.6666666666666667},"wireIndex":5},
+      {"name":"Damping","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":6},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":1.6666666666666667},"wireIndex":7},
+      {"name":"Rand Pitch","unit":"Cent","min":2,"max":33,"step":1,"default":18,"wireIndex":8},
+      {"name":"Mod Speed","unit":"Hz","min":0.1,"max":5,"step":0.01,"default":2.55,"curve":{"power":1.6666666666666667},"wireIndex":9},
+      {"name":"Mod Depth","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":10}
+    ] },
+    { "name": "Mind Hall", "id": 8011, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Decay","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"Pre Delay","unit":"ms","min":1,"max":200,"step":0.1,"default":100.5,"curve":{"power":2},"wireIndex":2},
+      {"name":"High Pass","unit":"Hz","min":20,"max":800,"step":1,"default":410,"curve":{"power":2},"wireIndex":3},
+      {"name":"Low Pass","unit":"Hz","min":800,"max":12000,"step":1,"default":6400,"curve":{"power":2},"wireIndex":4},
+      {"name":"Damping","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":5}
+    ] },
+    { "name": "Blossom (ST)", "id": 8030, "aliases": [], "slots": ["post3"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Decay","unit":"s","min":0.5,"max":20,"step":0.01,"default":10.25,"curve":{"power":2.5},"wireIndex":1},
+      {"name":"Pre Delay","unit":"ms","min":0,"max":500,"step":1,"default":250,"curve":{"power":2.5},"wireIndex":2},
+      {"name":"High Pass","unit":"Hz","min":30,"max":800,"step":1,"default":415,"curve":{"power":2},"wireIndex":3},
+      {"name":"Low Pass","unit":"Hz","min":1000,"max":20000,"step":1,"default":10500,"curve":{"power":2},"wireIndex":4},
+      {"name":"Extra E.R.","options":["Off","On"],"default":"Off","wireIndex":5},
+      {"name":"E.R. Length","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":6},
+      {"name":"Diffusion","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":7},
+      {"name":"Bass","unit":"dB","min":-18,"max":6,"step":0.1,"default":-6,"curve":{"power":0.42105263157894735},"wireIndex":8},
+      {"name":"Treble","unit":"dB","min":-18,"max":6,"step":0.1,"default":-6,"curve":{"power":0.42105263157894735},"wireIndex":9},
+      {"name":"Ducking","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":10},
+      {"name":"Modulation","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":11}
+    ] },
+    { "name": "Bubba Wah", "id": 9010, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Wah","min":0,"max":1,"step":0.01,"default":0.5,"wireIndex":0}
+    ] },
+    { "name": "Bass Wah", "id": 9012, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Wah","min":0,"max":1,"step":0.01,"default":0.5,"wireIndex":0}
+    ] },
+    { "name": "Crying Wah", "id": 9013, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Wah","min":0,"max":1,"step":0.01,"default":0.5,"wireIndex":0}
+    ] },
+    { "name": "Crying Clyde Wah", "id": 9014, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Wah","min":0,"max":1,"step":0.01,"default":0.5,"wireIndex":0}
+    ] },
+    { "name": "Adaptive Gate", "id": 16001, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Noise Reduction","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0}
+    ] },
+    { "name": "Utility Gate", "id": 16002, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Threshold","unit":"dB","min":-90,"max":0,"step":0.1,"default":-45,"curve":{"power":1.6666666666666667},"wireIndex":0},
+      {"name":"Attack","unit":"ms","min":1,"max":1000,"step":1,"default":501,"wireIndex":1},
+      {"name":"Hold","unit":"ms","min":1,"max":2000,"step":1,"default":1001,"curve":{"power":1.6666666666666667},"wireIndex":2},
+      {"name":"Release","unit":"ms","min":2,"max":5000,"step":1,"default":2501,"curve":{"power":1.6666666666666667},"wireIndex":3},
+      {"name":"Range","unit":"dB","min":-90,"max":-6,"step":0.1,"default":-48,"curve":{"power":1.6666666666666667},"wireIndex":4}
+    ] },
+    { "name": "Volume", "id": 16006, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Level","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Curve","options":["Linear","Log"],"default":"Linear","wireIndex":1}
+    ] },
+    { "name": "Doubler", "id": 16011, "aliases": [], "slots": ["post1"], "params": [
+      {"name":"Spread","unit":"ms","min":3,"max":60,"step":0.01,"default":31.5,"wireIndex":0},
+      {"name":"Dry Level","unit":"dB","min":-40,"max":12,"step":0.1,"default":-14,"wireIndex":1},
+      {"name":"FX Level","unit":"dB","min":-40,"max":12,"step":0.1,"default":-14,"wireIndex":2}
+    ] },
+    { "name": "Transpose", "id": 18001, "aliases": [], "slots": ["pre1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Semitones","unit":"Sem","min":-12,"max":12,"step":1,"default":0,"wireIndex":1},
+      {"name":"Pitch Fine","unit":"Cent","min":-100,"max":100,"step":1,"default":0,"wireIndex":2},
+      {"name":"High Pass","unit":"Hz","min":20,"max":2000,"step":1,"default":1010,"curve":{"power":3.3333333333333335},"wireIndex":3},
+      {"name":"Low Pass","unit":"Hz","min":200,"max":19900,"step":1,"default":10050,"curve":{"power":3.3333333333333335},"wireIndex":4}
+    ] },
+    { "name": "Poly Octaver", "id": 18004, "aliases": [], "slots": ["pre1"], "params": [
+      {"name":"Dry","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Oct","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"Sub","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2}
+    ] },
+    { "name": "Wham", "id": 18006, "aliases": [], "slots": ["pre1"], "params": [
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":0},
+      {"name":"Pedal","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"Heel Pitch 1","unit":"Sem","min":-24,"max":24,"step":1,"default":0,"wireIndex":2},
+      {"name":"Toe Pitch 1","unit":"Sem","min":-24,"max":24,"step":1,"default":0,"wireIndex":3},
+      {"name":"Heel Pitch 2","unit":"Sem","min":-24,"max":24,"step":1,"default":0,"wireIndex":4},
+      {"name":"Toe Pitch 2","unit":"Sem","min":-24,"max":24,"step":1,"default":0,"wireIndex":5},
+      {"name":"Blend","unit":"%","min":0,"max":100,"step":1,"default":50,"wireIndex":6}
+    ] },
+    { "name": "Chief OC2", "id": 18014, "aliases": [], "slots": ["pre1"], "params": [
+      {"name":"Output","unit":"dB","min":-12,"max":12,"step":0.1,"default":0,"wireIndex":0},
+      {"name":"Dry","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":1},
+      {"name":"Oct 1","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":2},
+      {"name":"Oct 2","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":3}
+    ] },
+    { "name": "Love Meat", "id": 24001, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Sensitivity","min":0,"max":10,"step":0.1,"default":5,"wireIndex":0},
+      {"name":"Attack","unit":"ms","min":1,"max":1000,"step":1,"default":501,"wireIndex":1},
+      {"name":"Decay","min":0,"max":10,"step":0.1,"default":5,"wireIndex":2},
+      {"name":"Color","min":0,"max":10,"step":0.1,"default":5,"wireIndex":3},
+      {"name":"Intensity","min":0,"max":10,"step":0.1,"default":5,"wireIndex":4},
+      {"name":"Blend","min":0,"max":10,"step":0.1,"default":5,"wireIndex":5},
+      {"name":"Trig Detection","options":["Down","Up"],"default":"Down","wireIndex":6},
+      {"name":"Trigger Mode","options":["Off","Full","1/2"],"default":"Off","wireIndex":7},
+      {"name":"Filter Cutoff","options":["Low","A","B","High"],"default":"Low","wireIndex":8},
+      {"name":"Filter Type","options":["Lowpass","Bandpass","Highpass"],"default":"Lowpass","wireIndex":9},
+      {"name":"Level","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":10}
+    ] },
+    { "name": "Envelope Filter", "id": 24006, "aliases": [], "slots": ["pre1","pre2"], "params": [
+      {"name":"Sens","unit":"dB","min":0,"max":54,"step":0.1,"default":27,"wireIndex":0},
+      {"name":"Attack","unit":"ms","min":10,"max":1000,"step":0.1,"default":505,"wireIndex":1},
+      {"name":"Decay","unit":"ms","min":10,"max":1000,"step":0.1,"default":505,"wireIndex":2},
+      {"name":"LP/BP/HP","min":-1,"max":1,"step":0.01,"default":0,"wireIndex":3},
+      {"name":"Level","unit":"dB","min":-60,"max":12,"step":0.1,"default":-24,"curve":{"power":0.2631578947368421},"wireIndex":4},
+      {"name":"Freq","unit":"Hz","min":20,"max":10000,"step":1,"default":5010,"curve":{"power":3.3333333333333335},"wireIndex":5},
+      {"name":"Freq Depth","unit":"Hz","min":-10000,"max":10000,"step":1,"default":0,"wireIndex":6},
+      {"name":"Reso","min":1,"max":10,"step":0.01,"default":5.5,"curve":{"power":3.3333333333333335},"wireIndex":7},
+      {"name":"Mix","unit":"%","min":0,"max":100,"step":0.1,"default":50,"wireIndex":8}
+    ] }
+  ]
+}

@@ -161,7 +161,12 @@ final class DevRemote {
             switch q("choice") { case "save": store.saveAndSwitch(t); case "discard": store.switchPreset(t); default: store.pendingPreset = nil }
             return json(["ok": true])
         case "/scan": await store.scanSlotUsage(); return json(["complete": store.usage != nil, "captures": Dictionary(uniqueKeysWithValues: (store.usage?.captures ?? [:]).map { ("\($0.key)", $0.value) }), "cabs": Dictionary(uniqueKeysWithValues: (store.usage?.cabs ?? [:]).map { ("\($0.key)", $0.value) })])
-        case "/tab": store.tab = q("t") == "cloud" ? .cloud : .editor; return json(["tab": store.tab == .cloud ? "cloud" : "editor"])
+        case "/tab":
+            if let t = q("t") {
+                store.tab = t == "cloud" ? .cloud : (t == "library" ? .library : .editor)
+            }
+            let tabName = store.tab == .cloud ? "cloud" : (store.tab == .library ? "library" : "editor")
+            return json(["tab": tabName])
         case "/cloud":
             if let u = q("url").flatMap(URL.init(string:)) { cloud.go(u) }
             return json(["url": cloud.url?.absoluteString ?? "", "title": cloud.title, "captureId": cloud.captureId ?? "", "loading": cloud.loading, "message": cloud.message ?? ""])
@@ -480,7 +485,8 @@ final class DevRemote {
         case "/agent": return await AgentRemote.handle(q, agent: agent, store: store)   // AI assistants, AgentRemote.swift
         case "/stage": if let s = PedalStore.Stage(rawValue: q("s") ?? "") { store.selectedStage = s }; return json(["stage": store.selectedStage.rawValue])
         case "/ui":
-            var out: [String: Any] = ["stage": store.selectedStage.rawValue, "edited": store.dirtyForPrompt, "notice": store.notice ?? "", "pendingPreset": store.pendingPreset ?? -1, "pendingAssignment": store.pendingAssignment.map { "\($0.slot.label) \($0.index)" } ?? "", "chooser": store.slotChooser?.name ?? "", "captureOn": store.captureOn, "captureSlot": store.captureSlot ?? 0, "captureFromLibrary": store.captureFromLibrary, "tab": store.tab == .cloud ? "cloud" : "editor", "pendingSend": store.pendingSend?.record.name ?? "", "uploading": store.uploading, "offerSlot": store.offerSlot?.name ?? "", "lastAction": store.lastAction, "captureName": store.captureName,
+            let tabName = store.tab == .cloud ? "cloud" : (store.tab == .library ? "library" : "editor")
+            var out: [String: Any] = ["stage": store.selectedStage.rawValue, "edited": store.dirtyForPrompt, "notice": store.notice ?? "", "pendingPreset": store.pendingPreset ?? -1, "pendingAssignment": store.pendingAssignment.map { "\($0.slot.label) \($0.index)" } ?? "", "chooser": store.slotChooser?.name ?? "", "captureOn": store.captureOn, "captureSlot": store.captureSlot ?? 0, "captureFromLibrary": store.captureFromLibrary, "tab": tabName, "pendingSend": store.pendingSend?.record.name ?? "", "uploading": store.uploading, "offerSlot": store.offerSlot?.name ?? "", "lastAction": store.lastAction, "captureName": store.captureName,
                                       "gateOn": store.gateOn, "gate": store.gateReduction.map { $0 as Any } ?? NSNull(), "gateText": store.gate.text, "tuner": store.tunerOn, "amp": Dictionary(uniqueKeysWithValues: store.amp.map { ($0.key.rawValue, $0.value) })]
             out["cab"] = ["on": store.cab.on, "slot": store.cab.slot, "name": store.cab.name, "mic": store.cab.mic, "position": store.cab.position, "libraryIndex": store.cab.libraryIndex ?? -1, "fromLibrary": store.cab.fromLibrary, "positionFromRecord": store.cabPositionFromRecord ?? -1, "fullName": store.cabFullName, "mics": store.cabMics, "level": store.cab.levelDb, "hpf": store.cab.highPassHz, "lpf": store.cab.lowPassHz, "loaded": store.cab.loaded]
             out["blocks"] = Dictionary(uniqueKeysWithValues: store.blocks.map { ($0.key.rawValue, ["model": $0.value.model?.name ?? "", "on": $0.value.on, "values": $0.value.values, "unknownId": $0.value.unknownId ?? "",

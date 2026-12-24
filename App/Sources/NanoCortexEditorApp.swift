@@ -22,7 +22,7 @@ struct NanoCortexEditorApp: App {
     init() {
         let store = PedalStore(), cloud = CloudController(), metro = Metronome()
         _store = State(initialValue: store); _cloud = State(initialValue: cloud); _metro = State(initialValue: metro)
-        let agent = AgentServer(bridge: AgentBridge(store: store, cloud: cloud))   // listens only while Settings → AI assistants is on
+        let agent = AgentServer(bridge: AgentBridge(store: store, cloud: cloud, library: store.libraryStore))   // listens only while Settings → AI assistants is on
         _agent = State(initialValue: agent)
         AppDelegate.store = store
         AppDelegate.agent = agent
@@ -86,7 +86,20 @@ struct NanoCortexEditorApp: App {
             MenuBarContent().environment(store).environment(metro)
         }
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button("Import Preset…") { PresetFilePanels.importPreset(store: store) }
+                    .keyboardShortcut("o", modifiers: .command)
+                    .disabled(store.presetFileRefusal != nil)
+                Button("Export Preset…") { PresetFilePanels.exportCurrentPreset(store: store) }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(store.presetFileRefusal != nil)
+                Divider()
+                Button("Back Up Pedal…") { _ = store.requestBackupPedal() }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .disabled(store.backup.running || store.restore.running)
+                Button("Restore from Backup…") { store.openRestoreBackupPicker() }
+                    .disabled(store.backup.running || store.restore.running)
+            }
             // The standard About panel, with a credits line and the links (they open the browser).
             CommandGroup(replacing: .appInfo) {
                 Button("About Nano Cortex Editor") { AboutPanel.show() }
@@ -107,7 +120,8 @@ struct NanoCortexEditorApp: App {
             }
             CommandMenu("View") {
                 Button("Editor") { store.tab = .editor }.keyboardShortcut("1")
-                Button("Cortex Cloud") { store.tab = .cloud }.keyboardShortcut("2")
+                Button("Library") { store.tab = .library }.keyboardShortcut("2")
+                Button("Cortex Cloud") { store.tab = .cloud }.keyboardShortcut("3")
                 Divider()
                 if devTools { Button("Activity Log") { if settings.devTools { store.showLog.toggle() } }.keyboardShortcut("l") }   // Developer tools only
                 Button("Keyboard Shortcuts") { store.shortcutsOpen = true }
@@ -118,6 +132,10 @@ struct NanoCortexEditorApp: App {
                 Divider()
                 Button("Discard Edits…") { store.discardRequested = true }.disabled(!store.connected || !store.dirty || store.reorder.knowledge.unknown)
                 Button("Save As…") { store.openSaveAs() }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(store.presetListRefusal != nil)
+                Button("Export Preset…") { PresetFilePanels.exportCurrentPreset(store: store) }.disabled(store.presetFileRefusal != nil)
+                Button("Import Preset…") { PresetFilePanels.importPreset(store: store) }.disabled(store.presetFileRefusal != nil)
+                Button("Back Up Pedal…") { _ = store.requestBackupPedal() }.disabled(store.backup.running || store.restore.running)
+                Button("Restore from Backup…") { store.openRestoreBackupPicker() }.disabled(store.backup.running || store.restore.running)
                 Button("Previous preset") { store.stepPreset(-1) }.keyboardShortcut(.upArrow).disabled(!store.connected)
                 Button("Next preset") { store.stepPreset(+1) }.keyboardShortcut(.downArrow).disabled(!store.connected)
                 Button("Delete Preset…") { store.openDelete(store.presetIndex) }.disabled(store.presetListRefusal != nil || store.presetIsEmpty(store.presetIndex))

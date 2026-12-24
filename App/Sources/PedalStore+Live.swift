@@ -56,6 +56,22 @@ extension PedalStore {
     func applyDirtyReport(_ d: Bool) {
         live.edits.pedalReported(at: Date())
         if reorder.awaitingMove { append("Ignoring transient preset-dirty notification during preset reorder."); return }
+        if restore.running {
+            // Never let any type-115(false) wipe a detected external dirty edit during restore!
+            if restore.flags.isExternalDirtyEdit {
+                dirty = true
+                return
+            }
+            if !restore.applyingPreset && d {
+                // Delta Fix 2: Standalone `type-115(true)` outside `applyPresetPlanOnMain` MUST advance
+                // `live.edits.sequence` AND latch `isExternalDirtyEdit` so held Save cancels immediately
+                // and Save can NEVER clear `dirty`!
+                live.edits.changedOnPedal()
+                restore.flags.markExternalDirtyEdit()
+                dirty = true
+                return
+            }
+        }
         dirty = d
     }
 
@@ -183,7 +199,7 @@ extension PedalStore {
             case "amp": if let k = AmpKnob(rawValue: parts[1]) { amp[k] = Int(v) }
             case "capture-volume": captureVolumeDb = v
             case "gate-reduction": gate = GateReduction(value: Float(v))
-            case "fx": if let s = Slot(rawValue: parts[1]), let i = Int(parts[2]), var b = blocks[s], i < b.values.count { b.values[i] = v; blocks[s] = b }
+            case "fx": if let s = Slot(rawValue: parts[1]), let i = Int(parts[2]), var b = blocks[s], i < b.values.count { b.set(v, at: i, preset: b.preset ?? presetIndex); blocks[s] = b }   // set here after the question: the float that was read is older
             default: break
             }
         }
@@ -217,7 +233,15 @@ extension PedalStore {
     /// control is held, when the report isn't shown yet: it is read again (`read`) once the control is let go. True when it is held.
     private func turned(_ key: String, differs: Bool, read: (() -> Void)? = nil) -> Bool { turned(differs: differs, held: { self.held(key) }, read: read) }
     private func turned(differs: Bool, held: @escaping () -> Bool, read: (() -> Void)? = nil) -> Bool {
-        if differs { live.edits.changedOnPedal() }
+        if differs {
+            live.edits.changedOnPedal()
+            // Hardware knob turns on the pedal are NEVER echoes of editor writes: immediately latch
+            // external dirty edit during restore so held switches, deletes, or saves cancel BEFORE delivery!
+            if restore.running {
+                restore.flags.markExternalDirtyEdit()
+                dirty = true
+            }
+        }
         guard held() else { return false }
         if differs { Task { while held() { try? await Task.sleep(for: .milliseconds(50)) }; if let read { read() } else { scheduleStateRefresh(keepModels: true) } } }
         return true
@@ -245,11 +269,12 @@ extension PedalStore {
         count("fxParam")
         live.recentFXParam = (raw, Date())
         let value = Self.paramValue(Double(raw) / 255, meta: p.meta)
-        // Half a step of the pedal's is the same value, rounded.
-        let differs = index >= b.values.count || b.values[index] != value && abs(Double(FXParams.normalized(b.values[index], meta: p.meta)) * 255 - Double(raw)) > 0.5
+        // Half a step of the pedal's counts as the same value, rounded: it is no edit. The float is taken over all the same.
+        let moved = b.float(at: index).map { abs(Double($0) * 255 - Double(raw)) > 0.5 } ?? true
+        let differs = index >= b.values.count || b.values[index] != value && moved
         if turned("fx:\(slot.rawValue):\(index)", differs: differs, read: { self.readAfterEnable(slot) }) { return true }   // the state doesn't have it
-        guard index >= b.values.count || b.values[index] != value else { return true }
-        b.set(value, at: index, preset: presetIndex)
+        guard index >= b.values.count || b.values[index] != value || b.float(at: index) != raw / 255 else { return true }
+        b.set(value, at: index, preset: presetIndex, float: raw / 255)
         blocks[slot] = b
         saveCurrentValues(slot)   // only this value is now known: a saved set stays marked as saved
         return true

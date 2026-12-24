@@ -31,6 +31,9 @@ public struct DemoState: Sendable {
     /// What a preset without a capture and a cab still names, both bypassed: seen on one that had been saved to and deleted.
     public struct Leftover: Sendable, Equatable { public var capture: String, hash: String, cab: String, cabFull: String }
     public var leftover: Leftover?
+    /// Whether the list entry of this empty preset names them too (fields 7–10, without the slots in 5 and 6), as right after
+    /// a delete on firmware 2.3.0.
+    public var leftoverInList = false
     /// List entries (field 18) to send as they are, by preset from 0: ones the editor can't read or doesn't know.
     public var presetEntries: [Int: [UInt8]] = [:]
     /// The footswitch the loaded preset was chosen with (state field 40; 4 = none).
@@ -43,6 +46,8 @@ public struct DemoState: Sendable {
     /// Monitoring (66 fields 15 / 16, written with 67 fields 12 / 13): global, not per preset.
     public var muteInput = false
     public var muteOutputs = false
+    /// Test hook: emit this exact raw varint in type-66 field 16 instead of `muteOutputs ? 1 : 0` (e.g., `2` to test strict === 1 checks).
+    public var muteOutputsRawOverride: UInt64? = nil
     /// Footswitch slots IA, IB, IIA, IIB (0-based preset indexes).
     public var footswitch = Footswitches(ia: 0, ib: 2, iia: 6, iib: 14)
     /// The current preset's tempo buffer (state field 56): a scope-0 write sets it, Save stores it in `presetTempos`.
@@ -87,7 +92,7 @@ public struct DemoState: Sendable {
     public func emptied() -> DemoState {
         var s = self
         s.amp = [.gain: 127, .level: 127, .bass: 127, .mid: 127, .treble: 127]; s.captureVolumeRaw = 127
-        s.captureSlot = 0; s.cabSlot = 0; s.leftover = nil; s.cabLevelDb = 0; s.cabHighPassHz = 20; s.cabLowPassHz = 20000
+        s.captureSlot = 0; s.cabSlot = 0; s.leftover = nil; s.leftoverInList = false; s.cabLevelDb = 0; s.cabHighPassHz = 20; s.cabLowPassHz = 20000
         s.gateOn = false; s.gateReduction = 0; s.gateFraction = 0.3   // as a real one loaded (TRACE-2026-10-09 §2.5)
         // Every slot names an effect, the ones that are off too; which ones an empty preset names is not known.
         s.fxModel = [.pre1: [0x1B], .pre2: [0x1B], .post1: Varint.encode(7027), .post2: Varint.encode(6010), .post3: Varint.encode(8011)]; s.fxOn = [:]; s.fxParams = [:]
@@ -114,6 +119,7 @@ public enum StateEncoder {
     static func presetEntry(_ name: String, _ s: DemoState) -> ProtoWriter {
         let author = name.isEmpty ? "" : "demo"
         var w = ProtoWriter().string(1, name).message(4, ProtoWriter().string(1, author).string(2, author))
+        if name.isEmpty, s.leftoverInList, let old = s.leftover { return w.string(7, old.capture).string(8, old.hash).string(9, old.cab).string(10, old.cabFull) }
         if name.isEmpty || (s.captureSlot == 0 && s.cabSlot == 0) { return w }
         let capture = s.captureSlot > 0, cab = s.cabSlot > 0, none = UInt64(bitPattern: -1)
         w = w.int(5, capture ? UInt64(s.captureSlot - 1) : none).int(6, cab && s.cabSlot <= s.irNames.count ? UInt64(s.cabSlot) : none)
@@ -161,7 +167,11 @@ public enum StateEncoder {
     public static func settings(_ s: DemoState) -> [UInt8] {
         var w = ProtoWriter().int(1, 1).int(3, 1).string(5, s.deviceName).int(6, UInt64(s.ledBrightness)).int(7, 1).int(8, 1).int(11, 0).int(13, 128).int(14, 1)   // 12 was there once, on firmware 2.2.1
         if s.muteInput { w = w.int(15, 1) }     // left out when off, like any protobuf zero
-        if s.muteOutputs { w = w.int(16, 1) }
+        if let raw = s.muteOutputsRawOverride {
+            if raw != 0 { w = w.int(16, raw) }
+        } else if s.muteOutputs {
+            w = w.int(16, 1)
+        }
         return w.float32(17, s.usbVolumeDb).build()
     }
     /// The demo capture kinds, shared by the library reply and the details reply.
@@ -241,7 +251,10 @@ public actor FakePedal: NanoTransport {
     public func letAssignmentsOutliveDelete() { assignmentsOutliveDelete = true }
     /// Whether a deleted preset still names the capture and the cab it had (bypassed), as one on a real pedal did.
     private var deletesLeaveNames = false
-    public func letDeletesLeaveNames() { deletesLeaveNames = true }
+    /// `inList`: its list entry names them too, as right after a delete on firmware 2.3.0 (hardware, 2026-12-23). A preset
+    /// deleted long before had the plain empty entry, so both exist.
+    public func letDeletesLeaveNames(inList: Bool = false) { deletesLeaveNames = true; leftoversInList = inList }
+    private var leftoversInList = false
     /// Everything stored per preset, as bytes (state dump, effect values, expression): equal before and after means no
     /// preset changed.
     public func storedPresets() -> [[UInt8]] {
@@ -281,6 +294,14 @@ public actor FakePedal: NanoTransport {
     /// (95) doesn't come back until the hook is off again, and everything behind it waits.
     /// `dropFXReads` leaves parameter reads (137) unanswered, like a reply lost or late (the session's drain).
     public struct Hooks: Sendable { public var quietDirty = false, dropStateReads = false, refuseSettings = false, refuseSaves = false, confirmsAnotherSave = false, dropFXReads = false, failEdits = false, stallCabReads = false, writeDelayMs: UInt64 = 0
+        /// Drops type-65 device settings requests (no type-66 reply).
+        public var dropDeviceSettings = false
+        /// Accepts type-67 Mute Output writes with ack 1 without actually changing `state.muteOutputs` (tests readback mismatch).
+        public var ignoreMuteOutputWrite = false
+        /// Drops type-29 preset-change replies for these 0-based preset indices.
+        public var failPresetLoads: Set<Int> = []
+        /// Refuses a change to these 0-based preset indices as the pedal does (`refusedPresetChange`), whatever field 9 says.
+        public var refusePresetLoads: Set<Int> = []
         /// The write of a state question fails: `.refused`, it never reaches the pedal; `.delivered`, it did all the same.
         public enum StateWrites: Sendable { case normal, refused, delivered }
         public var stateWrites = StateWrites.normal
@@ -290,6 +311,9 @@ public actor FakePedal: NanoTransport {
         public var ignoredAssignment = false
         public init() {} }
     public private(set) var hooks = Hooks()
+    /// 0-based preset indices loaded via type-29 preset-change writes (tests assert empty slots are never loaded).
+    public private(set) var loadedPresets: [Int] = []
+    public func clearLoadedPresets() { loadedPresets.removeAll() }
     /// Changes the answer with the lists on its way out; nil loses it.
     public func setListAnswer(_ change: (@Sendable ([UInt8]) -> [UInt8]?)?) { listAnswer = change }
     private var listAnswer: (@Sendable ([UInt8]) -> [UInt8]?)?
@@ -305,6 +329,8 @@ public actor FakePedal: NanoTransport {
     /// Parameter reads (137) of a block that was off: the real pedal crashed on one, so the editor must never send them.
     public private(set) var bypassedReads = 0
     public func setHooks(_ h: Hooks) { hooks = h }
+    /// The answers (30) of a real pedal on 2.3.0 to a preset change: `06 C0 08 01 1E 00 00 00` and `08 C0 08 01 20 01 1E 00 00 00`.
+    static let refusedPresetChange = ProtoWriter().int(1, 1).build(), acceptedPresetChange = ProtoWriter().int(1, 1).int(4, 1).build()
     /// Runs, and is waited for, before a write reaches the pedal (the tests hold one back here); what it throws fails the write.
     public func setWriteGate(_ gate: (@Sendable ([UInt8]) async throws -> Void)?) { writeGate = gate }
     private var writeGate: (@Sendable ([UInt8]) async throws -> Void)?
@@ -500,10 +526,13 @@ public actor FakePedal: NanoTransport {
     }
 
     public func write(_ bytes: [UInt8]) async throws {
-        if hooks.writeDelayMs > 0 { try? await Task.sleep(for: .milliseconds(hooks.writeDelayMs)) }
+        if hooks.writeDelayMs > 0 { try await Task.sleep(for: .milliseconds(hooks.writeDelayMs)) }
+        try Task.checkCancellation()
         if hooks.failEdits, let type = Frame.type(of: bytes), [26, 28, 31, 94, 99, 136].contains(type) { throw TransportError.notConnected }
         try await writeGate?(bytes)
-        while hooks.stallCabReads, Frame.type(of: bytes) == 95 { try? await Task.sleep(for: .milliseconds(20)) }
+        try Task.checkCancellation()
+        while hooks.stallCabReads, Frame.type(of: bytes) == 95 { try await Task.sleep(for: .milliseconds(20)) }
+        try Task.checkCancellation()
         let failsState = hooks.stateWrites != .normal && bytes == Writes.stateRequest
         if failsState, hooks.stateWrites == .refused { throw TransportError.notConnected }
         try await take(bytes)
@@ -607,6 +636,7 @@ public actor FakePedal: NanoTransport {
                 if deletesLeaveNames, old.captureSlot > 0, old.cabSlot > 0 {
                     let cab = old.cabName
                     stored[i].leftover = .init(capture: old.captureNames[old.captureSlot - 1], hash: StateEncoder.demoHash(old.captureSlot - 1), cab: cab, cabFull: cab + "/" + old.cabMic + "/\(old.cabPosition - 1)")
+                    stored[i].leftoverInList = leftoversInList
                 }
                 state.presetTempos[i] = nil
                 if !assignmentsOutliveDelete { state.expression[i] = nil; saved.expression[i] = nil }
@@ -625,11 +655,18 @@ public actor FakePedal: NanoTransport {
             reply(body: ProtoWriter().int(1, 1).build(), type: 31)
             reply(body: ProtoWriter().int(1, 1).int(4, 1).build(), type: 30)
         case 29:  // preset change (the footswitch slots stay as they are)
-            state.presetIndex = Int(f.int(4) ?? 0); state.dirty = false; state.currentFootswitch = Int(min(f.int(9) ?? 0, 4))
+            let target = Int(f.int(4) ?? 0)
+            // Firmware 2.3.0 refuses the slots IIA and IIB (2, 3) in field 9 and stays where it is (hardware, 2026-12-22).
+            if [2, 3].contains(f.int(9) ?? 0) || hooks.refusePresetLoads.contains(target) { reply(body: Self.refusedPresetChange, type: 30); break }
+            loadedPresets.append(target)
+            // Apply the preset switch BEFORE checking failPresetLoads so tests accurately model
+            // a delivered BLE switch whose type-30 reply was lost on the wire!
+            state.presetIndex = target; state.dirty = false; state.currentFootswitch = Int(min(f.int(9) ?? 0, 4))
             if stored.indices.contains(state.presetIndex) { let e = saved.expression; saved = stored[state.presetIndex]; saved.expression = e }
             restoreSavedSound()
             state.tempo = state.presetTempos[state.presetIndex] ?? Tempo.defaultBPM; state.liveTempo = state.tempo
-            reply(body: ProtoWriter().int(4, 1).build(), type: 30)
+            if hooks.failPresetLoads.contains(target) { break }
+            reply(body: Self.acceptedPresetChange, type: 30)
             dirty(false)
         case 111: // rename
             let idx = Int(f.int(3) ?? 0); if idx < state.presetNames.count, let n = f.string(4) { state.presetNames[idx] = n }
@@ -649,6 +686,7 @@ public actor FakePedal: NanoTransport {
         case 91:  // keep-alive → 92 {1:3 3:1 5:build 6:serial 7:name}
             reply(body: ProtoWriter().int(1, 3).int(3, 1).string(5, state.firmware + "+demo").string(6, state.serial).string(7, state.deviceName).build(), type: 92)
         case 65:  // settings → 66, the shape of the trace's first reply (unverified fields as read there)
+            if hooks.dropDeviceSettings { break }
             reply(body: StateEncoder.settings(state), type: 66)
         case 67 where hooks.refuseSettings:   // settings write refused → 68 {1:1 3:0}, nothing changes
             reply(body: ProtoWriter().int(1, 1).int(3, 0).build(), type: 68)
@@ -656,7 +694,7 @@ public actor FakePedal: NanoTransport {
             if let b = f.int(4) { state.ledBrightness = Int(min(b, 255)) }
             if let v = f.first(14)?.float32 { state.usbVolumeDb = v }
             if let v = f.int(Monitor.input.writeField) { state.muteInput = v != 0 }
-            if let v = f.int(Monitor.outputs.writeField) { state.muteOutputs = v != 0 }
+            if let v = f.int(Monitor.outputs.writeField), !hooks.ignoreMuteOutputWrite { state.muteOutputs = v != 0 }
             reply(body: ProtoWriter().int(1, 1).int(3, 1).build(), type: 68)
         case 17:  // capture details → 18
             let slot = Int(f.int(3) ?? 0) + 1

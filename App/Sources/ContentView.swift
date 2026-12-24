@@ -26,6 +26,14 @@ struct ContentView: View {
                     FirmwareBanner(text: n) { store.firmwareNotice = nil }
                     Rectangle().fill(Theme.line).frame(height: 1)
                 }
+                if let marker = store.backup.interruptedMarker {
+                    BackupRecoveryBanner(marker: marker)
+                }
+            }
+            if let journal = store.restore.activeJournal {
+                RestoreRecoveryBanner(journal: journal)
+            } else if let invalidWarn = store.restore.journalInvalidWarning {
+                RestoreJournalInvalidBanner(message: invalidWarn)
             }
             HStack(spacing: 0) {
                 if store.tab == .editor {
@@ -35,6 +43,8 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     if store.tab == .cloud {
                         CloudTab()
+                    } else if store.tab == .library {
+                        LibraryView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if store.state != nil {
                         ChainView().frame(maxWidth: .infinity)
                         Rectangle().fill(Theme.line).frame(height: 1)
@@ -71,6 +81,9 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { store.deleteTarget != nil }, set: { if !$0 { store.deleteTarget = nil } })) { if let i = store.deleteTarget { DeleteSheet(index: i) } }
         .sheet(item: $store.offerSlot) { OfferSlotSheet(offer: $0) }
         .sheet(isPresented: $store.shortcutsOpen) { ShortcutsSheet() }
+        .sheet(item: $store.presetImportReport) { PresetImportReportSheet(report: $0) }
+        .modifier(BackupSheets())
+        .modifier(RestoreSheets())
         .modifier(AuditionSheets())   // Cloud IR send, IR delete (IRLibraryView.swift)
         .confirmationDialog("Sign out of Cortex Cloud?", isPresented: $store.confirmSignOut) {
             Button("Sign out", role: .destructive) { Task { await cloud.signOut() } }
@@ -80,7 +93,7 @@ struct ContentView: View {
         .background(Shortcuts(showLog: $store.showLog))
         .background(QuestionMarkKey { if !store.tunerOn && !metro.open { store.shortcutsOpen = true } }.frame(width: 0, height: 0))
         .background(TrafficLightCentering().frame(width: 0, height: 0))
-        .onAppear { store.editorWindowOpen = true }
+        .onAppear { store.editorWindowOpen = true; store.refreshBackupRecoveryBanner(); store.refreshRestoreRecoveryBanner() }
         .onDisappear { store.editorWindowOpen = false }
     }
 
@@ -290,20 +303,24 @@ struct HeaderBar: View {
                 Button("Tuner") { store.tuner(on: !store.tunerOn) }.buttonStyle(ThemedButton(kind: store.tunerOn ? .primary : .ghost))
                 MuteButton()
                 Button(metro.running ? "♩ \(metro.bpm)" : "Metronome") { metro.open.toggle() }.buttonStyle(ThemedButton(kind: metro.running ? .primary : .ghost)).help("Metronome (⌘M)")
-                Button("Rename") { store.openRename() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown)
-                Button("Save as…") { store.openSaveAs() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown).help("Save the current sound into another preset slot (⇧⌘S)")
-                if level == 0 { Button("Refresh") { store.refresh() }.buttonStyle(ThemedButton(kind: .ghost)).help("Re-read everything from the pedal (⇧⌘R)") }
+                Button("Rename") { store.openRename() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown || store.backup.running || store.restore.running)
+                Button("Save as…") { store.openSaveAs() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(unknown || store.backup.running || store.restore.running).help("Save the current sound into another preset slot (⇧⌘S)")
+                if level == 0 {
+                    Button("Export") { PresetFilePanels.exportCurrentPreset(store: store) }.buttonStyle(ThemedButton(kind: .ghost)).disabled(store.presetFileRefusal != nil).help("Export the current preset to a JSON file (⇧⌘E)").accessibilityIdentifier("exportPresetButton")
+                    Button("Import") { PresetFilePanels.importPreset(store: store) }.buttonStyle(ThemedButton(kind: .ghost)).disabled(store.presetFileRefusal != nil).help("Import a preset JSON file as unsaved live edits (⌘O)").accessibilityIdentifier("importPresetButton")
+                    Button("Refresh") { store.refresh() }.buttonStyle(ThemedButton(kind: .ghost)).disabled(store.backup.running || store.restore.running).help("Re-read everything from the pedal (⇧⌘R)")
+                }
             }
             Button(connectLabel) { Task { if store.link == .off { await store.connect() } else { await store.disconnect() } } }
                 .buttonStyle(ThemedButton())
             if store.state != nil {
                 // Discard sits next to Save, outlined rather than filled so it never competes with it; only shown
                 // while there is something to discard.
-                if dirty { Button("Discard") { store.discardRequested = true }.buttonStyle(ThemedButton()).help("Throw away the unsaved edits and reload the preset as saved on the pedal").accessibilityIdentifier("discard") }
+                if dirty { Button("Discard") { store.discardRequested = true }.buttonStyle(ThemedButton()).disabled(store.backup.running || store.restore.running).help("Throw away the unsaved edits and reload the preset as saved on the pedal").accessibilityIdentifier("discard") }
                 // As in Electron: Save turns purple only when there is something to save.
                 Button { saving = true; Task { _ = await store.save(); saving = false } } label: {
                     HStack(spacing: 7) { Text(saving ? "Saving…" : "Save").fixedSize(); if !compact { Kbd("⌘S") } }
-                }.buttonStyle(ThemedButton(kind: dirty ? .primary : .normal)).disabled(saving || unknown).help("Commit the live edits to the preset")
+                }.buttonStyle(ThemedButton(kind: dirty ? .primary : .normal)).disabled(saving || unknown || store.backup.running || store.restore.running).help("Commit the live edits to the preset")
             }
         }
     }
@@ -329,13 +346,14 @@ struct Kbd: View {
     var body: some View { Text(text).font(Theme.font(11)).opacity(0.65) }
 }
 
-/// The Editor / Cortex Cloud pill group (toolbar.html `.tabs`): #181818, 3-point padding, radius 9.
+/// The Editor / Library / Cortex Cloud pill group (toolbar.html `.tabs`): #181818, 3-point padding, radius 9.
 struct TabSwitch: View {
     @Environment(PedalStore.self) private var store
     var body: some View {
         HStack(spacing: 2) {
-            Button("Editor") { store.tab = .editor }.buttonStyle(BarButton(selected: store.tab == .editor))
-            Button("Cortex Cloud") { store.tab = .cloud }.buttonStyle(BarButton(selected: store.tab == .cloud))
+            Button("Editor") { store.tab = .editor }.buttonStyle(BarButton(selected: store.tab == .editor)).accessibilityIdentifier("tab-editor")
+            Button("Library") { store.tab = .library }.buttonStyle(BarButton(selected: store.tab == .library)).accessibilityIdentifier("tab-library")
+            Button("Cortex Cloud") { store.tab = .cloud }.buttonStyle(BarButton(selected: store.tab == .cloud)).accessibilityIdentifier("tab-cloud")
         }
         .padding(3).background(Theme.panel, in: RoundedRectangle(cornerRadius: 9))
     }
@@ -398,6 +416,10 @@ struct Sidebar: View {
                                 .contextMenu {
                                     Button(i == store.presetIndex ? "Current preset" : "Load") { store.selectPreset(i) }.disabled(i == store.presetIndex)
                                     Button("Rename…") { store.requestRename(i) }.disabled(i != store.presetIndex && store.dirty)
+                                    if i == store.presetIndex {
+                                        Button("Export Preset…") { PresetFilePanels.exportCurrentPreset(store: store) }.disabled(store.presetFileRefusal != nil)
+                                        Button("Import Preset…") { PresetFilePanels.importPreset(store: store) }.disabled(store.presetFileRefusal != nil)
+                                    }
                                     Divider()
                                     Button(store.presetLooksEmpty(i) ? "Save current sound here…" : "Save current sound over this preset…") { store.openSaveAs(into: i) }.disabled(i == store.presetIndex)
                                     Divider()
@@ -819,13 +841,16 @@ struct ShortcutsSheet: View {
     static let allRows: [(String, String)] = [
         ("⌘S", "Save to the current preset"),
         ("⇧⌘S", "Save as a new preset, in another slot"),
+        ("⇧⌘E", "Export the current preset to a JSON file"),
+        ("⌘O", "Import a preset JSON file as unsaved live edits"),
+        ("⇧⌘B", "Back up all 64 presets (muted)"),
         ("⌘,", "Settings: accent colour, metronome sounds, connection"),
         ("⌘↑  /  ⌘↓", "Previous / next preset"),
         ("Pedal menu", "Rename, Discard Edits…, Delete Preset…, Demo mode"),
         ("Right-click", "A preset: load, rename, save here, delete. A node: bypass, change effect, clear. A slot: load, put a library item here"),
         ("⇧⌘R", "Re-read everything from the pedal"),
         ("⌘K", "Connect or disconnect"),
-        ("⌘1  /  ⌘2", "Editor / Cortex Cloud"),
+        ("⌘1 / ⌘2 / ⌘3", "Editor / Library / Cortex Cloud"),
         ("⌘L", "Show Bluetooth activity"),
         ("Record", "In the status bar: record every packet, then save it as JSON"),
         ("⌘T", "Tuner (Esc closes it)"),

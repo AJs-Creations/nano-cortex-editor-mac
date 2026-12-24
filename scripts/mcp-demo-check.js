@@ -113,7 +113,7 @@ const ui = () => remote('/ui');
   check('initialize: nano-cortex, the app version', r.result && r.result.serverInfo.name === 'nano-cortex' && /^\d+\.\d+\.\d+$/.test(r.result.serverInfo.version), r.result && r.result.serverInfo);
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
   r = await rpc('tools/list', {});
-  check('tools/list: 30 tools', r.result && r.result.tools.length === 30, r.result && r.result.tools.length);
+  check('tools/list: 37 tools', r.result && r.result.tools.length === 37, r.result && r.result.tools.length);
   r = await rpc('tools/call', { name: 'no_such_tool', arguments: {} });
   check('unknown tool: JSON-RPC -32602 (helper)', r.error && r.error.code === -32602, r);
 

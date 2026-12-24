@@ -87,7 +87,7 @@ in the header ends it.
 
 <img src="images/header.png" alt="The tab bar with Editor and Cortex Cloud, and the editor header with the preset name, Tuner, Mute, Metronome, Rename, Save as, Refresh, Exit demo and Save" width="1000">
 
-The top row switches between **Editor** (⌘1) and **Cortex Cloud** (⌘2). Drag the window by its empty parts.
+The top row switches between **Editor** (⌘1), **Library** (⌘2, see [Library](#library)) and **Cortex Cloud** (⌘3). Drag the window by its empty parts.
 
 ### Header
 
@@ -161,7 +161,7 @@ switches to it. The preset you started from keeps what it had. Pick a slot (empt
 stored preset immediately; no Save needed.
 
 **Delete** (**Pedal → Delete Preset…** or the row's menu): the slot becomes empty. There is no undo; if you might want
-it back, use Save as… to copy it to a free slot first. An empty preset may still show the names of the capture and cab it once
+it back, export it or use Save as… to copy it to a free slot first. An empty preset may still show the names of the capture and cab it once
 had, switched off: that is what the pedal loads.
 
 **Discard** (header button or **Pedal → Discard Edits…**) throws your unsaved edits away and reloads the preset as it
@@ -185,6 +185,57 @@ footswitch assignments after moving presets. Reordering is off while a slot usag
 **Changes on the pedal itself** show up as you make them: turning a knob, switching an effect with a footswitch (or the
 expression pedal's switch, or a MIDI CC over USB), or moving the expression pedal updates the knobs and lights in the
 editor. Effect amounts the expression pedal controls are read back from the pedal while it moves.
+
+### Export and import a preset
+
+**File → Export Preset…** (⇧⌘E) saves the current preset, as it sounds now, as a `.nano-preset.json` file. The file names
+the capture and the cab or IR; it never holds a capture file, an IR WAV or your pedal's serial number. The pedal can't
+report the values of an effect that is switched off, so an effect whose values aren't known is marked as unread.
+
+**File → Import Preset…** (⌘O) checks the file first and sends nothing if something is wrong with it. Then it applies the
+preset to the one that is loaded, as **unsaved live edits**: listen, then **Save**, **Save as…** or **Discard**. If a capture
+or cab isn't on your pedal, the editor says so and doesn't pick another. At the end it reads the pedal back and lists any
+difference.
+
+### Library
+
+The **Library** tab (⌘2) keeps as many presets as you like on your computer, and works without a pedal. The files are in
+`Documents/Nano Cortex Library`, which the Electron edition uses too (**Reveal in Finder** opens it).
+
+- **Add presets** with **Import JSON…**, by dragging files or a folder onto the tab, or by extracting them from a backup.
+  Capture files are refused. An IR WAV that comes with a preset file is kept beside it.
+- **Organise** with folders, tags, favorites and notes; search, filter and sort. Notes, tags and folders stay on this
+  computer and are not part of an exported file.
+- **Preview** shows a preset's whole signal chain and settings. "Unread" means that the pedal didn't report a value.
+- **Send to Pedal** shows what will happen (a louder preset, a missing capture or cab), then applies the preset to the loaded
+  one as unsaved live edits. Nothing is stored on the pedal until you click **Save**.
+- **Export JSON…** makes a file to share. **Delete** moves a preset to the library's `.trash` folder.
+
+### Back up the pedal
+
+**File → Back Up Pedal…** (⇧⌘B) reads all 64 presets and the footswitch and slot assignments into the Library, under
+**Pedal Backups**. Save or discard your edits first. The editor turns **Mute Guitar Output** on (Outputs 1L/2R; USB playback
+still sounds), steps through the presets that are in use, returns to the one you were on and sets the mute back. Don't
+use the pedal meanwhile.
+
+If a backup is interrupted, the output may still be muted: a banner says so and offers to set it back. Captures and IRs are
+named in a backup, not copied, so keep your own IR files. Loading a preset can make the pedal link its cab to a slot again;
+the sound stays the same.
+
+### Restore a backup
+
+**File → Restore from Backup…**, or **Restore…** on a backup in the Library. Restoring **overwrites presets on the pedal**, so
+make a fresh backup first (**Back Up Current Pedal First** does it).
+
+1. Pick a backup, then **Full Restore (64)** or **Selected Presets Only**.
+2. Review what would change. Nothing has been written yet. For a capture or cab that isn't on the pedal, choose to keep the
+   current one, skip those presets or turn the block off.
+3. Check the options. Capture and cab slot assignments (a shared slot affects every preset that uses it) and expression
+   pedal assignments are off unless you turn them on. **Clear pedal slots marked empty in backup** deletes the presets in them.
+4. Tick the confirmation and start. The guitar output is muted while presets are written, saved and read back to compare.
+
+A report at the end lists every preset and can be exported. If a restore stops halfway, a banner offers **Resume Remaining**
+or **Restore Mute & Stop**.
 
 ## 5. Editing blocks
 
@@ -498,13 +549,16 @@ Press **?** (when no text field has focus) or **View → Keyboard Shortcuts** fo
 |---|---|
 | ⌘S | Save to the current preset |
 | ⇧⌘S | Save as a new preset, in another slot |
+| ⇧⌘E | Export the current preset to a JSON file |
+| ⌘O | Import a preset JSON file as unsaved live edits |
+| ⇧⌘B | Back up all 64 presets (muted) |
 | ⌘, | Settings: accent colour, metronome sounds, connection |
 | ⌘↑ / ⌘↓ | Previous / next preset |
 | Pedal menu | Rename, Discard Edits…, Delete Preset…, Demo mode |
 | Right-click | A preset: load, rename, save here, delete. A node: bypass, change effect, clear. A slot: load, put a library item here |
 | ⇧⌘R | Re-read everything from the pedal |
 | ⌘K | Connect or disconnect |
-| ⌘1 / ⌘2 | Editor / Cortex Cloud |
+| ⌘1 / ⌘2 / ⌘3 | Editor / Library / Cortex Cloud |
 | ⌘L | Show Bluetooth activity (Developer tools) |
 | Record | In the status bar: record every packet, then save it as JSON (Developer tools) |
 | ⌘T | Tuner (Esc closes it) |
@@ -577,8 +631,8 @@ lists what the app sent and received; check it for anything you don't want to sh
 by Neural DSP.
 
 **Can it damage my pedal or lose my presets?** It sends the same messages as the official app, and nothing is stored
-until you Save, rename or delete. Delete and Save as overwrite slots, as on the pedal. As with any editor, back up
-presets you care about in the official app before experimenting.
+until you Save, rename or delete. Delete and Save as overwrite slots, as on the pedal. [Back up the
+pedal](#back-up-the-pedal) before experimenting.
 
 **Does it work over USB?** No. Over USB the pedal only accepts MIDI program and control changes and sends nothing
 back, so editing needs Bluetooth.
@@ -616,14 +670,17 @@ starting quiet, and you listen and keep adjusting by talking (it asks before mak
 asks to **Save** that preset and **Rename** it, and you confirm each in the editor.
 Examples name artists only to describe a style: no artist and no one at Neural DSP is involved.
 
-**What it can and can't do**
+**What it can and can't do** (37 tools)
 
 - **Read**: presets, the current preset's whole chain, capture and cab/IR slots, the pedal's library, every effect and
-  its ranges, footswitches, tempo.
+  its ranges, footswitches, tempo, and the presets in your [Library](#library) (also without a pedal).
 - **Live edits, freely**: amp knobs and capture volume, which capture and cab slot the preset plays, effects and their
   parameters, gate, cab level and filters, tempo, auditioning a cab, and Discard. These are the same as your own
   edits: nothing is stored until you save.
-- **Only after your click in the editor**: Save, Save as, Rename, loading a capture or cab into a slot (that changes
+- **Preset files**: it can export the current preset, check a preset file, and add a preset to your Library as a new entry;
+  it never overwrites one there and never stores capture or IR files. Importing a preset asks you in the editor first, and
+  then makes unsaved live edits only.
+- **Only after your click in the editor**: importing a preset, Save, Save as, Rename, loading a capture or cab into a slot (that changes
   the slot for every preset using it), the cab's mic and position, footswitch assignments, and sending a Cortex Cloud
   capture to the pedal. The editor comes to the front and shows its own dialog, starting with "Asked by Claude Code."
   (or whichever assistant asked). Cancel means nothing is stored.
@@ -638,7 +695,7 @@ Examples name artists only to describe a style: no artist and no one at Neural D
 - **Cortex Cloud**: it can search Neural Captures with your signed-in **Cortex Cloud** tab, open a capture's page,
   start a **Live Preview** (nothing is stored) and offer to send a capture (with the usual confirmation). If you aren't
   signed in, it tells you to sign in in the Cloud tab.
-- It can't run programs, read or write your files, or send anything to the pedal outside these actions.
+- It can't run programs, read or write files outside the Library folder, or send anything to the pedal outside these actions.
 
 **Which assistants work**
 
@@ -668,7 +725,8 @@ With the switch on, Settings → Advanced shows two buttons for the desktop apps
 - **Add to Claude Desktop…**: shows the entry it will add to Claude Desktop's settings file and asks first; your other
   entries stay as they are, and the old file is kept as a backup. Restart Claude Desktop afterwards. Each release on
   GitHub also has a `nano-cortex-<version>.mcpb` file: open it to install the same thing through Claude Desktop's own
-  installer (it works with either edition of the editor).
+  installer (it works with either edition of the editor). **Coming from 1.3.x, replace the old bundle with
+  `nano-cortex-1.4.0.mcpb`:** older bundles can't connect to this version.
 - **Add to ChatGPT…**: the ChatGPT desktop app reads its MCP servers from Codex's settings file,
   `~/.codex/config.toml`. The editor shows the `[mcp_servers.nano-cortex]` table it will add at the end of that file
   and asks first; the rest of the file stays as it is, the old file is kept as a backup, and if the file already has a
@@ -714,7 +772,8 @@ assistant's provider like anything else you type there. No password or key is wr
 - *"The editor is not connected to a Nano Cortex."*: connect the pedal in the editor first.
 - *"Another Nano Cortex Editor is already serving AI assistants."* (in Settings): the other edition of the editor is
   open with AI assistants on. Quit it, or turn its switch off; this one takes over within a few seconds.
-- *"This assistant's setup is from another version of Nano Cortex Editor."*: remove the old `nano-cortex` entry from
+- *"This assistant's setup is from another version of Nano Cortex Editor."*: restart the assistant app. If you installed the
+  `.mcpb` bundle, replace it with the one from this version's release page. Otherwise remove the old `nano-cortex` entry from
   the assistant's settings and add it again (the buttons in Settings → Advanced, or the lines above).
 - The assistant doesn't list the Nano Cortex tools: restart the assistant app after adding the entry.
 - *"The assistant's request expired before you answered, so nothing was done."*: a dialog waited more than 9 minutes;
