@@ -77,7 +77,8 @@ public struct PresetExportSnapshot: Sendable {
     public var library: Library?
     public var captureCloudId: String?
     public var captureAuthor: String?
-    public var appVersion: String
+    /// The editor's own version for `origin.appVersion`; nil is written as null, never as a made-up number.
+    public var appVersion: String?
     public var exportedAt: Date
     public var includeRaw: Bool
     public var metaAuthor: String?
@@ -96,7 +97,7 @@ public struct PresetExportSnapshot: Sendable {
         library: Library? = nil,
         captureCloudId: String? = nil,
         captureAuthor: String? = nil,
-        appVersion: String = "1.3.1",
+        appVersion: String? = nil,
         exportedAt: Date = Date(),
         includeRaw: Bool = true,
         metaAuthor: String? = nil,
@@ -227,7 +228,7 @@ public enum PresetExporter {
 
         let origin = OrderedJSON.object([
             ("app", .string("Nano Cortex Editor")),
-            ("appVersion", .string(snap.appVersion)),
+            ("appVersion", snap.appVersion.map(OrderedJSON.string) ?? .null),
             ("firmware", snap.state.firmware.map(OrderedJSON.string) ?? .null),
             ("exportedAt", .string(iso.string(from: snap.exportedAt))),
         ])

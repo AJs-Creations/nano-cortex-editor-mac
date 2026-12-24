@@ -458,6 +458,12 @@ final class PresetFormatTests: XCTestCase {
 
         let jsonText = try PresetExporter.exportJSON(snap)
         XCTAssertFalse(jsonText.contains("NP00"), "Must never export serial number")
+        XCTAssertEqual(try JSONValue.parse(Data(jsonText.utf8))["origin"]?["appVersion"]?.stringValue, "1.3.1")
+        var unnamed = snap
+        unnamed.appVersion = nil
+        let unnamedText = try PresetExporter.exportJSON(unnamed)
+        XCTAssertEqual(try JSONValue.parse(Data(unnamedText.utf8))["origin"]?["appVersion"], .null, "No version is null, never a made-up number")
+        XCTAssertTrue(NanoPresetChecker.shared.check(unnamedText).ok)
         XCTAssertFalse(jsonText.contains("Demo pedal"), "Must never export pedal name")
         XCTAssertTrue(jsonText.contains("\"captureVolume\""), "Expression .level must serialize as captureVolume")
 
