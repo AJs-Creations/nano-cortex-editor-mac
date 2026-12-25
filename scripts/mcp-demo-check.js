@@ -6,19 +6,93 @@
 // Debug build over the private socket; the editor's dev remote (Debug only) checks what happened on the demo pedal and
 // answers the confirmation dialogs (/agent?dialog=confirm|cancel). Demo mode only: it never touches a real pedal.
 //
-//   open -n -g -j --env NANO_DEV_PORT=4850 --env NANO_MCP_DIR=/tmp/ncmcp-check "build/Build/Products/Debug/Nano Cortex Editor.app" \
+//   LIB_DIR="$(mktemp -d /tmp/nclib-check.XXXXXX)"
+//   open -n -g -j --env NANO_DEV_PORT=4850 --env NANO_MCP_DIR=/tmp/ncmcp-check --env NANO_LIBRARY_DIR="$LIB_DIR" \
+//        "build/Build/Products/Debug/Nano Cortex Editor.app" \
 //        --args -demo -connect.atLaunch NO -ApplePersistenceIgnoreState YES -ai.enabled NO -ai.noActivate YES
 //   curl -s http://127.0.0.1:4850/demo
 // It starts with AI assistants off (the one switch, PROTOCOL.md §4) and turns them on through the dev remote
 // (/agent?enabled=1, this run only, nothing written).
 //   NANO_MCP_DIR=/tmp/ncmcp-check node scripts/mcp-demo-check.js [--port 4850] [--helper <path>]
+// Remove "$LIB_DIR" (and /tmp/ncmcp-check) once the demo instance quits so repeated runs don't pile up entries.
 //
-// Without NANO_MCP_DIR both sides use the real /tmp/nano-cortex-<uid> folder. Calls every tool at least once, every
-// refusal kind, and each confirmation tool once cancelled and once confirmed. Exit code 0 when every check passes.
+// Without NANO_MCP_DIR both sides use the real /tmp/nano-cortex-<uid> folder. Always launch the Debug app with
+// NANO_LIBRARY_DIR pointing at a temp directory so ~/Documents/Nano Cortex Library/ is never touched. Calls every tool
+// listed in mcp/tools.json at least once, every refusal kind, and each confirmation tool once cancelled and once
+// confirmed. Fails loudly if any tool in mcp/tools.json is not covered. Exit code 0 when every check passes.
 
 const { spawn } = require('child_process');
+const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
+
+/**
+ * Resolves a path canonically via fs.realpathSync, walking up to the nearest existing ancestor
+ * when the leaf does not exist yet and following dangling symlinks so symlinks targeting the
+ * real library folder cannot slip past the guard.
+ */
+function resolveCanonicalPath(rawPath, maxHops = 40) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  let current = path.resolve(rawPath);
+  const suffix = [];
+  let hops = 0;
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+    } catch (err) {
+      if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')) throw err;
+      let lst = null;
+      try { lst = fs.lstatSync(current); } catch {}
+      if (lst && lst.isSymbolicLink()) {
+        if (++hops > maxHops) throw new Error(`Too many symlink hops resolving ${rawPath}`);
+        current = path.resolve(path.dirname(current), fs.readlinkSync(current));
+        continue;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return suffix.length ? path.join(current, ...suffix.reverse()) : current;
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Verifies libraryRoot resolves cleanly outside ~/Documents/Nano Cortex Library (case-insensitive,
+ * resolving symlinks and non-existent leaf paths) and is neither an ancestor of the real library
+ * nor a bare temp root directory.
+ */
+function isIsolatedLibraryPath(libraryRoot, homeDir = os.homedir(), tmpDirs = [os.tmpdir(), '/tmp']) {
+  const realLibrary = resolveCanonicalPath(path.join(homeDir, 'Documents', 'Nano Cortex Library'));
+  if (!libraryRoot || typeof libraryRoot !== 'string') {
+    return { isolated: false, resolvedRoot: '', realLibrary, underTemp: false, reason: 'missing libraryRoot' };
+  }
+  const resolvedRoot = resolveCanonicalPath(libraryRoot);
+  const norm = (p) => p.replace(/\/+$/, '').toLowerCase();
+  const normRoot = norm(resolvedRoot);
+  const normReal = norm(realLibrary);
+  const canonicalTmpRoots = Array.from(new Set(tmpDirs.filter(Boolean).map((d) => norm(resolveCanonicalPath(d)))));
+  const underTemp = canonicalTmpRoots.some((t) => normRoot.startsWith(t + '/'));
+
+  if (!normRoot) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'empty libraryRoot' };
+  }
+  if (normRoot === normReal || normRoot.startsWith(normReal + '/')) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'points at or inside the real library' };
+  }
+  if (normReal.startsWith(normRoot + '/')) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'is an ancestor of the real library' };
+  }
+  if (canonicalTmpRoots.includes(normRoot)) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'must be a dedicated subdirectory, not the temp root itself' };
+  }
+  return { isolated: true, resolvedRoot, realLibrary, underTemp, reason: null };
+}
+
+module.exports = { resolveCanonicalPath, isIsolatedLibraryPath };
+
+if (require.main !== module) return;
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => { const i = argv.indexOf('--' + name); return i >= 0 ? argv[i + 1] : dflt; };
@@ -73,13 +147,18 @@ function rpc(method, params, ms = 120000) {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   });
 }
+const calledTools = new Set(), succeededTools = new Set(), cancelledTools = new Set(), confirmedTools = new Set();
+let expectedCancelledError = '';
 /** tools/call → { ok, result | error } */
 async function call(name, args = {}, ms) {
+  calledTools.add(name);
   const r = await rpc('tools/call', { name, arguments: args }, ms);
   if (r.error) return { ok: false, rpcError: r.error };
   if (!r.result) return { ok: false, error: 'no answer', raw: r };
   const text = r.result.content && r.result.content[0] && r.result.content[0].text;
-  return r.result.isError ? { ok: false, error: text } : { ok: true, result: r.result.structuredContent, text };
+  if (r.result.isError) return { ok: false, error: text };
+  succeededTools.add(name);
+  return { ok: true, result: r.result.structuredContent, text };
 }
 async function waitDialog(ms = 8000) {
   const end = Date.now() + ms;
@@ -95,7 +174,10 @@ async function confirmFlow(name, args, answer) {
   const pending = call(name, args, 600000);
   const dialog = await waitDialog();
   const a = await remote('/agent?dialog=' + answer);
-  return { dialog, answered: a, r: await pending };
+  const res = await pending;
+  if (answer === 'cancel' && !res.ok && res.error === expectedCancelledError) cancelledTools.add(name);
+  if (answer === 'confirm' && res.ok) confirmedTools.add(name);
+  return { dialog, answered: a, r: res };
 }
 const state = () => remote('/state');
 const ui = () => remote('/ui');
@@ -107,13 +189,20 @@ const ui = () => remote('/ui');
   const contract = require('../mcp/tools.json');
   const errors = contract.errors;
   const messages = contract.messages;
+  expectedCancelledError = errors.cancelled;
+  const expectedTools = contract.tools.map((t) => t.name);
+  const expectedConfirmTools = contract.tools.filter((t) => t.kind === 'confirm').map((t) => t.name);
   const fill = (text, vals) => text.replace(/\{(\w+)\}/g, (_, k) => String(vals[k]));
 
   let r = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: 'demo-check' } });
   check('initialize: nano-cortex, the app version', r.result && r.result.serverInfo.name === 'nano-cortex' && /^\d+\.\d+\.\d+$/.test(r.result.serverInfo.version), r.result && r.result.serverInfo);
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
   r = await rpc('tools/list', {});
-  check('tools/list: 37 tools', r.result && r.result.tools.length === 37, r.result && r.result.tools.length);
+  const listedNames = ((r.result && r.result.tools) || []).map((t) => t.name).sort();
+  const contractNames = [...expectedTools].sort();
+  check(`tools/list: matches mcp/tools.json (${contractNames.length} tools)`,
+    listedNames.length === contractNames.length && listedNames.every((n, i) => n === contractNames[i]),
+    { listed: listedNames.length, expected: contractNames.length });
   r = await rpc('tools/call', { name: 'no_such_tool', arguments: {} });
   check('unknown tool: JSON-RPC -32602 (helper)', r.error && r.error.code === -32602, r);
 
@@ -130,6 +219,14 @@ const ui = () => remote('/ui');
 
   const ag = await remote('/agent?status=1');
   check('editor is listening (status waiting, socket and token exist)', ag.status === 'waiting' && ag.socketExists && ag.tokenExists, ag);
+  const libCheck = isIsolatedLibraryPath(ag.libraryRoot);
+  check('isolated temp library folder (not ~/Documents/Nano Cortex Library)', libCheck.isolated, { libraryRoot: ag.libraryRoot, ...libCheck });
+  if (!libCheck.isolated) {
+    console.error('Refusing to run v2 library tool checks (' + libCheck.reason + '). Launch the Debug app with --env NANO_LIBRARY_DIR="$(mktemp -d /tmp/nclib-check.XXXXXX)".');
+    child.kill();
+    process.exit(1);
+  }
+  console.log('  note temp library: ' + libCheck.resolvedRoot + ' (remove or pass a fresh mktemp -d dir between runs to avoid piling up entries)');
 
   // ---- reads
   let s = await call('get_status');
@@ -509,6 +606,7 @@ const ui = () => remote('/ui');
   check('…then the editor\'s own unsaved-edits prompt opens', pend === 'IIB 4', pend);
   await remote('/switch?choice=save');
   f = { r: await assign };
+  if (f.r.ok) confirmedTools.add('assign_footswitch');
   st = await state();
   check('assign_footswitch confirmed', f.r.ok && f.r.result.assigned && st.footswitch.iib === 4, { r: f.r, fs: st.footswitch });
 
@@ -522,6 +620,86 @@ const ui = () => remote('/ui');
   // assistant can go straight on.
   r = await call('set_amp', { gain: 4 });
   check('cloud_send: the next call is not busy (no slot offer left open)', r.ok, r);
+
+  // ---- v2 preset export/inspect/import and local library tools (isolated temp NANO_LIBRARY_DIR)
+  const exp = await call('export_current_preset', {
+    include_raw: true,
+    include_expression: true,
+    meta: { author: 'Demo Check', description: 'Exported by mcp-demo-check' },
+  });
+  check('export_current_preset: valid 1.0 nano-preset JSON',
+    exp.ok && exp.result.preset && exp.result.preset.format === 'nano-preset' && exp.result.preset.formatVersion === '1.0'
+      && exp.result.preset.preset && typeof exp.result.preset.preset.name === 'string'
+      && Array.isArray(exp.result.warnings) && Array.isArray(exp.result.unread_slots),
+    exp.ok ? { format: exp.result.preset && exp.result.preset.format, version: exp.result.preset && exp.result.preset.formatVersion, unread: exp.result.unread_slots } : exp);
+  const exportedDoc = exp.ok ? exp.result.preset : null;
+
+  r = await call('inspect_preset', {});
+  check('inspect_preset with neither preset nor library_id refused', !r.ok && /Give either preset or library_id/.test(r.error), r);
+  r = await call('inspect_preset', { preset: exportedDoc });
+  check('inspect_preset (connected, inline): valid with pedal_check',
+    r.ok && r.result.ok === true && r.result.format_version === '1.0' && r.result.errors.length === 0
+      && r.result.summary && r.result.pedal_check && r.result.pedal_check.connected === true,
+    r);
+
+  const savedCur = await call('save_preset_to_library', {
+    from_current: true,
+    name: 'Demo Saved Current',
+    tags: ['demo', 'clean'],
+    folder: 'Demo Set',
+    notes: 'Saved from demo pedal',
+    favorite: true,
+  });
+  const savedCurrentId = savedCur.ok ? savedCur.result.id : null;
+  check('save_preset_to_library (from_current): new opaque p_<8hex> entry',
+    savedCur.ok && savedCur.result.saved === true && /^p_[0-9a-f]{8}$/.test(savedCurrentId || '')
+      && savedCur.result.name === 'Demo Saved Current' && savedCur.result.folder === 'Demo Set',
+    savedCur);
+
+  r = await call('list_library_presets', { limit: 20, offset: 0, sort: 'updated' });
+  check('list_library_presets: lists saved preset',
+    r.ok && r.result.library_ready === true && r.result.total >= 1 && r.result.presets.some((p) => p.id === savedCurrentId),
+    r);
+
+  r = await call('get_library_preset', { library_id: savedCurrentId, include_raw: false });
+  check('get_library_preset: returns preset JSON and sidecar metadata',
+    r.ok && r.result.id === savedCurrentId && r.result.name === 'Demo Saved Current' && r.result.favorite === true
+      && r.result.folder === 'Demo Set' && r.result.preset && r.result.preset.format === 'nano-preset',
+    r);
+
+  r = await call('inspect_preset', { library_id: savedCurrentId });
+  check('inspect_preset (connected, library_id): valid with pedal_check',
+    r.ok && r.result.ok === true && r.result.pedal_check && r.result.pedal_check.connected === true,
+    r);
+
+  r = await call('search_library_presets', { query: 'Demo Saved', tag: 'demo', folder: 'Demo Set', favorite: true });
+  check('search_library_presets: finds saved preset by filters',
+    r.ok && r.result.total >= 1 && r.result.presets.some((p) => p.id === savedCurrentId),
+    r);
+
+  r = await call('import_preset', { preset: exportedDoc, library_id: savedCurrentId });
+  check('import_preset with both preset and library_id refused', !r.ok && /not both/.test(r.error), r);
+
+  // Move gain away from the saved value (4.0 → 2.0) before importing so we verify the live edits land.
+  const expectedImportGainRaw = exportedDoc && exportedDoc.preset && exportedDoc.preset.amp && exportedDoc.preset.amp.gain && exportedDoc.preset.amp.gain.raw;
+  await call('set_amp', { gain: 2 });
+  await sleep(300); await remote('/reread'); await sleep(300);
+  const stBeforeImport = await state();
+  check('import_preset setup: live gain moved away from saved preset before import',
+    typeof expectedImportGainRaw === 'number' && stBeforeImport.gain !== expectedImportGainRaw,
+    { beforeGain: stBeforeImport.gain, expectedImportGainRaw });
+  f = await confirmFlow('import_preset', { library_id: savedCurrentId }, 'cancel');
+  check('import_preset: confirmation dialog ("Apply … as unsaved edits?"); cancelled',
+    f.dialog && f.dialog.kind === 'prompt' && f.dialog.tool === 'import_preset'
+      && /^Apply “Demo Saved Current” to preset \d+ as unsaved edits\?$/.test(f.dialog.title)
+      && f.dialog.askedBy === 'Claude Code' && !f.r.ok && f.r.error === errors.cancelled,
+    f);
+  f = await confirmFlow('import_preset', { library_id: savedCurrentId }, 'confirm');
+  st = await state();
+  check('import_preset confirmed → applied and verified as unsaved live edits with imported gain',
+    f.r.ok && f.r.result.applied === true && f.r.result.verified === true && f.r.result.unsaved === true
+      && f.r.result.preset && st.edited === true && st.gain === expectedImportGainRaw,
+    { r: f.r, edited: st.edited, gain: st.gain, expectedImportGainRaw });
 
   // ---- review #5: a dialog an assistant's call waits on closes when AI assistants are turned off
   let pendingSave = call('save', {}, 600000);
@@ -553,6 +731,30 @@ const ui = () => remote('/ui');
   r = await call('cloud_search', { query: 'clean' });
   // Without the demo pedal it is the real Cortex Cloud search (signed out here): it answers, but never with notConnected.
   check('not connected: cloud_search does not need the pedal', r.ok || (r.error && r.error !== errors.notConnected), r);
+  r = await call('export_current_preset');
+  check('not connected: export_current_preset needs the pedal', !r.ok && r.error === errors.notConnected, r);
+  r = await call('import_preset', { library_id: savedCurrentId });
+  check('not connected: import_preset needs the pedal', !r.ok && r.error === errors.notConnected, r);
+  r = await call('save_preset_to_library', { from_current: true });
+  check('not connected: save_preset_to_library(from_current) needs the pedal', !r.ok && r.error === errors.notConnected, r);
+  const savedOff = await call('save_preset_to_library', {
+    preset: exportedDoc,
+    name: 'Offline Inline Preset',
+    tags: ['offline'],
+    folder: 'Offline',
+  });
+  const offlineId = savedOff.ok ? savedOff.result.id : null;
+  check('not connected: save_preset_to_library(preset) works offline and never overwrites',
+    savedOff.ok && savedOff.result.saved === true && /^p_[0-9a-f]{8}$/.test(offlineId || '') && offlineId !== savedCurrentId,
+    savedOff);
+  r = await call('list_library_presets');
+  check('not connected: list_library_presets works offline', r.ok && r.result.total >= 2, r);
+  r = await call('get_library_preset', { library_id: offlineId });
+  check('not connected: get_library_preset works offline', r.ok && r.result.name === 'Offline Inline Preset', r);
+  r = await call('search_library_presets', { tag: 'offline' });
+  check('not connected: search_library_presets works offline', r.ok && r.result.presets.some((p) => p.id === offlineId), r);
+  r = await call('inspect_preset', { library_id: offlineId });
+  check('not connected: inspect_preset works offline (pedal_check null)', r.ok && r.result.ok === true && r.result.pedal_check === null, r);
   await remote('/demo');
 
   // ---- the Activity log
@@ -570,6 +772,16 @@ const ui = () => remote('/ui');
   let st2 = await remote('/agent?status=1');
   check('dialog deadline: the dialog closes by itself, errors.cancelled, toast messages.dialogExpired', d && !r.ok && r.error === errors.cancelled && !st2.dialog && st2.notice === messages.dialogExpired, { d, r, notice: st2.notice, dialog: st2.dialog });
   await remote('/agent?deadline=540');
+
+  // ---- contract coverage guard (derived from mcp/tools.json so future added tools fail loudly if omitted)
+  const uncoveredTools = expectedTools.filter((n) => !succeededTools.has(n));
+  check(`coverage: every tool in mcp/tools.json succeeded (${expectedTools.length - uncoveredTools.length}/${expectedTools.length})`,
+    uncoveredTools.length === 0, { uncovered: uncoveredTools });
+  const uncancelledConfirms = expectedConfirmTools.filter((n) => !cancelledTools.has(n));
+  const unconfirmedConfirms = expectedConfirmTools.filter((n) => !confirmedTools.has(n));
+  check(`coverage: every confirm tool cancelled and confirmed (${expectedConfirmTools.length}/${expectedConfirmTools.length})`,
+    uncancelledConfirms.length === 0 && unconfirmedConfirms.length === 0,
+    { uncancelled: uncancelledConfirms, unconfirmed: unconfirmedConfirms });
 
   // The assistant's connection closes while its dialog is open: the dialog closes as cancelled.
   pendingSave = call('save', {}, 600000);

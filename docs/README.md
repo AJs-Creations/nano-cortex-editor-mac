@@ -11,6 +11,7 @@
   (the recording itself is not published).
 
 ## For developers
+- [MCP-COVERAGE.md](MCP-COVERAGE.md): UI-action-to-MCP-tool matrix (all 37 contract v2 tools and intentional omissions).
 - [../CONTRIBUTING.md](../CONTRIBUTING.md): branches, CI, the dev remote, the hardware rules.
 - [../PLAN.md](../PLAN.md): the build plan and the session log (history of how the app was made).
 - [../DECISIONS.md](../DECISIONS.md): design decisions with stable ids, cited in the code.

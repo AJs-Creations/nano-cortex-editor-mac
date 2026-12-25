@@ -212,6 +212,13 @@ jobs:
           lipo -archs "$APP/Contents/MacOS/Nano Cortex Editor"
           lipo -archs "$APP/Contents/Helpers/nano-cortex-mcp"
           test -f "$APP/Contents/Resources/mcp/tools.json"
+          FORMAT_DIR="$APP/Contents/Resources/NanoCore_NanoCore.bundle/Contents/Resources/format"
+          for f in effects.json preset.schema.json backup.schema.json; do
+            test -f "$FORMAT_DIR/$f" || {
+              echo "::error::Missing bundled format resource: $FORMAT_DIR/$f (NanoCore_NanoCore.bundle must ship all 3 format files or export/import/Library hits fatalError at runtime)"
+              exit 1
+            }
+          done
 
       - name: Notarise and staple
         run: |
