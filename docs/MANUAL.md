@@ -418,7 +418,7 @@ overlay then shows *♩ follows preset*.
 
 ## 11. Cortex Cloud
 
-The **Cortex Cloud** tab (⌘2) shows the Cortex Cloud website inside the app. Sign in on the site's own page with your
+The **Cortex Cloud** tab (⌘3) shows the Cortex Cloud website inside the app. Sign in on the site's own page with your
 Neural DSP account; the app keeps the session. Your Mac's password autofill works there. Links outside Cortex Cloud
 open in your browser.
 
@@ -631,8 +631,8 @@ lists what the app sent and received; check it for anything you don't want to sh
 by Neural DSP.
 
 **Can it damage my pedal or lose my presets?** It sends the same messages as the official app, and nothing is stored
-until you Save, rename or delete. Delete and Save as overwrite slots, as on the pedal. [Back up the
-pedal](#back-up-the-pedal) before experimenting.
+until you Save, rename, delete, or confirm a restore. Delete, Save as, and confirmed restore write presets to the pedal
+and overwrite slots. [Back up the pedal](#back-up-the-pedal) before experimenting.
 
 **Does it work over USB?** No. Over USB the pedal only accepts MIDI program and control changes and sends nothing
 back, so editing needs Bluetooth.
