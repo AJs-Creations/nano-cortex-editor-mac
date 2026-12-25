@@ -69,6 +69,7 @@ enum AgentRemote {
         return ([
             "deadline": .number(AgentBridge.dialogDeadline), "enabled": .bool(agent.enabled), "status": .string(status), "statusText": .string(agent.statusText), "socket": .string(agent.endpoint.socket),
             "socketExists": .bool(FileManager.default.fileExists(atPath: agent.endpoint.socket)), "tokenExists": .bool(FileManager.default.fileExists(atPath: agent.endpoint.token)),
+            "libraryRoot": .string(agent.bridge.library.rootURL.path),
             "clients": .array(agent.clientNames.map(JSONValue.string)), "callsWaiting": .number(Double(agent.callsWaiting)), "contract": .bool(agent.bridge.contract != nil),
             "helper": .string(setup.helper), "helperExists": .bool(FileManager.default.isExecutableFile(atPath: setup.helper)),
             "setup": ["claudeDesktop": .string(setup.claudeDesktopEntry), "chatGPT": .string(setup.chatGPTTable), "codexConfig": .string(ChatGPTConfig.path)],

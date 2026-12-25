@@ -20,7 +20,17 @@ struct NanoCortexEditorApp: App {
     #endif
 
     init() {
+        #if DEBUG
+        let libraryStore: LibraryStore = {
+            if let custom = ProcessInfo.processInfo.environment["NANO_LIBRARY_DIR"], !custom.isEmpty {
+                return LibraryStore(rootURL: URL(fileURLWithPath: custom, isDirectory: true))
+            }
+            return LibraryStore()
+        }()
+        let store = PedalStore(libraryStore: libraryStore), cloud = CloudController(), metro = Metronome()
+        #else
         let store = PedalStore(), cloud = CloudController(), metro = Metronome()
+        #endif
         _store = State(initialValue: store); _cloud = State(initialValue: cloud); _metro = State(initialValue: metro)
         let agent = AgentServer(bridge: AgentBridge(store: store, cloud: cloud, library: store.libraryStore))   // listens only while Settings → AI assistants is on
         _agent = State(initialValue: agent)
