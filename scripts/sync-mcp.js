@@ -15,33 +15,86 @@ const repo = path.resolve(__dirname, '..');
 const target = path.join(repo, 'mcp');
 
 const args = process.argv.slice(2);
-const check = args.includes('--check');
-const given = args.find((a) => !a.startsWith('--'));
+let check = false;
+const positional = [];
+for (const arg of args) {
+  if (arg === '--check') {
+    check = true;
+  } else if (arg.startsWith('--')) {
+    console.error(`sync-mcp: unknown flag "${arg}" (expected --check [path])`);
+    process.exit(2);
+  } else {
+    positional.push(arg);
+  }
+}
+if (positional.length > 1) {
+  console.error(`sync-mcp: unexpected extra arguments: ${positional.slice(1).join(' ')} (expected at most one path)`);
+  process.exit(2);
+}
+const given = positional[0];
 
-function listFilesRecursive(root, current = root) {
-  if (!fs.existsSync(current)) return [];
+function lstatOrNull(p) {
+  try {
+    return fs.lstatSync(p);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function assertRealDirectory(dir, label, { allowMissing = false } = {}) {
+  const st = lstatOrNull(dir);
+  if (!st) {
+    if (allowMissing) return false;
+    console.error(`sync-mcp: ${label} does not exist: ${dir}`);
+    process.exit(2);
+  }
+  if (st.isSymbolicLink()) {
+    console.error(`sync-mcp: refusing symlink for ${label}: ${dir}`);
+    process.exit(2);
+  }
+  if (!st.isDirectory()) {
+    console.error(`sync-mcp: refusing non-directory for ${label}: ${dir}`);
+    process.exit(2);
+  }
+  return true;
+}
+
+function listFilesRecursive(root, label, current = root) {
+  if (!assertRealDirectory(current, label, { allowMissing: current === root })) return [];
   const entries = fs.readdirSync(current, { withFileTypes: true });
   const files = [];
   for (const entry of entries) {
-    if (entry.name === '.DS_Store') continue;
     const full = path.join(current, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...listFilesRecursive(root, full));
-    } else if (entry.isFile()) {
-      files.push(path.relative(root, full).split(path.sep).join('/'));
+    const rel = path.relative(root, full).split(path.sep).join('/');
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) {
+      console.error(`sync-mcp: refusing symlink in ${label}: ${rel}`);
+      process.exit(2);
+    }
+    if (entry.name === '.DS_Store' && st.isFile()) continue;
+    if (st.isDirectory()) {
+      files.push(...listFilesRecursive(root, label, full));
+    } else if (st.isFile()) {
+      files.push(rel);
+    } else {
+      console.error(`sync-mcp: refusing non-regular file in ${label}: ${rel}`);
+      process.exit(2);
     }
   }
   return files.sort();
 }
 
 function filesEqual(a, b) {
-  if (!fs.existsSync(a) || !fs.existsSync(b)) return false;
+  const stA = lstatOrNull(a);
+  const stB = lstatOrNull(b);
+  if (!stA || !stB || !stA.isFile() || !stB.isFile()) return false;
   return fs.readFileSync(a).equals(fs.readFileSync(b));
 }
 
 function diffDirs(srcDir, dstDir) {
-  const srcFiles = listFilesRecursive(srcDir);
-  const dstFiles = listFilesRecursive(dstDir);
+  const srcFiles = listFilesRecursive(srcDir, `source (${srcDir})`);
+  const dstFiles = listFilesRecursive(dstDir, `target (${dstDir})`);
   const srcSet = new Set(srcFiles);
   const dstSet = new Set(dstFiles);
   const missing = srcFiles.filter((rel) => !dstSet.has(rel));
@@ -52,10 +105,12 @@ function diffDirs(srcDir, dstDir) {
 }
 
 function pruneEmptyDirs(root, current = root) {
-  if (!fs.existsSync(current)) return;
+  const st = lstatOrNull(current);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return;
   for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
     const full = path.join(current, entry.name);
+    const child = lstatOrNull(full);
+    if (!child || child.isSymbolicLink() || !child.isDirectory()) continue;
     pruneEmptyDirs(root, full);
     if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
   }
@@ -71,23 +126,46 @@ function formatDiffSummary(diff) {
 
 function resolveSource(rawPath) {
   let source = path.resolve(rawPath);
-  if (fs.existsSync(path.join(source, 'mcp', 'tools.json'))) {
-    source = path.join(source, 'mcp');
+  const nestedMcp = path.join(source, 'mcp');
+  const nestedSt = lstatOrNull(nestedMcp);
+  if (nestedSt && nestedSt.isSymbolicLink()) {
+    console.error(`sync-mcp: refusing symlink for source mcp/: ${nestedMcp}`);
+    process.exit(2);
   }
-  if (!fs.existsSync(path.join(source, 'tools.json'))) {
+  if (nestedSt && nestedSt.isDirectory()) {
+    const nestedTools = lstatOrNull(path.join(nestedMcp, 'tools.json'));
+    if (nestedTools && nestedTools.isSymbolicLink()) {
+      console.error(`sync-mcp: refusing symlink in source: tools.json`);
+      process.exit(2);
+    }
+    if (nestedTools && nestedTools.isFile()) {
+      source = nestedMcp;
+    }
+  }
+  assertRealDirectory(source, `source (${source})`);
+  const toolsSt = lstatOrNull(path.join(source, 'tools.json'));
+  if (toolsSt && toolsSt.isSymbolicLink()) {
+    console.error(`sync-mcp: refusing symlink in source (${source}): tools.json`);
+    process.exit(2);
+  }
+  if (!toolsSt || !toolsSt.isFile()) {
     return null;
   }
   return source;
 }
 
-const source = resolveSource(given || path.join(repo, '..', 'nano-cortex-editor'));
+const rawSource = given || path.join(repo, '..', 'nano-cortex-editor');
+const source = resolveSource(rawSource);
 if (!source) {
   console.error(
-    `sync-mcp: no tools.json in ${path.resolve(given || path.join(repo, '..', 'nano-cortex-editor'))} ` +
+    `sync-mcp: no tools.json in ${path.resolve(rawSource)} ` +
       `(pass the Electron checkout or its mcp/ folder)`
   );
   process.exit(2);
 }
+
+// Verify target mcp/ itself is not a symlink (even if broken) before diffing or modifying.
+assertRealDirectory(target, `target (${target})`, { allowMissing: true });
 
 const diff = diffDirs(source, target);
 
@@ -103,17 +181,34 @@ if (check) {
   process.exit(0);
 }
 
-if (path.resolve(source) !== path.resolve(target)) {
+const targetExists = lstatOrNull(target) !== null;
+const sameDir = targetExists && fs.realpathSync(source) === fs.realpathSync(target);
+if (!sameDir) {
+  assertRealDirectory(target, `target (${target})`, { allowMissing: true });
   const srcSet = new Set(diff.srcFiles);
   fs.mkdirSync(target, { recursive: true });
+  assertRealDirectory(target, `target (${target})`);
   for (const rel of diff.srcFiles) {
     const dst = path.join(target, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
+    const existingDst = lstatOrNull(dst);
+    if (existingDst && (existingDst.isSymbolicLink() || !existingDst.isFile())) {
+      console.error(`sync-mcp: refusing to overwrite non-regular file in target: ${rel}`);
+      process.exit(2);
+    }
     fs.copyFileSync(path.join(source, rel), dst);
   }
   for (const rel of diff.dstFiles) {
     if (!srcSet.has(rel)) {
-      fs.unlinkSync(path.join(target, rel));
+      const dst = path.join(target, rel);
+      const existingDst = lstatOrNull(dst);
+      if (existingDst && existingDst.isSymbolicLink()) {
+        console.error(`sync-mcp: refusing to delete symlink in target: ${rel}`);
+        process.exit(2);
+      }
+      if (existingDst && existingDst.isFile()) {
+        fs.unlinkSync(dst);
+      }
     }
   }
   pruneEmptyDirs(target);

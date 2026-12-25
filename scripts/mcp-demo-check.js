@@ -6,13 +6,15 @@
 // Debug build over the private socket; the editor's dev remote (Debug only) checks what happened on the demo pedal and
 // answers the confirmation dialogs (/agent?dialog=confirm|cancel). Demo mode only: it never touches a real pedal.
 //
-//   open -n -g -j --env NANO_DEV_PORT=4850 --env NANO_MCP_DIR=/tmp/ncmcp-check --env NANO_LIBRARY_DIR=/tmp/nclib-check \
+//   LIB_DIR="$(mktemp -d /tmp/nclib-check.XXXXXX)"
+//   open -n -g -j --env NANO_DEV_PORT=4850 --env NANO_MCP_DIR=/tmp/ncmcp-check --env NANO_LIBRARY_DIR="$LIB_DIR" \
 //        "build/Build/Products/Debug/Nano Cortex Editor.app" \
 //        --args -demo -connect.atLaunch NO -ApplePersistenceIgnoreState YES -ai.enabled NO -ai.noActivate YES
 //   curl -s http://127.0.0.1:4850/demo
 // It starts with AI assistants off (the one switch, PROTOCOL.md §4) and turns them on through the dev remote
 // (/agent?enabled=1, this run only, nothing written).
 //   NANO_MCP_DIR=/tmp/ncmcp-check node scripts/mcp-demo-check.js [--port 4850] [--helper <path>]
+// Remove "$LIB_DIR" (and /tmp/ncmcp-check) once the demo instance quits so repeated runs don't pile up entries.
 //
 // Without NANO_MCP_DIR both sides use the real /tmp/nano-cortex-<uid> folder. Always launch the Debug app with
 // NANO_LIBRARY_DIR pointing at a temp directory so ~/Documents/Nano Cortex Library/ is never touched. Calls every tool
@@ -20,9 +22,77 @@
 // confirmed. Fails loudly if any tool in mcp/tools.json is not covered. Exit code 0 when every check passes.
 
 const { spawn } = require('child_process');
+const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+
+/**
+ * Resolves a path canonically via fs.realpathSync, walking up to the nearest existing ancestor
+ * when the leaf does not exist yet and following dangling symlinks so symlinks targeting the
+ * real library folder cannot slip past the guard.
+ */
+function resolveCanonicalPath(rawPath, maxHops = 40) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  let current = path.resolve(rawPath);
+  const suffix = [];
+  let hops = 0;
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return suffix.length ? path.join(real, ...suffix.reverse()) : real;
+    } catch (err) {
+      if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')) throw err;
+      let lst = null;
+      try { lst = fs.lstatSync(current); } catch {}
+      if (lst && lst.isSymbolicLink()) {
+        if (++hops > maxHops) throw new Error(`Too many symlink hops resolving ${rawPath}`);
+        current = path.resolve(path.dirname(current), fs.readlinkSync(current));
+        continue;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return suffix.length ? path.join(current, ...suffix.reverse()) : current;
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Verifies libraryRoot resolves cleanly outside ~/Documents/Nano Cortex Library (case-insensitive,
+ * resolving symlinks and non-existent leaf paths) and is neither an ancestor of the real library
+ * nor a bare temp root directory.
+ */
+function isIsolatedLibraryPath(libraryRoot, homeDir = os.homedir(), tmpDirs = [os.tmpdir(), '/tmp']) {
+  const realLibrary = resolveCanonicalPath(path.join(homeDir, 'Documents', 'Nano Cortex Library'));
+  if (!libraryRoot || typeof libraryRoot !== 'string') {
+    return { isolated: false, resolvedRoot: '', realLibrary, underTemp: false, reason: 'missing libraryRoot' };
+  }
+  const resolvedRoot = resolveCanonicalPath(libraryRoot);
+  const norm = (p) => p.replace(/\/+$/, '').toLowerCase();
+  const normRoot = norm(resolvedRoot);
+  const normReal = norm(realLibrary);
+  const canonicalTmpRoots = Array.from(new Set(tmpDirs.filter(Boolean).map((d) => norm(resolveCanonicalPath(d)))));
+  const underTemp = canonicalTmpRoots.some((t) => normRoot.startsWith(t + '/'));
+
+  if (!normRoot) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'empty libraryRoot' };
+  }
+  if (normRoot === normReal || normRoot.startsWith(normReal + '/')) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'points at or inside the real library' };
+  }
+  if (normReal.startsWith(normRoot + '/')) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'is an ancestor of the real library' };
+  }
+  if (canonicalTmpRoots.includes(normRoot)) {
+    return { isolated: false, resolvedRoot, realLibrary, underTemp, reason: 'must be a dedicated subdirectory, not the temp root itself' };
+  }
+  return { isolated: true, resolvedRoot, realLibrary, underTemp, reason: null };
+}
+
+module.exports = { resolveCanonicalPath, isIsolatedLibraryPath };
+
+if (require.main !== module) return;
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => { const i = argv.indexOf('--' + name); return i >= 0 ? argv[i + 1] : dflt; };
@@ -149,15 +219,14 @@ const ui = () => remote('/ui');
 
   const ag = await remote('/agent?status=1');
   check('editor is listening (status waiting, socket and token exist)', ag.status === 'waiting' && ag.socketExists && ag.tokenExists, ag);
-  const realLibrary = path.resolve(os.homedir(), 'Documents', 'Nano Cortex Library');
-  const libRoot = ag.libraryRoot ? path.resolve(ag.libraryRoot) : '';
-  const isolatedLibrary = Boolean(libRoot) && libRoot !== realLibrary && !libRoot.startsWith(realLibrary + path.sep);
-  check('isolated temp library folder (not ~/Documents/Nano Cortex Library)', isolatedLibrary, { libraryRoot: ag.libraryRoot, realLibrary });
-  if (!isolatedLibrary) {
-    console.error('Refusing to run v2 library tool checks against the real library folder. Launch the Debug app with --env NANO_LIBRARY_DIR=/tmp/nclib-check.');
+  const libCheck = isIsolatedLibraryPath(ag.libraryRoot);
+  check('isolated temp library folder (not ~/Documents/Nano Cortex Library)', libCheck.isolated, { libraryRoot: ag.libraryRoot, ...libCheck });
+  if (!libCheck.isolated) {
+    console.error('Refusing to run v2 library tool checks (' + libCheck.reason + '). Launch the Debug app with --env NANO_LIBRARY_DIR="$(mktemp -d /tmp/nclib-check.XXXXXX)".');
     child.kill();
     process.exit(1);
   }
+  console.log('  note temp library: ' + libCheck.resolvedRoot + ' (remove or pass a fresh mktemp -d dir between runs to avoid piling up entries)');
 
   // ---- reads
   let s = await call('get_status');
@@ -612,7 +681,13 @@ const ui = () => remote('/ui');
   check('import_preset with both preset and library_id refused', !r.ok && /not both/.test(r.error), r);
 
   // Move gain away from the saved value (4.0 → 2.0) before importing so we verify the live edits land.
+  const expectedImportGainRaw = exportedDoc && exportedDoc.preset && exportedDoc.preset.amp && exportedDoc.preset.amp.gain && exportedDoc.preset.amp.gain.raw;
   await call('set_amp', { gain: 2 });
+  await sleep(300); await remote('/reread'); await sleep(300);
+  const stBeforeImport = await state();
+  check('import_preset setup: live gain moved away from saved preset before import',
+    typeof expectedImportGainRaw === 'number' && stBeforeImport.gain !== expectedImportGainRaw,
+    { beforeGain: stBeforeImport.gain, expectedImportGainRaw });
   f = await confirmFlow('import_preset', { library_id: savedCurrentId }, 'cancel');
   check('import_preset: confirmation dialog ("Apply … as unsaved edits?"); cancelled',
     f.dialog && f.dialog.kind === 'prompt' && f.dialog.tool === 'import_preset'
@@ -621,10 +696,10 @@ const ui = () => remote('/ui');
     f);
   f = await confirmFlow('import_preset', { library_id: savedCurrentId }, 'confirm');
   st = await state();
-  check('import_preset confirmed → applied and verified as unsaved live edits only',
+  check('import_preset confirmed → applied and verified as unsaved live edits with imported gain',
     f.r.ok && f.r.result.applied === true && f.r.result.verified === true && f.r.result.unsaved === true
-      && f.r.result.preset && st.edited === true,
-    { r: f.r, edited: st.edited, gain: st.gain });
+      && f.r.result.preset && st.edited === true && st.gain === expectedImportGainRaw,
+    { r: f.r, edited: st.edited, gain: st.gain, expectedImportGainRaw });
 
   // ---- review #5: a dialog an assistant's call waits on closes when AI assistants are turned off
   let pendingSave = call('save', {}, 600000);
