@@ -61,16 +61,25 @@ struct InspectorView: View {
     }
 
     // MARK: capture
+    nonisolated static let ampLevelTag = "Device-wide"
+    nonisolated static let ampLevelNotice = "Level is the Nano Cortex’s device-wide master output knob and applies across all presets. Use Capture volume for per-preset loudness. Exported preset files and current import/restore still include amp level (unchanged pending hardware verification)."
+    nonisolated static let ampLevelHelp = "Master output volume of the Nano Cortex (its LEVEL knob). Applies across all presets and is not stored per preset. Use Capture volume for per-preset loudness."
+    nonisolated static let captureVolumeHelp = "Per-preset loudness (−24.0 to +12.0 dB). Saved with the preset."
+
     private var capture: some View {
         VStack(alignment: .leading, spacing: 0) {
             Section("Amp") {
+                Note(Self.ampLevelNotice)
                 LazyVGrid(columns: paramColumns, alignment: .leading, spacing: 18) {
                     ForEach([AmpKnob.gain, .bass, .mid, .treble, .level], id: \.self) { k in
                         Knob(label: k.rawValue.capitalized, color: Theme.capture, min: 0, max: 255, step: 1, defaultValue: 128, locked: !store.captureOn,
+                             tag: k == .level ? Self.ampLevelTag : nil,
+                             helpText: k == .level ? Self.ampLevelHelp : nil,
                              value: Double(store.amp[k] ?? 128), format: { "\(Int(($0 / 255 * 100).rounded()))%" }, parse: { Double($0.replacingOccurrences(of: "%", with: "")).map { $0 / 100 * 255 } },
                              live: { store.setAmp(k, Int($0), commit: false) }, commit: { store.setAmp(k, Int($0), commit: true) })
                     }
                     Knob(label: "Capture volume", color: Theme.capture, min: -24, max: 12, step: 0.1, defaultValue: 0, locked: !store.captureOn,
+                         helpText: Self.captureVolumeHelp,
                          value: store.captureVolumeDb, format: { Fmt.db($0) },
                          live: { store.setCaptureVolume($0, commit: false) }, commit: { store.setCaptureVolume($0, commit: true) })
                 }

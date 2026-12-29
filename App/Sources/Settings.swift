@@ -92,7 +92,7 @@ final class AppSettings {
     var metroOpensIn: MetronomeMode { didSet { d.set(metroOpensIn.rawValue, forKey: Key.metroOpensIn) } }
     /// The last-used Advanced setup (pattern, subdivision, count-in, trainers). Settings edits the same one.
     var metroSetup: MetronomeSetup { didSet { if oldValue != metroSetup, let data = try? JSONEncoder().encode(metroSetup) { d.set(data, forKey: Key.metroSetup) } } }
-    /// Levels…: accent, main ticks, subdivisions (0…1 each). Defaults reproduce the original accent/click mix.
+    /// Levels…: accent, main ticks, subdivisions (0…1 each). Defaults: accent 1.0, main 0.85, sub 0.65.
     var metroLevels: MetronomeLevels {
         didSet { d.set(metroLevels.accent, forKey: Key.metroLevelAccent); d.set(metroLevels.main, forKey: Key.metroLevelMain); d.set(metroLevels.sub, forKey: Key.metroLevelSub) }
     }

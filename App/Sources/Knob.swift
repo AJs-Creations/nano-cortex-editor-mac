@@ -21,6 +21,10 @@ struct Knob: View {
     /// The pedal hasn't reported it: shown as "?", and only a typed value sets it (a drag or an arrow key would start from a
     /// number nobody knows).
     var unknown = false
+    /// Optional subtle pill rendered under the value readout (e.g. "Device-wide" on the global amp Level knob).
+    var tag: String? = nil
+    /// Custom tooltip shown when the knob is unlocked and its value is known.
+    var helpText: String? = nil
     let value: Double
     let format: (Double) -> String
     var parse: ((String) -> Double?)? = nil
@@ -108,13 +112,25 @@ struct Knob: View {
                     .onHover { hoverValue = $0 }
                     .onTapGesture { if !locked { entry = KnobEntry(text: unknown ? "" : format(value), scope: scope) } }
             }
+            if let tag {
+                Text(tag)
+                    .font(Theme.font(10, .medium))
+                    .foregroundStyle(Theme.warn)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Theme.warn.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.warn.opacity(0.35)))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 4).padding(.vertical, 6)
         .frame(minWidth: 92, maxWidth: .infinity)
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? Theme.focus : .clear, lineWidth: 2))
         .opacity(locked ? 0.38 : 1)
         .onChange(of: scope) { entry = nil }
-        .help(locked ? "" : unknown ? "The pedal hasn’t reported this value. Click the “?” to type one." : "Drag to adjust. Shift for fine control. Double-click to reset.")
+        .help(locked ? "" : unknown ? "The pedal hasn’t reported this value. Click the “?” to type one."
+              : (helpText.map { $0 + " " } ?? "") + "Drag to adjust. Shift for fine control. Double-click to reset.")
     }
 
     private func nudge(_ dir: Double) {
