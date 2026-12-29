@@ -341,7 +341,25 @@ final class MetronomeSoundsTests: XCTestCase {
                 XCTAssertLessThanOrEqual(peak, 1.0, "\(sound) accent=\(accent) must not clip")
                 let targetPeak: Float = sound == .beep ? 0.78 : 0.98
                 XCTAssertEqual(peak, targetPeak, accuracy: 0.005, "\(sound) accent=\(accent) peak target")
+                XCTAssertLessThan(abs(x.last ?? 1), 1e-4, "\(sound) accent=\(accent) tail must fade to silence")
             }
+        }
+    }
+
+    func testSoftLimitedLoudnessLiftOverPreviousBaselines() {
+        func dbfs(_ r: Double) -> Double { 20 * log10(max(1e-9, r)) }
+        // Previous raw normal/accent RMS dBFS before soft-limiting + 0.98 peak normalization (48 kHz).
+        let oldRawDb: [(ClickSound, Bool, Double)] = [
+            (.click, false, -10.59), (.click, true, -11.65),
+            (.woodblock, false, -15.50), (.woodblock, true, -16.08),
+            (.tick, false, -17.53), (.tick, true, -18.52),
+            (.beep, false, -8.57), (.beep, true, -8.57),
+            (.cowbell, false, -12.92), (.cowbell, true, -12.98),
+        ]
+        for (sound, accent, oldDb) in oldRawDb {
+            let newDb = dbfs(rms(ClickSound.samples(sound, accent: accent, rate: rate)))
+            let minLift = sound == .beep ? 2.5 : 3.5
+            XCTAssertGreaterThan(newDb - oldDb, minLift, "\(sound) accent=\(accent) RMS lift \(newDb - oldDb) dB")
         }
     }
 
@@ -370,12 +388,18 @@ final class MetronomeSoundsTests: XCTestCase {
             // No hidden 0.8× attenuation; allow small linear-interpolation loss on high-frequency content.
             XCTAssertGreaterThan(subPeak, normalPeak * 0.88, "\(sound) sub must not have hidden 0.8× attenuation")
             XCTAssertLessThanOrEqual(subPeak, 1.0, "\(sound) sub must not clip")
+            // Check actual pitch shift via zero-crossing ratio (skip broadband noise `.tick`).
+            if sound != .tick {
+                let ratio = zeroCrossingHz(sub, rate: rate) / zeroCrossingHz(normal, rate: rate)
+                XCTAssertEqual(ratio, 1.25, accuracy: 0.05, "\(sound) sub frequency ratio")
+            }
         }
     }
 
     func testAmpLevelDeviceWideCopy() {
         XCTAssertEqual(InspectorView.ampLevelTag, "Device-wide")
         XCTAssertTrue(InspectorView.ampLevelNotice.contains("device-wide"))
+        XCTAssertTrue(InspectorView.ampLevelNotice.contains("import/restore"))
         XCTAssertTrue(InspectorView.ampLevelHelp.contains("LEVEL knob"))
         XCTAssertTrue(InspectorView.ampLevelHelp.contains("not stored per preset"))
         XCTAssertTrue(InspectorView.captureVolumeHelp.contains("Per-preset loudness"))

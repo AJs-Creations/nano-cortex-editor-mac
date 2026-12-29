@@ -97,6 +97,11 @@ enum ClickSound: String, CaseIterable, Identifiable, Codable, Sendable {
             for i in 0..<n { out[i] = Float(raw[i]) }
         }
         if normalize, let peak = out.map(abs).max(), peak > 0 { let g = target / peak; for i in 0..<n { out[i] *= g } }
+        // Short 2.5 ms linear fade-out to silence so buffers never end on a nonzero sample (prevents faint end ticks).
+        if n > 0 {
+            let fade = max(1, min(Int(rate * 0.0025), n))
+            for k in 0..<fade { out[n - fade + k] *= Float(fade - 1 - k) / Float(fade) }
+        }
         return out
     }
 

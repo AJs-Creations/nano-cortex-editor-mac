@@ -273,8 +273,9 @@ effects that are on wait for the pedal's own values rather than showing saved on
 ### Capture
 
 The **Amp** section has Gain, Bass, Mid, Treble, **Level** (**Device-wide** master output — the pedal's LEVEL knob, which
-applies across all presets and is not saved per preset) and **Capture volume** (per-preset loudness, −24.0 to +12.0 dB,
-saved with the preset). Below, **Captures on the pedal**
+applies across all presets and is not saved per preset; exported preset files and current import/restore still include
+and write amp level, pending hardware verification before changing import behavior) and **Capture volume** (per-preset
+loudness, −24.0 to +12.0 dB, saved with the preset). Below, **Captures on the pedal**
 lists the 25 capture slots, named **1A–5E** (bank and position). Click a slot to use it in this preset. A small
 number on a slot tells how many presets use it, after a scan: **Usage…** switches through every preset to find out
 (save or discard your edits first) and lists which presets each slot feeds and which slots are free.

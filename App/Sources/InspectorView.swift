@@ -62,7 +62,7 @@ struct InspectorView: View {
 
     // MARK: capture
     nonisolated static let ampLevelTag = "Device-wide"
-    nonisolated static let ampLevelNotice = "Level is the Nano Cortex’s device-wide master output knob and applies across all presets. Use Capture volume for per-preset loudness."
+    nonisolated static let ampLevelNotice = "Level is the Nano Cortex’s device-wide master output knob and applies across all presets. Use Capture volume for per-preset loudness. Exported preset files and current import/restore still include amp level (unchanged pending hardware verification)."
     nonisolated static let ampLevelHelp = "Master output volume of the Nano Cortex (its LEVEL knob). Applies across all presets and is not stored per preset. Use Capture volume for per-preset loudness."
     nonisolated static let captureVolumeHelp = "Per-preset loudness (−24.0 to +12.0 dB). Saved with the preset."
 

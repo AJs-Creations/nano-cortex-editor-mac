@@ -129,7 +129,8 @@ struct Knob: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? Theme.focus : .clear, lineWidth: 2))
         .opacity(locked ? 0.38 : 1)
         .onChange(of: scope) { entry = nil }
-        .help(locked ? "" : unknown ? "The pedal hasn’t reported this value. Click the “?” to type one." : helpText ?? "Drag to adjust. Shift for fine control. Double-click to reset.")
+        .help(locked ? "" : unknown ? "The pedal hasn’t reported this value. Click the “?” to type one."
+              : (helpText.map { $0 + " " } ?? "") + "Drag to adjust. Shift for fine control. Double-click to reset.")
     }
 
     private func nudge(_ dir: Double) {
