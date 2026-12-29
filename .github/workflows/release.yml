@@ -326,6 +326,7 @@ jobs:
             dist/${{ steps.version.outputs.mcpb }}
             dist/appcast.xml
           if-no-files-found: error
+          retention-days: 3
 
       - name: Release notes from CHANGELOG.md
         if: steps.mode.outputs.publish == 'create'
