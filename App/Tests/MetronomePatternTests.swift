@@ -75,8 +75,10 @@ final class MetronomePatternTests: XCTestCase {
 
     func testLevels() {
         let l = MetronomeLevels()
-        XCTAssertEqual(l.gain(.accent), 1); XCTAssertEqual(l.gain(.normal), 0.7)   // the original accent/click mix
-        XCTAssertEqual(l.gain(.soft), 0.7 * MetronomeLevels.softFactor, accuracy: 1e-9)
+        XCTAssertEqual(l.gain(.accent), 1)
+        XCTAssertEqual(l.gain(.normal), 0.85)
+        XCTAssertEqual(l.gain(.sub), 0.65)
+        XCTAssertEqual(l.gain(.soft), 0.85 * MetronomeLevels.softFactor, accuracy: 1e-9)
         XCTAssertEqual(l.gain(.mute), 0)
     }
 

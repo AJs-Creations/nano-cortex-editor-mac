@@ -294,4 +294,91 @@ final class MetronomeSoundsTests: XCTestCase {
         guard case .failed = SampleFolderMigration.run(from: old, to: new) else { return XCTFail("the move can't happen") }
         XCTAssertEqual(names(old), ["accent.wav"], "this launch reads the old folder (Metronome.init)")
     }
+
+    // MARK: built-in click synthesis, loudness, and lower-pitched voices
+
+    private func rms(_ x: [Float]) -> Double {
+        (x.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(max(1, x.count))).squareRoot()
+    }
+
+    private func zeroCrossingHz(_ x: [Float], rate: Double) -> Double {
+        guard x.count > 1 else { return 0 }
+        let zc = zip(x, x.dropFirst()).filter { ($0 < 0) != ($1 < 0) }.count
+        return Double(zc) / 2.0 / (Double(x.count) / rate)
+    }
+
+    func testBuiltInVoicesListTitlesAndCodable() throws {
+        XCTAssertEqual(ClickSound.allCases, [.click, .woodblock, .lowWoodblock, .warmClick, .tick, .beep, .cowbell])
+        XCTAssertEqual(ClickSound.lowWoodblock.title, "Low Woodblock")
+        XCTAssertEqual(ClickSound.warmClick.title, "Warm Click")
+        XCTAssertEqual(ClickSound.woodblock.title, "Woodblock")
+        XCTAssertEqual(ClickSound.click.title, "Click")
+
+        var s = MetronomeSounds(all: .lowWoodblock)
+        s[.sub].builtIn = .warmClick
+        let data = try JSONEncoder().encode(s)
+        XCTAssertEqual(try JSONDecoder().decode(MetronomeSounds.self, from: data), s)
+    }
+
+    func testBuiltInSynthesisNoClippingAndNormalizedPeaks() {
+        let expectedMs: [ClickSound: (normal: Double, accent: Double)] = [
+            .click: (28, 36),
+            .woodblock: (60, 60),
+            .lowWoodblock: (65, 65),
+            .warmClick: (45, 45),
+            .tick: (16, 22),
+            .beep: (90, 90),
+            .cowbell: (110, 110),
+        ]
+        for sound in ClickSound.allCases {
+            for accent in [false, true] {
+                let x = ClickSound.samples(sound, accent: accent, rate: rate)
+                let ms = accent ? expectedMs[sound]!.accent : expectedMs[sound]!.normal
+                XCTAssertEqual(x.count, Int(rate * ms / 1000), "\(sound) accent=\(accent) length")
+                let peak = x.map(abs).max() ?? 0
+                let level = rms(x)
+                XCTAssertGreaterThan(level, 0.05, "\(sound) accent=\(accent) must be non-silent")
+                XCTAssertLessThanOrEqual(peak, 1.0, "\(sound) accent=\(accent) must not clip")
+                let targetPeak: Float = sound == .beep ? 0.78 : 0.98
+                XCTAssertEqual(peak, targetPeak, accuracy: 0.005, "\(sound) accent=\(accent) peak target")
+            }
+        }
+    }
+
+    func testLowerPitchedVoicesHaveLowerDominantFrequency() {
+        for accent in [false, true] {
+            let wbHz = zeroCrossingHz(ClickSound.samples(.woodblock, accent: accent, rate: rate), rate: rate)
+            let lwbHz = zeroCrossingHz(ClickSound.samples(.lowWoodblock, accent: accent, rate: rate), rate: rate)
+            XCTAssertLessThan(lwbHz, wbHz, "lowWoodblock must be lower than woodblock (accent=\(accent))")
+
+            let clickHz = zeroCrossingHz(ClickSound.samples(.click, accent: accent, rate: rate), rate: rate)
+            let warmHz = zeroCrossingHz(ClickSound.samples(.warmClick, accent: accent, rate: rate), rate: rate)
+            XCTAssertLessThan(warmHz, clickHz, "warmClick must be lower than click (accent=\(accent))")
+        }
+        // Check fundamental ranges on normal beats
+        XCTAssertEqual(zeroCrossingHz(ClickSound.samples(.lowWoodblock, accent: false, rate: rate), rate: rate), 440, accuracy: 180)
+        XCTAssertEqual(zeroCrossingHz(ClickSound.samples(.warmClick, accent: false, rate: rate), rate: rate), 587, accuracy: 180)
+    }
+
+    func testSubdivisionPitchRatioAndNoHiddenAttenuation() {
+        for sound in ClickSound.allCases {
+            let normal = ClickSound.samples(sound, accent: false, rate: rate)
+            let sub = SynthClickSource(sound: sound).samples(for: .sub, rate: rate)
+            XCTAssertEqual(sub.count, Int(Double(normal.count) / 1.25), "\(sound) sub should resample by 1.25×")
+            let normalPeak = normal.map(abs).max() ?? 0
+            let subPeak = sub.map(abs).max() ?? 0
+            // No hidden 0.8× attenuation; allow small linear-interpolation loss on high-frequency content.
+            XCTAssertGreaterThan(subPeak, normalPeak * 0.88, "\(sound) sub must not have hidden 0.8× attenuation")
+            XCTAssertLessThanOrEqual(subPeak, 1.0, "\(sound) sub must not clip")
+        }
+    }
+
+    func testAmpLevelDeviceWideCopy() {
+        XCTAssertEqual(InspectorView.ampLevelTag, "Device-wide")
+        XCTAssertTrue(InspectorView.ampLevelNotice.contains("device-wide"))
+        XCTAssertTrue(InspectorView.ampLevelHelp.contains("LEVEL knob"))
+        XCTAssertTrue(InspectorView.ampLevelHelp.contains("not stored per preset"))
+        XCTAssertTrue(InspectorView.captureVolumeHelp.contains("Per-preset loudness"))
+        XCTAssertTrue(InspectorView.captureVolumeHelp.contains("−24.0 to +12.0 dB"))
+    }
 }

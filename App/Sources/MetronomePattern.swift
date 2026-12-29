@@ -142,11 +142,11 @@ protocol ClickSource: Sendable {
     func samples(for role: MetronomePattern.Role, rate: Double) -> [Float]
 }
 
-/// Per-role gains (Levels…), multiplied into the buffers. Defaults reproduce the original mix (accent 1, click 0.7).
+/// Per-role gains (Levels…), multiplied into the buffers. Defaults: accent 1.0, main 0.85, sub 0.65.
 struct MetronomeLevels: Codable, Equatable, Sendable {
     var accent = 1.0
-    var main = 0.7
-    var sub = 0.5
+    var main = 0.85
+    var sub = 0.65
     static let softFactor = 0.45   // soft beats: the main level × this
     func gain(_ role: MetronomePattern.Role) -> Double {
         switch role {

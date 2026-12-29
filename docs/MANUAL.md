@@ -272,7 +272,9 @@ effects that are on wait for the pedal's own values rather than showing saved on
 
 ### Capture
 
-The **Amp** section has Gain, Bass, Mid, Treble, Level and **Capture volume** (dB). Below, **Captures on the pedal**
+The **Amp** section has Gain, Bass, Mid, Treble, **Level** (**Device-wide** master output — the pedal's LEVEL knob, which
+applies across all presets and is not saved per preset) and **Capture volume** (per-preset loudness, −24.0 to +12.0 dB,
+saved with the preset). Below, **Captures on the pedal**
 lists the 25 capture slots, named **1A–5E** (bank and position). Click a slot to use it in this preset. A small
 number on a slot tells how many presets use it, after a scan: **Usage…** switches through every preset to find out
 (save or discard your edits first) and lists which presets each slot feeds and which slots are free.
@@ -412,6 +414,10 @@ Tempo (− / +, the slider, or type), beats per bar, **Tap tempo**, volume and o
 
 <img src="images/metronome-levels.png" alt="Levels: Accent 100 %, Main ticks 70 %, Subdivisions 50 %; soft beats play at 45 % of the main level" width="356">
 
+The default mix is Accent 100 %, Main ticks 85 % and Subdivisions 65 % (soft beats play at 45 % of the main level);
+your saved overrides are kept. Synthesized subdivisions play a major third higher than the main beat with no extra
+hidden attenuation behind the slider.
+
 **Follow the preset tempo** (in [Settings → Metronome](#metronome)): while a pedal is connected the metronome shows
 and follows the preset's tempo, and changing the metronome's tempo writes it to the preset (Save keeps it). The
 overlay then shows *♩ follows preset*.
@@ -474,7 +480,9 @@ app's built-in blue icon.
 **Opens in** Simple or Advanced, **Output** (any audio device; System default follows macOS), **Volume**, **Default
 tempo** (the overlay changes the tempo for the session only), **Follow the preset tempo**, beats for Simple, the
 Advanced pattern, subdivision, count-in, **Levels**, and the **Sounds** of the **Accent**, **Main beat** and
-**Subdivision**: Click, Woodblock, Tick, Beep or Cowbell (▶ plays one, **Preview** a bar). **Custom sample…** uses
+**Subdivision**: Click, Woodblock, Low Woodblock, Warm Click, Tick, Beep or Cowbell (▶ plays one, **Preview** a bar).
+Built-in transient sounds are gently soft-limited and peak-normalized to 0.98 for louder playback without clipping;
+Beep stays un-distorted with a softer peak (0.78). **Custom sample…** uses
 your own WAV, AIFF, CAF, MP3, M4A or FLAC file instead (up to 5 MB; the first 2 seconds play); the app keeps a copy
 (in `~/Library/Application Support/com.community.nanocortex/Metronome Sounds`), and **Reset** goes back to the
 built-in sound.
