@@ -22,6 +22,8 @@ public struct DemoState: Sendable {
     public var fxParams: [Slot: [Float]] = [:]
     public var dirty = false
     public var tunerOn = false
+    /// A4 in Hz as the last "tuner on" set it (state field 46); "tuner off" names none and leaves it.
+    public var tunerReference: Float = 440
     public var libraryUser: [(name: String, hash: String)] = []
     public var firmware = "2.3.0"
     /// State field 25, eight hex characters. Not the pedal's id: it was another one on each of two firmware versions.
@@ -151,7 +153,7 @@ public enum StateEncoder {
         w = w.message(35, ProtoWriter().string(1, s.leftover?.cab ?? "").string(2, "").string(3, s.leftover?.cabFull ?? ""))
         if s.currentFootswitch != 0 { w = w.int(40, UInt64(s.currentFootswitch)) }
         if s.dirty { w = w.int(41, 1) }
-        w = w.int(42, 128).int(44, UInt64(s.captureVolumeRaw)).float32(46, 440)
+        w = w.int(42, 128).int(44, UInt64(s.captureVolumeRaw)).float32(46, s.tunerReference)
         for slot in Slot.allCases { if let id = s.fxModel[slot] ?? nil, let v = Varint.read(id, at: 0)?.0 { w = w.int(slot.stateField, v) } }
         let gate = s.gateFraction ?? Float(s.gateReduction + 108) / 255
         if gate != 0 { w = w.float32(53, gate) }
@@ -727,8 +729,9 @@ public actor FakePedal: NanoTransport {
             if ok { movePresets(from: from, to: to) }
             reply(body: ProtoWriter().int(1, 6).int(3, UInt64(from)).int(4, UInt64(to)).int(5, ok ? 1 : 0).build(), type: PresetMove.reply)
             reply(body: ProtoWriter().int(1, 1).build(), type: 115)
-        case 127: // tuner: echo
+        case 127: // tuner: echo; "on" carries the reference pitch
             state.tunerOn = (f.int(4) ?? 0) == 1
+            if state.tunerOn, let hz = f.first(5)?.float32 { state.tunerReference = hz }
             reply(body: body, type: 127)
         default:  // transfers that fit one write, auditions, IR delete (DemoTransfers.swift)
             for r in state.answerTransfer(type: type, body: body) ?? [] { reply(body: r.body, type: r.type) }

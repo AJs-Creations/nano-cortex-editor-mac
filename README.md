@@ -37,7 +37,7 @@ with a proper metronome. Unofficial and free (MIT).
 - **Footswitch assignment** for the four 4-Preset-mode footswitch slots (IA, IB, IIA, IIB).
 - **Expression pedal assignments** per preset: sweeps with heel and toe values, and on/off switches.
 - **Preset tempo** with − / +, typing and **Tap**.
-- **Tuner** with mute.
+- **Tuner** with a reference pitch (A4 from 400 to 480 Hz) and mute.
 - **Metronome**: Simple, or Advanced with time signatures, accents, subdivisions and swing, count-in, a tempo
   trainer, a gap trainer and **Levels**; it can follow the preset's tempo.
 - **Settings** (⌘,): accent colours (the Dock icon follows), metronome output and click sounds, connection, and a

@@ -89,6 +89,10 @@ final class PedalStore {
     static let pedalMetronomeKey = "metro.pedal"
     var tunerOn = false
     var tunerReading: TunerReading?
+    /// The tuner's reference pitch, A4 in Hz: what the pedal reports (state field 46) until it is set on the tuner card.
+    var tunerReference = TunerReference.standard
+    /// Mute output on the tuner card, as last sent; a tuner that opens starts unmuted.
+    var tunerMuted = false
     var log: [String] = []
     var error: String?
     /// Why a connect in progress is not getting anywhere (Bluetooth off or not allowed, no pedal found yet); nil otherwise.
@@ -389,6 +393,8 @@ final class PedalStore {
         rawSession = nil; firstRead = .reading; transport = nil; renameAfterLoad = nil
         link = .off; firstRead = .reading; closePresetSheets()
         state = nil; metadata = nil; library = nil; dirty = false; loads.reset(); blocks = [:]; demo = false
+        tunerOn = false; tunerReading = nil; tunerMuted = false   // no tuner without a pedal: the card could not be closed
+        tunerReference = TunerReference.standard                  // the next pedal reports its own
         resetLive()
         deviceInfo = nil; deviceSettings = nil; deviceError = nil; captureInfoAnchor = nil; captureInfo = nil
         dropTempoStep(); presetTempo = nil; playingTempo = nil; tempoTaps = TapTempo()
@@ -463,6 +469,8 @@ final class PedalStore {
         if loaded { abandonTempo(); live.gestures.reset(); live.edits.loaded() }   // a knob held for the old preset must not be put on this one; its edits and a waiting or dragged tempo are gone
         let held = heldValues(newerThan: asked)
         state = st
+        // With the tuner open the pedal has the reference set here, and an older answer must not put the field back.
+        if !tunerOn, let hz = st.tunerReference.flatMap(TunerReference.reported) { tunerReference = hz }
         // An answer from before an edit doesn't take back the "unsaved" the pedal has reported since.
         dirty = st.dirty || dirty && !loaded && (asked.map(live.edits.reported(since:)) ?? false)
         liveStateApplied(presetLoad: presetLoad)
@@ -576,7 +584,7 @@ final class PedalStore {
             pedalPlays(bpm)
         case .live(let r): applyLive(r)
         case .tuner(let r): tunerReading = r
-        case .tunerMode(let on): tunerOn = on
+        case .tunerMode(let on): tunerOn = on; if !on { tunerMuted = false }
         case .log(let line): append(line)
         case .fence(let fid): eventFenceWaiters.removeValue(forKey: fid)?.resume(returning: true)
         case .disconnected:
@@ -1640,10 +1648,21 @@ final class PedalStore {
         }
     }
 
-    func tuner(on: Bool, muted: Bool = false, reference: Float = 440) {
+    /// Every "tuner on" carries the reference pitch and the card's Mute output.
+    func tuner(on: Bool, muted: Bool = false) {
         guard !told(firstReadRefusal), let session else { return }
         tunerMonitoring(opening: on && !tunerOn, closing: !on && tunerOn)
-        tunerOn = on; if !on { tunerReading = nil }
+        tunerOn = on; tunerMuted = on && muted; if !on { tunerReading = nil }
+        let reference = Float(tunerReference)
         Task { await session.tuner(on: on, baseFrequency: reference, muted: muted) }
+    }
+
+    /// The reference pitch from the tuner card, kept to 400–480 Hz. With the tuner open it goes to the pedal at once,
+    /// the mute as it is; otherwise with the next "tuner on".
+    func setTunerReference(_ hz: Int) {
+        let hz = TunerReference.clamp(hz)
+        guard hz != tunerReference, !told(firstReadRefusal) else { return }
+        tunerReference = hz
+        if tunerOn { tuner(on: true, muted: tunerMuted) }
     }
 }

@@ -769,7 +769,9 @@ struct ConnectCard: View {
 /// Full-window tuner (`.tuner-card`). Click outside the card (or press Esc / the Tuner button) to leave tuner mode.
 struct TunerOverlay: View {
     @Environment(PedalStore.self) private var store
-    @State private var muted = false
+    @Environment(Metronome.self) private var metro
+    /// The reference field's id: while it has the cursor, Esc belongs to the field (it puts the old value back).
+    static let referenceField = "tuner-reference"
     var body: some View {
         let r = store.tunerReading, cents = Double(r?.cents ?? 0), inTune = r.map { abs($0.cents) <= 3 } ?? false
         ZStack {
@@ -790,16 +792,24 @@ struct TunerOverlay: View {
                 }
                 .frame(height: 26).padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 6)
                 Text(r.map { String(format: "%@%.1f ct", $0.cents > 0 ? "+" : "", $0.cents) } ?? "Play a note").font(Theme.font(13)).monospacedDigit().foregroundStyle(Theme.dim).frame(height: 20)
+                HStack(spacing: 8) {
+                    Text("Reference A4").font(Theme.font(13)).foregroundStyle(Theme.dim)
+                    MiniStepper(value: store.tunerReference, range: TunerReference.range, id: Self.referenceField) { store.setTunerReference($0) }
+                    Text("Hz").font(Theme.font(13)).foregroundStyle(Theme.dim)
+                }
+                .padding(.top, 14)
+                .help("The pitch of A4 the tuner measures against, 400 to 480 Hz. Concert pitch is 440.")
                 HStack(spacing: 10) {
-                    Toggle("Mute output", isOn: Binding(get: { muted }, set: { muted = $0; store.tuner(on: true, muted: $0) })).toggleStyle(.switch).controlSize(.small).tint(Theme.accent).font(Theme.font(13)).foregroundStyle(Theme.dim)
-                    Button("Done") { store.tuner(on: false) }.buttonStyle(ThemedButton(kind: .primary)).keyboardShortcut(.cancelAction)
-                }.padding(.top, 16)
+                    Toggle("Mute output", isOn: Binding(get: { store.tunerMuted }, set: { store.tuner(on: true, muted: $0) })).toggleStyle(.switch).controlSize(.small).tint(Theme.accent).font(Theme.font(13)).foregroundStyle(Theme.dim)
+                    Button("Done") { store.tuner(on: false) }.buttonStyle(ThemedButton(kind: .primary)).keyboardShortcut(metro.editingField == Self.referenceField ? nil : .cancelAction)
+                }.padding(.top, 14)
             }
             .padding(.horizontal, 24).padding(.top, 26).padding(.bottom, 18).frame(width: 420)
             .background(Theme.panel, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.line))
             .shadow(color: .black.opacity(0.8), radius: 30, y: 24)
         }
         .foregroundStyle(Theme.text)
+        .onDisappear { if metro.editingField == Self.referenceField { metro.editingField = nil } }   // closed with the cursor in the field
     }
 }
 
