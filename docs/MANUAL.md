@@ -374,7 +374,11 @@ pedal follows an external MIDI clock the tempo is read-only and the row says "Fo
 within 3 cents. **Mute output** silences the pedal while you tune. **Done**, Esc, or a click outside closes it. If the
 guitar input was muted (header **Mute**) when you opened the tuner, it is muted again when the tuner closes.
 
-<img src="images/tuner.png" alt="The tuner overlay waiting for a note, with the Mute output switch and Done" width="414">
+**Reference A4** is the pitch the tuner measures against: 440 Hz is concert pitch. Click − or +, or click the number,
+type one and press Enter, to tune to another reference from 400 to 480 Hz (432 or 442, for example). The change applies
+at once, and the editor shows the reference the pedal reports when it connects.
+
+<img src="images/tuner.png" alt="The tuner overlay waiting for a note, with the Reference A4 field, the Mute output switch and Done" width="414">
 
 ## 10. Metronome
 

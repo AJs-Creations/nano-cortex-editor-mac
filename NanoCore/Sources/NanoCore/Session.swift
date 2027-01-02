@@ -1230,6 +1230,6 @@ public actor Session {
         return ProtoFields.parse(reply).int(3) == 1
     }
 
-    public func tuner(on: Bool, baseFrequency: Float = 440, muted: Bool = false) async { await send(Messages.tunerMode(on: on, baseFrequency: baseFrequency, live: true, muted: muted), label: on ? "Tuner on" : "Tuner off") }
+    public func tuner(on: Bool, baseFrequency: Float = 440, muted: Bool = false) async { await send(Messages.tunerMode(on: on, baseFrequency: baseFrequency, live: true, muted: muted), label: on ? "Tuner on (\(String(format: "%g", baseFrequency)) Hz)" : "Tuner off") }
 }
 

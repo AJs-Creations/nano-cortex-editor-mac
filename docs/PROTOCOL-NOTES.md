@@ -58,6 +58,9 @@ What DrD85 adds over our protocol layer (all over BLE, no MIDI):
   acked with `SetPresetSlotsResponse` (30) `{4: status=1}`. **This removes the MIDI requirement entirely.**
 - **Rename** `RenamePresetRequest` (111) `{1: action=UPDATE, 3: index, 4: name}` → response 112.
 - **Tuner** `TunerMode` (127) `{4: on, 5: baseFreq f32, 6: liveTuner, 7: muted}`, readings via `TunerMetering` (128).
+  `baseFreq` is the reference pitch, A4 in Hz; the pedal reports the one it holds in state field 46. The Mac editor
+  sends whole hertz from 400 to 480 (the range of the tuner in DrD85's editor) with every "tuner on", and again when
+  the field on the tuner card changes. Our own recordings carry 440 only; other values were tried on a pedal with firmware 2.3.0 (a contributor's, 2027-01-01) and the tuner followed them.
 - **Device library**: `RetrieveLibraryContent` (76/77) lists factory + Cortex Cloud captures and IRs already on
   the pedal; `SetCaptureSlotContent` (80/81) and `SetCabinetSlotContent` (78/79) load one into a slot.
 - **Expression assignments** (60/61/62), **device settings** (65/66), **dirty-state notifications** (115).

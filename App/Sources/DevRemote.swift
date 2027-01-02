@@ -487,7 +487,7 @@ final class DevRemote {
         case "/ui":
             let tabName = store.tab == .cloud ? "cloud" : (store.tab == .library ? "library" : "editor")
             var out: [String: Any] = ["stage": store.selectedStage.rawValue, "edited": store.dirtyForPrompt, "notice": store.notice ?? "", "pendingPreset": store.pendingPreset ?? -1, "pendingAssignment": store.pendingAssignment.map { "\($0.slot.label) \($0.index)" } ?? "", "chooser": store.slotChooser?.name ?? "", "captureOn": store.captureOn, "captureSlot": store.captureSlot ?? 0, "captureFromLibrary": store.captureFromLibrary, "tab": tabName, "pendingSend": store.pendingSend?.record.name ?? "", "uploading": store.uploading, "offerSlot": store.offerSlot?.name ?? "", "lastAction": store.lastAction, "captureName": store.captureName,
-                                      "gateOn": store.gateOn, "gate": store.gateReduction.map { $0 as Any } ?? NSNull(), "gateText": store.gate.text, "tuner": store.tunerOn, "amp": Dictionary(uniqueKeysWithValues: store.amp.map { ($0.key.rawValue, $0.value) })]
+                                      "gateOn": store.gateOn, "gate": store.gateReduction.map { $0 as Any } ?? NSNull(), "gateText": store.gate.text, "tuner": store.tunerOn, "tunerReference": store.tunerReference, "tunerMuted": store.tunerMuted, "amp": Dictionary(uniqueKeysWithValues: store.amp.map { ($0.key.rawValue, $0.value) })]
             out["cab"] = ["on": store.cab.on, "slot": store.cab.slot, "name": store.cab.name, "mic": store.cab.mic, "position": store.cab.position, "libraryIndex": store.cab.libraryIndex ?? -1, "fromLibrary": store.cab.fromLibrary, "positionFromRecord": store.cabPositionFromRecord ?? -1, "fullName": store.cabFullName, "mics": store.cabMics, "level": store.cab.levelDb, "hpf": store.cab.highPassHz, "lpf": store.cab.lowPassHz, "loaded": store.cab.loaded]
             out["blocks"] = Dictionary(uniqueKeysWithValues: store.blocks.map { ($0.key.rawValue, ["model": $0.value.model?.name ?? "", "on": $0.value.on, "values": $0.value.values, "unknownId": $0.value.unknownId ?? "",
                                                                                      "loaded": $0.value.loaded, "fromSaved": $0.value.fromSaved, "note": $0.value.readNote(stopped: store.effectReadsStopped) ?? "",
@@ -518,7 +518,10 @@ final class DevRemote {
         case "/delete": guard let i = Int(q("i") ?? "") else { return json(["ok": false]) }; return json(["error": await store.deletePreset(index: i) ?? ""])
         case "/saveassheet": if q("on") == "0" { store.saveAsOpen = false; return json(["ok": true]) }; let open = store.openSaveAs(); return json(["ok": open, "error": store.presetListRefusal ?? ""])
         case "/rename": return json(["error": await store.rename(q("name") ?? "") ?? ""])
-        case "/tuner": store.tuner(on: q("on") == "1"); return json(["ok": true])
+        case "/tuner":   // `hz=` sets the reference pitch (alone it leaves the tuner as it is), `muted=1` the card's Mute output
+            if let hz = q("hz").flatMap({ Int($0) }) { store.setTunerReference(hz) }
+            if q("on") != nil || q("hz") == nil { store.tuner(on: q("on") == "1", muted: q("muted") == "1") }
+            return json(["ok": true, "on": store.tunerOn, "reference": store.tunerReference, "muted": store.tunerMuted])
         case "/library":   // `open=capture|cab` also opens the picker popover
             let l = await store.ensureLibrary()
             if let o = q("open") { store.openLibrary(o == "cab" ? .cab : .capture, into: nil) }
