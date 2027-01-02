@@ -393,8 +393,6 @@ final class PedalStore {
         rawSession = nil; firstRead = .reading; transport = nil; renameAfterLoad = nil
         link = .off; firstRead = .reading; closePresetSheets()
         state = nil; metadata = nil; library = nil; dirty = false; loads.reset(); blocks = [:]; demo = false
-        tunerOn = false; tunerReading = nil; tunerMuted = false   // no tuner without a pedal: the card could not be closed
-        tunerReference = TunerReference.standard                  // the next pedal reports its own
         resetLive()
         deviceInfo = nil; deviceSettings = nil; deviceError = nil; captureInfoAnchor = nil; captureInfo = nil
         dropTempoStep(); presetTempo = nil; playingTempo = nil; tempoTaps = TapTempo()

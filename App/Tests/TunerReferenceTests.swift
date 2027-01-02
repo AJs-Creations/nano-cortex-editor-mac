@@ -98,4 +98,70 @@ final class TunerReferenceTests: XCTestCase {
             XCTAssertEqual(s.tunerReference, 450, "closed, the pedal's report counts again")
         }
     }
+
+    func testSessionLostResetsTunerAndAllowsReconnectSync() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store, from = await rig.sent()
+            s.tuner(on: true, muted: true)
+            s.setTunerReference(432)
+            _ = try await self.frames(rig, since: from, 2)
+            await rig.pedal.notifyAsPedal(type: 128, body: ProtoWriter().string(4, "A4").float32(5, 2.5).int(7, 0).build())
+            try await rig.until("tuner reading") { s.tunerReading != nil }
+            XCTAssertTrue(s.tunerOn); XCTAssertTrue(s.tunerMuted); XCTAssertNotNil(s.tunerReading); XCTAssertEqual(s.tunerReference, 432)
+
+            let beforeLost = await rig.sent()
+            await s.sessionLost()
+            XCTAssertFalse(s.tunerOn)
+            XCTAssertNil(s.tunerReading)
+            XCTAssertFalse(s.tunerMuted)
+            XCTAssertEqual(s.tunerReference, 440)
+            let lostWrites = await self.tunerFrames(rig, since: beforeLost)
+            XCTAssertEqual(lostWrites, [], "sessionLost must not write tuner frames")
+
+            await rig.pedal.mutate { $0.tunerReference = 415 }
+            await s.startSession()
+            try await rig.settled()
+            XCTAssertEqual(s.tunerReference, 415, "reconnected pedal's reference syncs after session loss")
+        }
+    }
+
+    func testDisconnectResetsTunerState() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store, from = await rig.sent()
+            s.tuner(on: true, muted: true)
+            s.setTunerReference(432)
+            _ = try await self.frames(rig, since: from, 2)
+            await rig.pedal.notifyAsPedal(type: 128, body: ProtoWriter().string(4, "E2").float32(5, -1.0).int(7, 1).build())
+            try await rig.until("tuner reading") { s.tunerReading != nil }
+
+            let beforeDisconnect = await rig.sent()
+            await s.disconnect()
+            XCTAssertFalse(s.tunerOn)
+            XCTAssertNil(s.tunerReading)
+            XCTAssertFalse(s.tunerMuted)
+            XCTAssertEqual(s.tunerReference, 440)
+            let disconnectWrites = await self.tunerFrames(rig, since: beforeDisconnect)
+            XCTAssertEqual(disconnectWrites, [], "disconnect must not write tuner frames")
+        }
+    }
+
+    func testTunerModeOffClearsMutedAndTunerChangesStayClean() async throws {
+        try await StoreRig.with { rig in
+            let s = rig.store, from = await rig.sent()
+            XCTAssertFalse(s.dirty)
+            s.tuner(on: true, muted: true)
+            XCTAssertTrue(s.tunerMuted)
+            XCTAssertFalse(s.dirty)
+
+            s.setTunerReference(432)
+            _ = try await self.frames(rig, since: from, 2)
+            XCTAssertEqual(s.tunerReference, 432)
+            XCTAssertFalse(s.dirty)
+
+            await rig.pedal.notifyAsPedal(type: 127, body: ProtoWriter().int(4, 0).build())
+            try await rig.until("tuner off from pedal") { !s.tunerOn }
+            XCTAssertFalse(s.tunerMuted)
+            XCTAssertFalse(s.dirty)
+        }
+    }
 }

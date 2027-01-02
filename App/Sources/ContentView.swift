@@ -801,7 +801,7 @@ struct TunerOverlay: View {
                 .help("The pitch of A4 the tuner measures against, 400 to 480 Hz. Concert pitch is 440.")
                 HStack(spacing: 10) {
                     Toggle("Mute output", isOn: Binding(get: { store.tunerMuted }, set: { store.tuner(on: true, muted: $0) })).toggleStyle(.switch).controlSize(.small).tint(Theme.accent).font(Theme.font(13)).foregroundStyle(Theme.dim)
-                    Button("Done") { store.tuner(on: false) }.buttonStyle(ThemedButton(kind: .primary)).keyboardShortcut(metro.editingField == Self.referenceField ? nil : .cancelAction)
+                    Button("Done") { store.tuner(on: false) }.buttonStyle(ThemedButton(kind: .primary)).keyboardShortcut(metro.editingField == nil ? .cancelAction : nil)
                 }.padding(.top, 14)
             }
             .padding(.horizontal, 24).padding(.top, 26).padding(.bottom, 18).frame(width: 420)

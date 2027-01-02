@@ -215,6 +215,8 @@ extension PedalStore {
         // Written back whole, or by number, so never to the next pedal.
         deviceInfo = nil; deviceSettings = nil; devicePending = nil; captureInfoAnchor = nil; captureInfo = nil
         expression = nil; expressionPreset = nil; expressionQueued = nil; cab.libraryIndex = nil
+        tunerOn = false; tunerReading = nil; tunerMuted = false   // no tuner without a pedal: the card could not be closed
+        tunerReference = TunerReference.standard                  // the next pedal reports its own
     }
 
     /// Reads the lists and the current preset for the first time on this connection, `read` being how.
